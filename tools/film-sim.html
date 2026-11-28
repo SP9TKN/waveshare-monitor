@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="pl"><head><meta charset="utf-8"><title>Film testowy WS (bez dzwieku)</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{display:block;width:100vw;height:100vh}</style>
+</head><body>
+<!-- Cichy "film" do pomiarow WS Monitor Serwer: plynny ruch kamery (przyblizanie i przesuwanie)
+     po zdjeciach tapet Windows, z przenikaniem co 8 s. Kazda klatka zmienia caly obraz, jak film.
+     Celowo bez zadnego elementu audio/wideo: komputer ma karty dzwiekowe w torach radiowych. -->
+<canvas id="c"></canvas>
+<script>
+const files = [
+  'Theme1/img1.jpg', 'Theme1/img13.jpg', 'Theme1/img2.jpg', 'Theme1/img3.jpg',
+  'Theme1/img4.jpg', 'Windows/img0.jpg', 'Theme2/img7.jpg', 'Theme2/img10.jpg'
+].map(f => 'file:///C:/Windows/Web/Wallpaper/' + f);
+const imgs = files.map(src => { const i = new Image(); i.src = src; return i; });
+const c = document.getElementById('c'), g = c.getContext('2d');
+const SHOT = 8000, FADE = 1000;
+function size() { c.width = innerWidth; c.height = innerHeight; }
+addEventListener('resize', size); size();
+function draw(img, t, alpha) {
+  if (!img.complete || !img.naturalWidth) return;
+  // Ken Burns: przyblizenie 1.10 -> 1.35 i przesuniecie po skosie w czasie ujecia.
+  const z = 1.10 + 0.25 * t;
+  const s = Math.max(c.width / img.naturalWidth, c.height / img.naturalHeight) * z;
+  const w = img.naturalWidth * s, h = img.naturalHeight * s;
+  const x = (c.width - w) * (0.15 + 0.7 * t), y = (c.height - h) * (0.8 - 0.6 * t);
+  g.globalAlpha = alpha;
+  g.drawImage(img, x, y, w, h);
+}
+function frame(now) {
+  const k = Math.floor(now / SHOT), t = (now % SHOT) / SHOT;
+  const a = imgs[k % imgs.length], b = imgs[(k + 1) % imgs.length];
+  g.globalAlpha = 1; g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+  draw(a, t, 1);
+  const into = (now % SHOT) - (SHOT - FADE);
+  if (into > 0) draw(b, 0, into / FADE);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body></html>

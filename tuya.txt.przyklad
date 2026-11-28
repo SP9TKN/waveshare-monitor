@@ -1,0 +1,5 @@
+# Wzor pliku tuya.txt (ekran pradu i kamera). Skopiuj jako tuya.txt i wpisz dane swojego
+# projektu chmury Tuya (iot.tuya.com -> Cloud -> projekt -> Overview). tuya.txt jest w .gitignore.
+region=eu
+access_id=
+access_secret=

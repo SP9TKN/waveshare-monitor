@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The Waveshare ESP32-S3-Touch-LCD-7 server: the CYD monitor's server (cyd-monitor) with an
+    800x448 canvas, its own ports (7797-7800) and touch injected into Windows. Everything except
+    capture is plain P/Invoke; capture is DXGI Desktop Duplication through Vortice, for the
+    measured reasons given in the CYD project (GDI screen reads are vsync-locked).
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>CydMonitor</RootNamespace>
+    <AssemblyName>ws-monitor-serwer</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <!-- UIAutomationClient, for pressing SDR Oxide's scanner buttons (OxideUi.cs). -->
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+    <EmbeddedResource Include="skaner.html" LogicalName="skaner.html" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,29 @@
+# Klucze i dane prywatne - nigdy do repo
+tuya.txt
+tuya/devices.json
+tuya/urzadzenia.json
+tuya/urzadzenia.json.*
+*.przed-*
+
+# Notatki robocze z przenosin (adresy, sciezki innego komputera)
+PRZENIESIENIE-710q.md
+NOC-FILM-POSTEP.md
+
+# Zbudowane pliki
+server/**/bin/
+server/**/obj/
+firmware/build/
+firmware/prebuilt/
+
+# Programy i biblioteki z zewnatrz (instalacja opisana w README.md)
+firmware/libraries/LovyanGFX/
+firmware/libraries/JPEGDEC/
+tools/arduino-cli/
+tools/ffmpeg/
+tools/ffmpeg-pobrane/
+
+# Smieci
+__pycache__/
+*.pyc
+*.tmp
+*.log

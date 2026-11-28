@@ -1,0 +1,3632 @@
+// Waveshare ESP32-S3-Touch-LCD-7 as a wireless Windows monitor with touch - device side.
+//
+// A port of the CYD monitor firmware (cyd-monitor, firmware/cyd-monitor) to an 800x480 RGB
+// panel with a five-point capacitive touch screen. The network side - protocol v4 over TCP,
+// pixels over UDP (v5), the scanner page - is the CYD's, line for line where it could be.
+// What is different, and why:
+//
+//  * Pixels. The RGB panel scans a frame buffer in PSRAM on its own (esp_lcd RGB driver with
+//    bounce buffers), so there is no SPI and no DMA push: a strip is decoded and its rows are
+//    copied into the frame buffer, and the panel shows them on its next refresh. The data
+//    lines are crossed over (board.h), so that buffer holds big-endian RGB565 - the protocol's
+//    own colour order - and nothing is ever byte-swapped.
+//  * Touch goes to Windows. One finger is a real touch on the PC (tap = click, hold = right
+//    click, drag); two fingers zoom and pan the mirrored picture, which is what makes a
+//    1920x1080 desktop usable at 800x448. A setting sends two fingers to Windows instead.
+//  * The mirror is 800x448. The 32 rows under it are this panel's own bar: SKANER opens the
+//    scanner page, CALY EKRAN undoes any zoom, and the middle shows the link state.
+//
+// Tasks: netTask and udpRxTask on core 0 next to WiFi; drawTask (the only writer of the frame
+// buffer once setup() is done) and touchTask on core 1, which also takes the LCD's
+// bounce-buffer interrupt.
+
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <esp_heap_caps.h>
+#include <esp_system.h>
+#include <lwip/sockets.h>
+#include <JPEGDEC.h>
+#include <new>
+#include "esp_jpeg_dec.h"   // esp_new_jpeg (Espressif, prebuilt): film bands and /api/jpegbench
+#include "film.h"
+
+#define LGFX_USE_V1
+#include <LovyanGFX.hpp>
+
+#include "config.h"
+#include "protocol.h"
+#include "settings.h"
+#include "board.h"
+
+#if WS_OTA
+#include <esp_ota_ops.h>
+#endif
+
+Settings g_set;
+
+// The bar is drawn at the top of the screen (27.11, user): the mirrored picture - with the
+// Windows taskbar at its bottom - then ends at the bottom edge, as on a monitor. MIRROR_Y is
+// the first screen row of the mirror; touch logic keeps mirror rows 0..WS_H-1.
+#define MIRROR_Y (LCD_H - WS_H)
+
+// Where the mirror and the bar really are in the frame buffers: the bar on the top rows, or - the
+// panel standing upside down (OPT_ROTATE, 27.11) - on the bottom rows, drawn turned (gfx
+// rotation 2) so the user sees it on top. MIRROR_Y stays the user's view (gfx, touch).
+static volatile int  g_mirrorPhys = MIRROR_Y;
+static volatile int  g_barPhys = 0;
+static volatile uint8_t g_rotWant = 0;     // OPTACK OPT_ROTATE (0 normal, 1 upside down, 2 portrait), applied by drawTask
+static uint8_t g_rotNow = 0;
+// Portrait (the panel turned 90 degrees clockwise, 27.11): the layout stays - the bar on the top
+// rows is the user's right side, its icons drawn turned, no figures; the server sends the picture
+// turned; touch goes as it comes (the server turns it back).
+static volatile bool g_rot90 = false;
+static LGFX_Sprite g_iconSpr;               // portrait: an icon drawn upright here, then turned onto the bar
+
+// The frame buffer (LCD_W x LCD_H, big-endian RGB565, PSRAM) and LovyanGFX drawing over it.
+// After setup() only drawTask writes to either.
+static uint16_t*  g_fb = nullptr;
+static LGFX_Sprite gfx;
+static bool       g_touchOk = false;
+
+struct LinkStats {
+  volatile uint32_t framesDrawn;
+  volatile uint32_t bytesIn;
+  volatile uint16_t fps10;
+  volatile uint16_t kbps;
+  volatile uint16_t blitMs;
+  volatile int8_t   rssi;
+  volatile bool     connected;
+};
+static LinkStats g_stats;
+
+struct ScanRadio {
+  uint8_t state;
+  int16_t dbm;
+  char    name[SCAN_NAME_BYTES + 1];
+  char    freq[SCAN_FREQ_BYTES + 1];
+};
+
+// A touch on the panel's own controls, from touchTask to drawTask.
+enum : uint8_t { UI_DOWN = 0, UI_UP = 1 };
+struct UiEvt { uint8_t kind; uint8_t scan; uint16_t x, y; };
+
+// One finger as touchTask tracks it (slot = the id it has towards Windows).
+struct Contact { bool on; uint8_t tid; uint16_t x, y; };
+
+// These have to come before the first function: the Arduino build puts its generated
+// prototypes there, and some of them take these types.
+
+// drawTask only: decodes ENC_JPEG strips. Static because its state is ~17 KB.
+static JPEGDEC jpegDec;
+static int jpegNoDraw(JPEGDRAW*) { return 1; }
+
+static WiFiClient client;
+static QueueHandle_t freeQ;       // indices of TCP staging buffers not in use
+static QueueHandle_t drawQ;       // work for drawTask, in order
+static uint8_t*      pool[WS_STRIP_BUFFERS];   // PSRAM
+static uint8_t*      scratch;                  // compressed payload of a TCP strip, PSRAM
+// Decode output on its way into the frame buffer: one strip, internal RAM, 16-byte aligned
+// (JPEGDEC's ESP32-S3 SIMD code writes in 16-byte units).
+static uint16_t*     g_stage;
+
+#define JOB_STRIP     0
+#define JOB_FRAME_END 1
+#define JOB_JPEG      2
+#define JOB_DGRAM     3
+#define JOB_UFRAME_END 4   // a FILM datagram closed the frame (x is its session)
+
+struct StripJob {
+  uint16_t x, y, w, h;   // JOB_DGRAM: x is the session the datagram belongs to
+  uint8_t  kind;
+  int8_t   slot;
+  uint32_t seq;
+  uint16_t off, len;
+};
+
+// Waterfalls the panel scrolls itself (MSG_WFLINE): while their rows keep coming, the tiles do not
+// paint over them - the server's own picture is black there.
+struct WfRect { uint16_t x, y, w, h; uint32_t lastMs; };
+static WfRect g_wf[2] = {};
+static void wfNote(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  int k = (g_wf[0].lastMs && g_wf[0].y == y && g_wf[0].x == x) ? 0 : (g_wf[1].lastMs && g_wf[1].y == y && g_wf[1].x == x) ? 1
+        : (millis() - g_wf[0].lastMs > millis() - g_wf[1].lastMs ? 0 : 1);
+  g_wf[k] = { x, y, w, h, millis() };
+}
+// A waterfall at (x, y) is being drawn (a row came less than 3 s ago).
+static bool wfLive(uint16_t x, uint16_t y) {
+  uint32_t now = millis();
+  for (int k = 0; k < 2; k++)
+    if (g_wf[k].lastMs && g_wf[k].x == x && g_wf[k].y == y && now - g_wf[k].lastMs < 3000) return true;
+  return false;
+}
+// True when tile (tx, ty) lies in a waterfall whose last row came less than 3 s ago.
+static bool wfTile(int tx, int ty) {
+  int px = tx * 16 + 8, py = ty * 16 + 8;
+  uint32_t now = millis();
+  for (int k = 0; k < 2; k++) {
+    const WfRect& r = g_wf[k];
+    if (r.lastMs && now - r.lastMs < 3000 && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return true;
+  }
+  return false;
+}
+
+static uint8_t  g_jpgTables[JPEG_HDR_RESERVE - 2 - 19 - 14];
+static uint16_t g_jpgTablesLen = 0;
+// The film bands' own tables (MSG_FILMTABLES): they are coded at a quality of their own, and
+// decoded with the tiles' tables they came out at half the contrast (27.11, the grey veil).
+static uint8_t  g_filmTables[sizeof(g_jpgTables)];
+static volatile uint16_t g_filmTablesLen = 0;
+static volatile bool g_filmReady = false;   // film buffers and decoders are up (setup)
+
+#if !WS_NO_UDP
+static uint8_t*          dgRing;
+static QueueHandle_t     dgFreeQ;
+static int               udpSock = -1;
+static uint32_t          tileSeq[TILES_X * TILES_Y];
+static volatile bool     g_tileSeqReset = false;
+static volatile bool     g_udpReady = false;
+static volatile uint16_t g_udpSession = 0;
+static volatile uint32_t g_udpServerIp = 0;
+static volatile uint16_t g_udpServerPort = 0;
+static volatile uint32_t g_rxDgrams = 0, g_rxDrops = 0, g_rxStale = 0, g_rxMaxGapMs = 0;
+// Frame buffer writes from more than one core (drawTask and the two film decoders): whoever
+// checks tileSeq, blits and updates tileSeq holds this, so the newer datagram always wins.
+static SemaphoreHandle_t g_fbLock;
+static bool filmCollect(const uint8_t* rx, int n, uint32_t seq);
+#endif
+
+static volatile bool g_showServerText = false;
+static volatile uint8_t g_lastWifiReason = 0;
+static const uint8_t REASON_SHORT_SESSIONS = 250;
+static const uint8_t REASON_LINK_DROP = 251;
+static char          g_serverTextL1[129] = {0};
+static char          g_serverTextL2[129] = {0};
+
+static volatile bool g_restartPending = false;
+static char          g_restartMsg[64] = {0};
+static volatile bool g_otaActive = false;
+
+// The scanner page, as on the CYD: flipped through g_scanToggle, only ever by drawTask.
+static volatile bool     g_scanMode = false;
+static volatile bool     g_scanToggle = false;
+static volatile bool     g_scanAuto = false;    // opened by itself for a transmission
+static volatile uint8_t  g_scanFlags = 0;
+static ScanRadio         g_scanIn[SCAN_RADIOS];
+static portMUX_TYPE      g_scanMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t g_scanRxMs = 0;
+static volatile uint16_t g_touchX = 0, g_touchY = 0;   // last press, for /api/state
+static char              g_serverIp[16] = {0};
+static char              g_ipStr[16] = {0};
+
+// Touch, between touchTask and the rest.
+static volatile bool     g_serverTouch = false;  // this session's CONFIG offered touch injection
+static volatile bool     g_touchBusy = false;    // fingers on the mirror right now (a popup waits)
+static volatile uint16_t g_zoom100 = 100;        // the mirrored view's zoom, from OPTACK OPT_ZOOM
+static volatile bool     g_barDirty = true;      // the bottom bar's text needs a repaint
+static volatile bool     g_viewWindow = false;   // OPTACK OPT_VIEWMODE: the server shows a copy of the active window
+static volatile bool     g_barBtnDirty = false;  // the right button's label changed
+static volatile bool     g_barDarkDirty = false; // the moon's highlight changed
+static volatile bool     g_dark = true;          // dark mode of the whole panel, as the server confirms it (OPT_DARK)
+static volatile bool     g_muteAll = false;      // all sound off (the PC's card), as the server confirms it (OPT_MUTEALL)
+static volatile bool     g_barMuteDirty = false; // the loudspeaker icon changed
+static volatile bool     g_barRepaint = false;   // the bar's colours changed (brightness / contrast / gamma)
+static volatile int16_t  g_brightPct = 100;      // OPTACK OPT_BRIGHTNESS: the picture's brightness in % (the bar follows it)
+static volatile uint32_t g_setDirtyMs = 0;       // a setting changed from the server: kept (NVS) 3 s after the last change
+static volatile uint16_t g_autoOffMin = 0;       // OPT_AUTOOFF: backlight out after this long without a touch
+static volatile uint32_t g_lastTouchMs = 0;      // the last finger on the glass
+static uint8_t           g_screen = 0;           // the screen on show (OPT_SCREEN; the top bar picks it)
+static volatile uint32_t g_touchesSent = 0;      // MSG_TOUCHES and MSG_VIEW sent, for /api/state
+
+static QueueHandle_t uiQ;
+
+// Diagnostics (POST /api/set key=dbg value=mask, not saved): switches parts of the firmware off
+// to find what holds up the LCD's interrupt. 1 = no server search, 2 = no touch polling,
+// 4 = no CPU-load sampling, 8 = no bottom bar redraw, 16 = WiFi off for 60 s (then back on).
+static volatile uint32_t g_dbg = 0;
+
+static void splash(const char* l1, const char* l2, const char* l3, uint8_t l2Size);
+
+// ---------------------------------------------------------------- uplink
+//
+// Only netTask touches the socket; everybody else queues a message here and netTask writes it
+// between reads (see the long note in the CYD firmware on why: a WiFiClient written from one
+// core while read on the other closed itself under load). Every message is small and
+// disposable, so a full queue drops rather than blocks - which is why the touch messages are
+// written to survive a lost one (see MSG_TOUCHES in protocol.h).
+struct UpMsg { uint8_t len; uint8_t data[3 + TOUCH_MAX * 5]; };
+static QueueHandle_t upQ;
+
+static void txRaw(const uint8_t* p, size_t n) {
+  if (!upQ || n > sizeof(UpMsg::data)) return;
+  UpMsg m;
+  m.len = (uint8_t)n;
+  memcpy(m.data, p, n);
+  xQueueSend(upQ, &m, 0);
+}
+
+enum : uint8_t {
+  DROP_NONE = 0, DROP_READ_TIMEOUT, DROP_PEER_CLOSED, DROP_BAD_STRIP,
+  DROP_BAD_TYPE, DROP_BAD_TEXT, DROP_WRITE_FAILED, DROP_BAD_TABLES,
+};
+static volatile uint8_t g_dropReason = DROP_NONE;
+
+static bool flushUplink() {
+  UpMsg m;
+  while (xQueueReceive(upQ, &m, 0) == pdTRUE) {
+    if (client.write(m.data, m.len) != m.len) {
+      g_dropReason = DROP_WRITE_FAILED;
+      return false;
+    }
+  }
+  return true;
+}
+
+static void linkSendOpt(uint8_t key, int16_t value) {
+  uint8_t m[4] = { MSG_OPT, key, (uint8_t)(value & 0xFF), (uint8_t)((value >> 8) & 0xFF) };
+  txRaw(m, sizeof(m));
+}
+
+static void linkRequestFullRefresh() { linkSendOpt(OPT_REFRESH, 1); }
+
+static void sendHello() {
+  uint8_t m[11];
+  size_t i = 0;
+  m[i++] = MSG_HELLO;
+  m[i++] = PROTO_VERSION;
+  m[i++] = WS_W & 0xFF;  m[i++] = WS_W >> 8;
+  m[i++] = WS_H & 0xFF;  m[i++] = WS_H >> 8;
+  uint32_t heap = ESP.getFreeHeap();
+  m[i++] = heap & 0xFF;         m[i++] = (heap >> 8) & 0xFF;
+  m[i++] = (heap >> 16) & 0xFF; m[i++] = (heap >> 24) & 0xFF;
+  m[i++] = (uint8_t)esp_reset_reason();
+  client.write(m, i);
+  linkSendOpt(OPT_CONTRAST,   g_set.contrast);
+  linkSendOpt(OPT_GAMMA,      g_set.gamma);
+  linkSendOpt(OPT_SHARPEN,    g_set.sharpen);
+  linkSendOpt(OPT_SCALE_MODE, g_set.scaleMode);
+  linkSendOpt(OPT_SRC_RES,    g_set.srcRes);
+  linkSendOpt(OPT_DITHER,     g_set.dither);
+  linkSendOpt(OPT_TOUCH_MODE, g_set.mouse);
+  linkSendOpt(OPT_SCREEN, g_screen);
+  linkSendOpt(OPT_STATS, g_set.stats);
+  // The server sends FILM datagrams only to a panel that keeps their own tables.
+  if (g_filmReady) linkSendOpt(OPT_FILM, 1);
+  if (g_scanMode && g_scanAuto) g_scanToggle = true;
+  else if (g_scanMode) linkSendOpt(OPT_SCANNER, 1);
+}
+
+static void sendDiag(uint8_t wifiReason, uint32_t downtimeMs) {
+  uint8_t m[6];
+  size_t i = 0;
+  m[i++] = MSG_DIAG;
+  m[i++] = wifiReason;
+  m[i++] = downtimeMs & 0xFF;         m[i++] = (downtimeMs >> 8) & 0xFF;
+  m[i++] = (downtimeMs >> 16) & 0xFF; m[i++] = (downtimeMs >> 24) & 0xFF;
+  txRaw(m, i);
+}
+
+static void sendAck(uint32_t seq, uint16_t blitMs, uint16_t fps10) {
+  uint8_t m[9];
+  size_t i = 0;
+  m[i++] = MSG_ACK;
+  m[i++] = seq & 0xFF;          m[i++] = (seq >> 8) & 0xFF;
+  m[i++] = (seq >> 16) & 0xFF;  m[i++] = (seq >> 24) & 0xFF;
+  m[i++] = blitMs & 0xFF;       m[i++] = blitMs >> 8;
+  m[i++] = fps10 & 0xFF;        m[i++] = fps10 >> 8;
+  txRaw(m, i);
+}
+
+static void sendScanCmd(uint8_t cmd) {
+  const uint8_t m[2] = { MSG_SCANCMD, cmd };
+  txRaw(m, sizeof(m));
+}
+
+static bool touchLinkUp() { return g_stats.connected && g_serverTouch; }
+
+static void sendView(uint8_t phase, uint16_t cx, uint16_t cy, uint16_t dist) {
+  if (!touchLinkUp()) return;
+  const uint8_t m[8] = { MSG_VIEW, phase, (uint8_t)cx, (uint8_t)(cx >> 8),
+                         (uint8_t)cy, (uint8_t)(cy >> 8), (uint8_t)dist, (uint8_t)(dist >> 8) };
+  txRaw(m, sizeof(m));
+  g_touchesSent = g_touchesSent + 1;
+}
+
+// ---------------------------------------------------------------- decoding
+
+// Expands one strip payload into contiguous pixels. Colours are copied as opaque 16-bit
+// tokens: they are already in the frame buffer's order.
+static void decodeStrip(uint8_t mode, const uint8_t* src, uint32_t len, uint8_t* dst, uint32_t px) {
+  uint16_t* out = (uint16_t*)dst;
+  switch (mode) {
+    case ENC_SOLID: {
+      if (len < 2) break;
+      uint16_t c;
+      memcpy(&c, src, 2);
+      for (uint32_t i = 0; i < px; i++) out[i] = c;
+      break;
+    }
+    case ENC_RLE: {
+      uint32_t i = 0, p = 0;
+      while (i + 3 <= len && p < px) {
+        uint32_t n = src[i];
+        uint16_t c;
+        memcpy(&c, src + i + 1, 2);
+        i += 3;
+        if (n > px - p) n = px - p;
+        while (n--) out[p++] = c;
+      }
+      while (p < px) out[p++] = 0;
+      break;
+    }
+    case ENC_PAL1: {
+      if (len < 4) break;
+      uint16_t pal[2];
+      memcpy(pal, src, 4);
+      const uint8_t* bits = src + 4;
+      for (uint32_t p = 0; p < px; p++)
+        out[p] = pal[(bits[p >> 3] >> (7 - (p & 7))) & 1];
+      break;
+    }
+    case ENC_PAL4: {
+      if (len < 1) break;
+      uint8_t n = src[0];
+      if (n == 0 || n > 16 || len < 1u + (uint32_t)n * 2u) break;
+      uint16_t pal[16];
+      memcpy(pal, src + 1, (size_t)n * 2);
+      const uint8_t* nib = src + 1 + n * 2;
+      for (uint32_t p = 0; p < px; p++) {
+        uint8_t b = nib[p >> 1];
+        out[p] = pal[(p & 1) ? (b & 0x0F) : (b >> 4)];
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+// Where drawTask's time goes, cumulative since boot (/api/state "perf"; the reader takes
+// differences): JPEG decoding (time, count, pixels) and copying into the frame buffer.
+static volatile uint32_t g_perfJpegUs = 0, g_perfJpegN = 0, g_perfJpegPx = 0, g_perfBlitUs = 0;
+static volatile uint32_t g_perfOpenUs = 0;   // the part of g_perfJpegUs spent in openRAM (header parse)
+
+// ---------------------------------------------------------------- frame buffers (page flip)
+//
+// With three LCD buffers (board.h, s_fbs): a film frame is decoded into a buffer not on show and
+// filmPresentTask switches the panel to it once the whole frame is in - 27.11: decoded straight
+// into the buffer on show, every fast scene showed bands of two frames ("pasy"). Everything else
+// (tiles, the waterfall) goes into the buffer on show and, while a switch waits for the next
+// refresh, into the one asked for too. Before a switch, the new buffer takes from the one on show
+// every tile it is behind on: g_tver holds, per buffer and tile, the seq of what it shows there
+// (g_tverOk false: not kept up at all, take everything). gfx draws into buffer 0: the bar is
+// copied to the others (barMirror), the full-screen pages bring buffer 0 back on show (fbHome).
+static uint32_t* g_tver[3] = { nullptr, nullptr, nullptr };
+static volatile bool g_tverOk[3] = { true, false, false };
+static uint8_t  g_twrit[TILES_X * TILES_Y];        // tiles the frame being assembled has drawn
+static volatile int8_t  g_asmBuf = -1;             // the buffer a film frame goes into, until shown or dropped
+static volatile uint8_t g_asmPending = 0;          // its bands not decoded yet
+static volatile bool    g_fbHomeHold = false;      // fbHome at work: no switches
+static volatile uint32_t g_flips = 0, g_flipDrops = 0, g_flipTiles = 0;
+
+// Switching is for the mirror (screen 0) only: the scanner page and the splash are gfx's, in
+// buffer 0, and the waterfall of screen 1 is not tracked per tile.
+static inline bool flipOn() {
+  return s_nfbs >= 3 && g_tver[0] && !g_scanMode && g_screen == 0 && !g_fbHomeHold;
+}
+
+static inline void fbBlitTo(uint16_t* fb, int x, int y, int w, int h, const uint16_t* src, int srcStride) {
+  uint16_t* d = fb + (uint32_t)(y + g_mirrorPhys) * LCD_W + x;
+  const size_t bytes = (size_t)w * 2;
+  for (int r = 0; r < h; r++) {
+    memcpy(d, src, bytes);
+    d += LCD_W;
+    src += srcStride;
+  }
+}
+
+// Copies a block of pixels onto the screen: the buffer on show and, while a switch to another
+// waits, that one. Callers hold g_fbLock (switches are asked for under it).
+static inline void fbBlit(int x, int y, int w, int h, const uint16_t* src, int srcStride) {
+  uint32_t t0 = micros();
+  uint8_t s = s_fbShown, a = s_fbAsked;
+  fbBlitTo(s_fbs[s], x, y, w, h, src, srcStride);
+  if (a != s) fbBlitTo(s_fbs[a], x, y, w, h, src, srcStride);
+  g_perfBlitUs = g_perfBlitUs + (micros() - t0);
+}
+
+// Tile t now shows seq in the buffer(s) fbBlit draws into. Under g_fbLock.
+static inline void tverMark(uint16_t t, uint32_t seq) {
+  if (!g_tver[0]) return;
+  g_tver[s_fbShown][t] = seq;
+  g_tver[s_fbAsked][t] = seq;
+}
+
+// Pixels drawn without a seq (TCP strips, the waterfall, gfx): the buffers that did not get them
+// are not kept up any more. Under g_fbLock.
+static inline void fbUntracked() {
+  if (!g_tver[0]) return;
+  uint8_t s = s_fbShown, a = s_fbAsked;
+  for (uint8_t i = 0; i < s_nfbs; i++)
+    if (i != s && i != a) g_tverOk[i] = false;
+}
+
+// The bar's columns [x, x + w) from buffer 0 (gfx) into the other buffers. drawTask only.
+static void barMirror(int x, int w) {
+  if (s_nfbs < 3 || w <= 0) return;
+  if (g_rot180) x = LCD_W - x - w;   // the bar is drawn turned, on the bottom rows
+  for (int r = g_barPhys; r < g_barPhys + MIRROR_Y; r++) {
+    const uint16_t* s = s_fbs[0] + (uint32_t)r * LCD_W + x;
+    memcpy(s_fbs[1] + (uint32_t)r * LCD_W + x, s, (size_t)w * 2);
+    memcpy(s_fbs[2] + (uint32_t)r * LCD_W + x, s, (size_t)w * 2);
+  }
+}
+
+// Brings buffer k up to the one on show (s) wherever the frame decoded into k did not draw
+// something at least as new: runs of tiles, a tile row at a time. Under g_fbLock.
+static void fbCatchUp(uint8_t s, uint8_t k) {
+  const uint32_t* vs = g_tver[s];
+  uint32_t* vk = g_tver[k];
+  const bool all = !g_tverOk[k];
+  uint32_t n = 0;
+  for (int ty = 0; ty < TILES_Y; ty++) {
+    const int row = ty * TILES_X;
+    int tx = 0;
+    while (tx < TILES_X) {
+      int t = row + tx;
+      bool behind = (g_twrit[t] && (int32_t)(vk[t] - vs[t]) >= 0) ? false : (all || vk[t] != vs[t]);
+      if (!behind) { tx++; continue; }
+      int e = tx;
+      for (;;) {
+        vk[row + e] = vs[row + e];
+        e++;
+        if (e >= TILES_X) break;
+        int u = row + e;
+        bool b2 = (g_twrit[u] && (int32_t)(vk[u] - vs[u]) >= 0) ? false : (all || vk[u] != vs[u]);
+        if (!b2) break;
+      }
+      const uint32_t off = (uint32_t)(ty * TILE_H + g_mirrorPhys) * LCD_W + tx * TILE_W;
+      const size_t bytes = (size_t)(e - tx) * TILE_W * 2;
+      for (int r = 0; r < TILE_H; r++)
+        memcpy(s_fbs[k] + off + (uint32_t)r * LCD_W, s_fbs[s] + off + (uint32_t)r * LCD_W, bytes);
+      n += e - tx;
+      tx = e;
+    }
+  }
+  g_tverOk[k] = true;
+  g_flipTiles = g_flipTiles + n;
+}
+
+// Puts buffer 0 back on show, up to date: gfx draws there (the splash, the scanner page).
+// drawTask only.
+static void fbHome() {
+  if (!g_tver[0]) return;
+  g_fbHomeHold = true;
+  uint32_t t0 = millis();
+  while ((g_asmBuf >= 0 || s_fbShown != s_fbAsked) && millis() - t0 < 300) vTaskDelay(2);
+  xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  uint8_t s = s_fbShown;
+  if (s != 0) {
+    memcpy(s_fbs[0] + (uint32_t)g_mirrorPhys * LCD_W, s_fbs[s] + (uint32_t)g_mirrorPhys * LCD_W, (size_t)WS_H * LCD_W * 2);
+    memcpy(g_tver[0], g_tver[s], sizeof(uint32_t) * TILES_X * TILES_Y);
+    g_tverOk[0] = true;
+    lcdShow(0);
+  }
+  xSemaphoreGive(g_fbLock);
+  t0 = millis();
+  while (s_fbShown != 0 && millis() - t0 < 100) vTaskDelay(2);
+  g_fbHomeHold = false;
+}
+
+// ---------------------------------------------------------------- network task
+
+static bool readExact(uint8_t* dst, size_t n) {
+  size_t got = 0;
+  uint32_t deadline = millis() + 4000;
+  while (got < n) {
+    if (!flushUplink()) return false;
+    int r = client.read(dst + got, n - got);
+    if (r > 0) {
+      got += r;
+      g_stats.bytesIn += r;
+      deadline = millis() + 4000;
+      continue;
+    }
+    if (!client.connected()) { g_dropReason = DROP_PEER_CLOSED; return false; }
+    if ((int32_t)(millis() - deadline) > 0) { g_dropReason = DROP_READ_TIMEOUT; return false; }
+    vTaskDelay(1);
+  }
+  return true;
+}
+
+static uint16_t rdU16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+static uint32_t rdU32(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t lastRefreshRequest = 0;
+
+// Writes the JPEG header the server left out (SOI, the given tables, SOF0 4:2:0, SOS) in front
+// of a scan that sits at buf + JPEG_HDR_RESERVE, and EOI after it. Returns the offset of the
+// complete JPEG within buf, or -1 without tables.
+static int jpegAssembleWith(uint8_t* buf, uint16_t w, uint16_t h, uint32_t scanLen,
+                            const uint8_t* tables, uint16_t tablesLen) {
+  if (tablesLen == 0) return -1;
+  uint16_t hdrLen = 2 + tablesLen + 19 + 14;
+  uint8_t* hp = buf + JPEG_HDR_RESERVE - hdrLen;
+  *hp++ = 0xFF; *hp++ = 0xD8;
+  memcpy(hp, tables, tablesLen); hp += tablesLen;
+  const uint8_t sof[19] = {
+    0xFF, 0xC0, 0x00, 17, 8, (uint8_t)(h >> 8), (uint8_t)h, (uint8_t)(w >> 8), (uint8_t)w,
+    3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1 };
+  memcpy(hp, sof, sizeof(sof)); hp += sizeof(sof);
+  const uint8_t sos[14] = { 0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0, 63, 0 };
+  memcpy(hp, sos, sizeof(sos));
+  buf[JPEG_HDR_RESERVE + scanLen]     = 0xFF;
+  buf[JPEG_HDR_RESERVE + scanLen + 1] = 0xD9;
+  return JPEG_HDR_RESERVE - hdrLen;
+}
+
+// The tiles' strips: the session's tables (MSG_JPEGTABLES).
+static int jpegAssemble(uint8_t* buf, uint16_t w, uint16_t h, uint32_t scanLen) {
+  return jpegAssembleWith(buf, w, h, scanLen, g_jpgTables, g_jpgTablesLen);
+}
+
+static bool handleFrame() {
+  uint8_t hdr[10];
+  if (!readExact(hdr, sizeof(hdr))) return false;
+  uint32_t seq    = rdU32(hdr);
+  uint16_t strips = rdU16(hdr + 4);
+  bool skipped = false;
+
+  for (uint16_t s = 0; s < strips; s++) {
+    uint8_t sh[STRIP_HDR_BYTES];
+    if (!readExact(sh, sizeof(sh))) return false;
+    uint16_t x = rdU16(sh), y = rdU16(sh + 2), w = rdU16(sh + 4), h = rdU16(sh + 6);
+    uint8_t  mode = sh[8];
+    uint32_t len  = rdU32(sh + 9);
+
+    uint32_t px = (uint32_t)w * h;
+    if (px == 0 || px > MAX_STRIP_PX || len > MAX_STRIP_BYTES ||
+        (mode == ENC_JPEG && len > JPEG_MAX_SCAN) ||
+        (uint32_t)x + w > WS_W || (uint32_t)y + h > WS_H) {
+      g_dropReason = DROP_BAD_STRIP;
+      return false;
+    }
+
+    // As on the CYD: a panel that falls behind skips a strip (read and thrown away) instead
+    // of dropping the link, and asks for a repair afterwards.
+    int8_t slot = -1;
+    if (xQueueReceive(freeQ, &slot, pdMS_TO_TICKS(300)) != pdTRUE) {
+      if (!readExact(scratch, len)) return false;
+      skipped = true;
+      continue;
+    }
+
+    if (mode == ENC_JPEG) {
+      uint8_t* b = pool[slot];
+      if (!readExact(b + JPEG_HDR_RESERVE, len)) { xQueueSend(freeQ, &slot, 0); return false; }
+      int off = jpegAssemble(b, w, h, len);
+      if (off < 0) { xQueueSend(freeQ, &slot, 0); skipped = true; continue; }
+      StripJob job = { x, y, w, h, JOB_JPEG, slot, seq, (uint16_t)off,
+                       (uint16_t)(JPEG_HDR_RESERVE - off + len + 2) };
+      xQueueSend(drawQ, &job, portMAX_DELAY);
+      continue;
+    }
+
+    if (mode == ENC_RAW) {
+      if (len != px * 2 || !readExact(pool[slot], len)) { xQueueSend(freeQ, &slot, 0); return false; }
+    } else {
+      if (!readExact(scratch, len)) { xQueueSend(freeQ, &slot, 0); return false; }
+      decodeStrip(mode, scratch, len, pool[slot], px);
+    }
+    StripJob job = { x, y, w, h, JOB_STRIP, slot, seq };
+    xQueueSend(drawQ, &job, portMAX_DELAY);
+  }
+
+  StripJob end = { 0, 0, 0, 0, JOB_FRAME_END, -1, seq };
+  xQueueSend(drawQ, &end, portMAX_DELAY);
+
+  if (skipped) {
+    uint32_t now = millis();
+    if (now - lastRefreshRequest > 3000) {
+      lastRefreshRequest = now;
+      linkRequestFullRefresh();
+    }
+  }
+  return true;
+}
+
+static bool handleServerMessage() {
+  uint8_t type;
+  if (!readExact(&type, 1)) return false;
+  switch (type) {
+    case MSG_FRAME:
+      return handleFrame();
+
+    case MSG_CONFIG: {
+      uint8_t b[7];
+      if (!readExact(b, sizeof(b))) return false;
+      g_serverTouch = (b[6] & CONFIG_FLAG_TOUCH) != 0;
+      if (!g_serverTouch) Serial.println("[dotyk] serwer nie przyjmuje dotyku (stary serwer?)");
+#if !WS_NO_UDP
+      if ((b[6] & CONFIG_FLAG_UDP) && g_udpReady) {
+        const uint8_t m[3] = { MSG_UDPHELLO, UDP_DEVICE_PORT & 0xFF, UDP_DEVICE_PORT >> 8 };
+        txRaw(m, sizeof(m));
+      }
+#endif
+      return true;
+    }
+
+    case MSG_TRANSPORT: {
+      uint8_t b[5];
+      if (!readExact(b, sizeof(b))) return false;
+#if !WS_NO_UDP
+      if (b[0] == 1 && g_udpReady) {
+        g_udpServerIp   = (uint32_t)client.remoteIP();
+        g_udpServerPort = rdU16(b + 3);
+        g_rxMaxGapMs    = 0;
+        g_tileSeqReset  = true;
+        __sync_synchronize();
+        g_udpSession    = rdU16(b + 1);
+        Serial.printf("[udp] piksele przez UDP, sesja %u\n", (unsigned)g_udpSession);
+      } else {
+        g_udpSession = 0;
+        Serial.println("[udp] piksele przez TCP");
+      }
+#endif
+      return true;
+    }
+
+    case MSG_OPTACK: {
+      uint8_t b[3];
+      if (!readExact(b, sizeof(b))) return false;
+      int16_t v = (int16_t)rdU16(b + 1);
+      switch (b[0]) {
+        // In force now, not written to flash: the server keeps these and sends them on every
+        // connect (27.11: each flash write blanked the picture for a moment - "ekran mruga").
+        // The bar follows contrast, gamma, brightness.
+        case OPT_CONTRAST:   if (g_set.contrast != v) { g_set.contrast = v; g_barRepaint = true; } break;
+        case OPT_GAMMA:      if (g_set.gamma != v) { g_set.gamma = v; g_barRepaint = true; } break;
+        case OPT_SHARPEN:    g_set.sharpen = (uint8_t)v; break;
+        case OPT_BRIGHTNESS: if (g_brightPct != v) { g_brightPct = constrain(v, 10, 100); g_barRepaint = true; } break;
+        case OPT_SCALE_MODE: g_set.scaleMode = (uint8_t)v;  break;
+        case OPT_SRC_RES:    g_set.srcRes    = (uint8_t)v;  break;
+        case OPT_DITHER:     g_set.dither    = (uint8_t)v;  break;
+        case OPT_ZOOM:       g_zoom100 = (uint16_t)(v < 100 ? 100 : v); g_barDirty = true; g_barBtnDirty = true; break;
+        case OPT_VIEWMODE:   g_viewWindow = v != 0; g_barBtnDirty = true; break;
+        // Light / dark for the whole panel: the bar is repainted in its other colours.
+        case OPT_DARK:       if (g_dark != (v != 0)) { g_dark = v != 0; g_barRepaint = true; } g_barDarkDirty = true; break;
+        case OPT_MUTEALL:    g_muteAll = v != 0; g_barMuteDirty = true; break;
+        case OPT_ROTATE:     g_rotWant = (uint8_t)(v == 2 ? 2 : v == 1 ? 1 : 0); break;
+        case OPT_AUTOOFF:    g_autoOffMin = (uint16_t)(v < 0 ? 0 : v); break;
+        // The settings screen on the server changed one of the panel's own settings.
+        case OPT_TOUCH_MODE: if (g_set.mouse != (v != 0)) { g_set.mouse = v != 0; settingsSave(); } break;
+        case OPT_STATS:      if (g_set.stats != (v != 0)) { g_set.stats = v != 0; g_barDirty = true; settingsSave(); } break;
+      }
+      return true;
+    }
+
+    case MSG_JPEGTABLES: {
+      uint8_t b[2];
+      if (!readExact(b, sizeof(b))) return false;
+      uint16_t n = rdU16(b);
+      if (n > sizeof(g_jpgTables)) { g_dropReason = DROP_BAD_TABLES; return false; }
+      if (!readExact(g_jpgTables, n)) return false;
+      g_jpgTablesLen = n;
+      return true;
+    }
+
+    case MSG_WFLINE: {
+      // The scanner screen's waterfall, scrolled here: everything in the rectangle one row down,
+      // the new row on top. Sent as tiles, a waterfall that moves every line was the whole
+      // rectangle again each time (27.11: a few frames a second); a row is 1 KB.
+      uint8_t b[8];
+      if (!readExact(b, sizeof(b))) return false;
+      uint16_t x = rdU16(b), y = rdU16(b + 2), w = rdU16(b + 4), h = rdU16(b + 6);
+      static uint16_t row[WS_W];
+      if (w == 0 || w > WS_W || h == 0 || (uint32_t)x + w > WS_W || (uint32_t)y + h > WS_H) {
+        g_dropReason = DROP_BAD_STRIP;
+        return false;
+      }
+      if (!readExact((uint8_t*)row, (size_t)w * 2)) return false;
+      if (g_scanMode || g_screen != 1 || g_rot90) return true;   // only on the scanner screen, not in portrait
+      // The panel upside down: the rectangle at the other corner, the row backwards, and the
+      // waterfall running up (its newest row is the user's top = the screen's bottom).
+      const bool up = g_rot180;
+      if (up) {
+        x = WS_W - x - w;
+        y = WS_H - y - h;
+        for (int i = 0, j = w - 1; i < j; i++, j--) { uint16_t t = row[i]; row[i] = row[j]; row[j] = t; }
+      }
+      xSemaphoreTake(g_fbLock, portMAX_DELAY);
+      uint8_t bs[2] = { s_fbShown, s_fbAsked };
+      // The first row after a pause: from now on the tiles stay out of the rectangle, so whatever
+      // the screen had there before (27.11: the desktop) is cleared first.
+      bool fresh = !wfLive(x, y);
+      for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) {
+        uint16_t* top = s_fbs[bs[k]] + (uint32_t)(y + g_mirrorPhys) * LCD_W + x;
+        if (fresh)
+          for (int r = 0; r < h; r++) memset(top + (uint32_t)r * LCD_W, 0, (size_t)w * 2);
+        if (!up) {
+          for (int r = h - 1; r > 0; r--) memcpy(top + (uint32_t)r * LCD_W, top + (uint32_t)(r - 1) * LCD_W, (size_t)w * 2);
+          memcpy(top, row, (size_t)w * 2);
+        } else {
+          for (int r = 0; r < h - 1; r++) memcpy(top + (uint32_t)r * LCD_W, top + (uint32_t)(r + 1) * LCD_W, (size_t)w * 2);
+          memcpy(top + (uint32_t)(h - 1) * LCD_W, row, (size_t)w * 2);
+        }
+      }
+      fbUntracked();
+      xSemaphoreGive(g_fbLock);
+      wfNote(x, y, w, h);
+      return true;
+    }
+
+    case MSG_FILMTABLES: {
+      uint8_t b[2];
+      if (!readExact(b, sizeof(b))) return false;
+      uint16_t n = rdU16(b);
+      if (n > sizeof(g_filmTables)) { g_dropReason = DROP_BAD_TABLES; return false; }
+      // A film decoder copying these right now would copy half of each: none of them uses the
+      // set while its length is 0 (a band fails, the next frame brings it again).
+      g_filmTablesLen = 0;
+      if (!readExact(g_filmTables, n)) return false;
+      g_filmTablesLen = n;
+      return true;
+    }
+
+    case MSG_SCAN: {
+      uint8_t b[1 + SCAN_RADIOS * SCAN_REC_BYTES];
+      if (!readExact(b, sizeof(b))) return false;
+      ScanRadio in[SCAN_RADIOS];
+      for (int i = 0; i < SCAN_RADIOS; i++) {
+        const uint8_t* r = b + 1 + i * SCAN_REC_BYTES;
+        in[i].state = r[0];
+        in[i].dbm   = (int16_t)rdU16(r + 1);
+        memcpy(in[i].name, r + 3, SCAN_NAME_BYTES);
+        in[i].name[SCAN_NAME_BYTES] = 0;
+        memcpy(in[i].freq, r + 3 + SCAN_NAME_BYTES, SCAN_FREQ_BYTES);
+        in[i].freq[SCAN_FREQ_BYTES] = 0;
+      }
+      portENTER_CRITICAL(&g_scanMux);
+      memcpy(g_scanIn, in, sizeof(in));
+      portEXIT_CRITICAL(&g_scanMux);
+      g_scanFlags = b[0];
+      g_scanRxMs = millis();
+      return true;
+    }
+
+    case MSG_SCANPOP: {
+      uint8_t open;
+      if (!readExact(&open, 1)) return false;
+      // The server says when; drawTask holds an opening back while a finger is on the mirror.
+      portENTER_CRITICAL(&g_scanMux);
+      if (open && !g_scanMode && g_set.scanPop) {
+        g_scanAuto = true;
+        g_scanToggle = true;
+      } else if (!open && g_scanAuto) {
+        // Closes the page it opened - or cancels an opening still held back.
+        g_scanToggle = g_scanMode;
+        if (!g_scanMode) g_scanAuto = false;
+      }
+      portEXIT_CRITICAL(&g_scanMux);
+      return true;
+    }
+
+    case MSG_TEXT: {
+      uint8_t b[2];
+      if (!readExact(b, sizeof(b))) return false;
+      uint16_t n = rdU16(b);
+      if (n > 256) { g_dropReason = DROP_BAD_TEXT; return false; }
+      static char msg[257];
+      if (!readExact((uint8_t*)msg, n)) return false;
+      msg[n] = 0;
+      Serial.printf("[serwer] %s\n", msg);
+      if (g_stats.framesDrawn == 0) {
+        char* bar = strchr(msg, '|');
+        if (bar) {
+          *bar = 0;
+          snprintf(g_serverTextL1, sizeof(g_serverTextL1), "%s", msg);
+          snprintf(g_serverTextL2, sizeof(g_serverTextL2), "%s", bar + 1);
+        } else {
+          snprintf(g_serverTextL1, sizeof(g_serverTextL1), "%s", msg);
+          g_serverTextL2[0] = 0;
+        }
+        g_showServerText = true;
+      }
+      return true;
+    }
+
+    default:
+      g_dropReason = DROP_BAD_TYPE;
+      return false;
+  }
+}
+
+// Finds the server by broadcast, as the CYD does - with its own question and answer, so a CYD
+// server on the same network never answers this panel (nor this panel's server a CYD).
+static bool discoverServer(IPAddress& out) {
+  WiFiUDP udp;
+  if (!udp.begin(0)) return false;
+  const char* probe = "WSMON?";
+  for (int attempt = 0; attempt < 6; attempt++) {
+    udp.beginPacket(IPAddress(255, 255, 255, 255), PROTO_PORT - 1);
+    udp.write((const uint8_t*)probe, strlen(probe));
+    udp.endPacket();
+    uint32_t until = millis() + 500;
+    while ((int32_t)(millis() - until) < 0) {
+      if (udp.parsePacket() > 0) {
+        char buf[32] = {0};
+        int n = udp.read(buf, sizeof(buf) - 1);
+        if (n >= 6 && strncmp(buf, "WSMON!", 6) == 0) {
+          out = udp.remoteIP();
+          udp.stop();
+          return true;
+        }
+      }
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+  }
+  udp.stop();
+  return false;
+}
+
+static void netTask(void*) {
+  uint32_t wifiDownSince = 0;
+  uint32_t lastKick = 0;
+  uint32_t pendingDiagMs = 0;
+  IPAddress lastGoodHost;
+  bool      haveLastGoodHost = false;
+  uint32_t sessionStartMs = 0;
+  uint8_t  lastDropReason = DROP_NONE;
+  int      shortSessionStreak = 0;
+  const uint32_t ShortSessionMs = 8000;
+  const int ReportStreak = 3;
+  bool     pendingRejoinDiag = false;
+
+  for (;;) {
+    if (g_dbg & (1 | 16)) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+    if (WiFi.status() != WL_CONNECTED) {
+      if (g_stats.connected) Serial.println("WiFi stracone");
+      g_stats.connected = false;
+      g_barDirty = true;
+      uint32_t now = millis();
+      if (wifiDownSince == 0) wifiDownSince = now;
+      if (now - lastKick > 4000) {
+        lastKick = now;
+        Serial.printf("WiFi polaczenie utracone od %lu ms, wznawiam\n", now - wifiDownSince);
+        WiFi.reconnect();
+      }
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+    if (wifiDownSince != 0) {
+      pendingDiagMs = millis() - wifiDownSince;
+      Serial.printf("WiFi odzyskane po %lu ms\n", pendingDiagMs);
+      wifiDownSince = 0;
+    }
+
+    IPAddress host;
+    if (strlen(g_set.host) > 0) {
+      if (!host.fromString(g_set.host)) { vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
+    } else if (haveLastGoodHost) {
+      host = lastGoodHost;
+    } else if (!discoverServer(host)) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    Serial.printf("lacze z %s:%d\n", host.toString().c_str(), PROTO_PORT);
+    if (!client.connect(host, PROTO_PORT, 3000)) {
+      haveLastGoodHost = false;
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    lastGoodHost = host;
+    haveLastGoodHost = true;
+    snprintf(g_serverIp, sizeof(g_serverIp), "%s", host.toString().c_str());
+    client.setNoDelay(true);
+    xQueueReset(upQ);
+    g_serverTouch = false;   // until this session's CONFIG says otherwise
+    g_wf[0].lastMs = g_wf[1].lastMs = 0;   // a new session paints everything again
+    g_stats.connected = true;
+    g_barDirty = true;
+    sessionStartMs = millis();
+    sendHello();
+    if (lastDropReason != DROP_NONE) {
+      sendDiag(REASON_LINK_DROP, lastDropReason);
+      lastDropReason = DROP_NONE;
+    }
+    if (pendingDiagMs > 0) {
+      sendDiag(g_lastWifiReason, pendingDiagMs);
+      pendingDiagMs = 0;
+    }
+    if (pendingRejoinDiag) {
+      sendDiag(REASON_SHORT_SESSIONS, ReportStreak);
+      pendingRejoinDiag = false;
+    }
+    linkRequestFullRefresh();
+
+    g_dropReason = DROP_NONE;
+    while (client.connected()) {
+      if (!handleServerMessage()) break;
+    }
+    lastDropReason = g_dropReason != DROP_NONE ? g_dropReason : DROP_PEER_CLOSED;
+    client.stop();
+    g_stats.connected = false;
+    g_serverTouch = false;
+    g_barDirty = true;
+#if !WS_NO_UDP
+    g_udpSession = 0;
+#endif
+    Serial.printf("polaczenie zerwane, powod %u\n", lastDropReason);
+
+    uint32_t sessionMs = millis() - sessionStartMs;
+    if (sessionMs < ShortSessionMs) {
+      if (++shortSessionStreak >= ReportStreak) {
+        shortSessionStreak = 0;
+        pendingRejoinDiag = true;
+      }
+    } else {
+      shortSessionStreak = 0;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- UDP receive task
+
+#if !WS_NO_UDP
+static void wrU16(uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
+static void wrU32(uint8_t* p, uint32_t v) {
+  p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF;
+}
+
+static void udpSendAck(uint16_t session, uint32_t highest, uint32_t bitmap, uint8_t drops) {
+  uint8_t a[DG_ACK_BYTES];
+  a[0] = DG_ACK;
+  a[1] = 0;
+  wrU16(a + 2, session);
+  wrU32(a + 4, highest);
+  wrU32(a + 8, bitmap);
+  wrU16(a + 12, g_stats.fps10);
+  wrU16(a + 14, g_stats.blitMs);
+  a[16] = (uint8_t)uxQueueMessagesWaiting(dgFreeQ);
+  a[17] = drops;
+  sockaddr_in to = {};
+  to.sin_family      = AF_INET;
+  to.sin_port        = htons(g_udpServerPort);
+  to.sin_addr.s_addr = g_udpServerIp;
+  sendto(udpSock, a, sizeof(a), 0, (sockaddr*)&to, sizeof(to));
+}
+
+// Receives datagrams into dgRing and acknowledges them - unchanged from the CYD.
+static void udpRxTask(void*) {
+  static uint8_t rx[1500];
+
+  udpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  bool ok = udpSock >= 0;
+  if (ok) {
+    sockaddr_in me = {};
+    me.sin_family      = AF_INET;
+    me.sin_port        = htons(UDP_DEVICE_PORT);
+    me.sin_addr.s_addr = htonl(INADDR_ANY);
+    // 3 ms: held film bands waiting for a buffer are looked at every pass (filmHoldTick).
+    timeval tv = { 0, 3000 };
+    ok = bind(udpSock, (sockaddr*)&me, sizeof(me)) == 0 &&
+         setsockopt(udpSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+  }
+  if (!ok) {
+    Serial.println("[udp] nie mozna otworzyc gniazda - zostaje TCP");
+    if (udpSock >= 0) lwip_close(udpSock);
+    vTaskDelete(nullptr);
+    return;
+  }
+  g_udpReady = true;
+
+  uint16_t session = 0;
+  bool     any = false, gap = false;
+  uint32_t highest = 0, bitmap = 0, lastAck = 0, lastRx = 0;
+  uint8_t  pending = 0, drops = 0;
+
+  for (;;) {
+    sockaddr_in from;
+    socklen_t   fromLen = sizeof(from);
+    int n = recvfrom(udpSock, rx, sizeof(rx), 0, (sockaddr*)&from, &fromLen);
+    uint32_t now = millis();
+    filmHoldTick(now);
+
+    uint16_t cur = g_udpSession;
+    if (cur != session) {
+      session = cur;
+      any = gap = false;
+      highest = bitmap = lastRx = 0;
+      pending = drops = 0;
+      if (g_filmReady) filmSessionReset();
+      if (session != 0) udpSendAck(session, 0, 0, 0);
+    }
+
+    if (session != 0 && n >= DG_HDR_BYTES && (rx[0] == DG_DATA || rx[0] == DG_FILM) &&
+        rdU16(rx + 2) == session && from.sin_addr.s_addr == g_udpServerIp) {
+      uint32_t seq = rdU32(rx + 4);
+      g_rxDgrams = g_rxDgrams + 1;
+      g_stats.bytesIn += n;
+      if (lastRx != 0) {
+        uint32_t d = now - lastRx;
+        if (d > g_rxMaxGapMs) g_rxMaxGapMs = d;
+      }
+      lastRx = now;
+
+      bool dup = any && (seq == highest ||
+                         ((int32_t)(highest - seq) > 0 && highest - seq - 1 < 32 &&
+                          ((bitmap >> (highest - seq - 1)) & 1)));
+      bool take = !dup;
+
+      if (take && rx[0] == DG_FILM) {
+        take = filmCollect(rx, n, seq);
+        if (take && (rx[1] & DG_FLAG_FRAME_END)) {
+          StripJob job = { session, 0, 0, 0, JOB_UFRAME_END, 0, seq, 0, 0 };
+          xQueueSend(drawQ, &job, 0);
+        }
+        if (!take) {
+          g_rxDrops = g_rxDrops + 1;
+          if (drops < 255) drops++;
+        }
+      } else if (take && rx[8] != 0) {
+        int8_t slot = -1;
+        if (xQueueReceive(dgFreeQ, &slot, 0) != pdTRUE) {
+          take = false;
+        } else {
+          memcpy(dgRing + (size_t)slot * DG_MAX_BYTES, rx, n);
+          StripJob job = { session, 0, 0, 0, JOB_DGRAM, slot, seq, 0, (uint16_t)n };
+          if (xQueueSend(drawQ, &job, 0) != pdTRUE) {
+            xQueueSend(dgFreeQ, &slot, 0);
+            take = false;
+          }
+        }
+        if (!take) {
+          g_rxDrops = g_rxDrops + 1;
+          if (drops < 255) drops++;
+        }
+      }
+
+      if (take) {
+        if (!any) {
+          highest = seq; bitmap = 0; any = true;
+        } else if ((int32_t)(seq - highest) > 0) {
+          uint32_t shift = seq - highest;
+          if (shift > 1) gap = true;
+          bitmap = shift > 32 ? 0 : ((shift == 32 ? 0 : bitmap << shift) | (1u << (shift - 1)));
+          highest = seq;
+        } else {
+          uint32_t pos = highest - seq - 1;
+          if (pos < 32) bitmap |= 1u << pos;
+        }
+        pending++;
+      }
+    }
+
+    if (any && (gap || pending >= 4 || ((pending > 0 || drops > 0) && now - lastAck >= 16))) {
+      udpSendAck(session, highest, bitmap, drops);
+      pending = 0; gap = false; drops = 0; lastAck = now;
+    }
+  }
+}
+#endif
+
+// ---------------------------------------------------------------- scanner page
+//
+// The whole glass: one block per radio, name above frequency and level, over one bar of
+// buttons - the CYD's page at two and a half times the size, plus EKRAN, which goes back to the
+// mirror (the CYD did that with a double tap, which here would be a double click in Windows).
+#define SCAN_BLOCK_H   190
+#define SCAN_BAR_Y     380
+#define SCAN_BTN_H     (LCD_H - SCAN_BAR_Y)
+#define SCAN_BTN_COUNT 5
+#define SCAN_BTN_W     156
+#define SCAN_BTN_STEP  161
+#define SCAN_BTN_MUTE  2
+#define SCAN_BTN_SCREEN 4
+#define SCAN_MARGIN    6
+#define SCAN_BTN_GREY  0x6B4D
+#define SCAN_DIM_GREY  0x8410
+#define SCAN_NAME_H    124
+#define SCAN_LINE_Y    149
+#define SCAN_TRACK_Y   176
+#define SCAN_TRACK_H   10
+#define SCAN_FREQ_W    520
+#define SCAN_DBM_W     260
+#define SCAN_OFF_RED   0x7000
+#define SCAN_OFF_FREQ  0xFC10
+#define SCAN_OFF_GREY  0xC618
+#define SCAN_SLIDER_W  150
+#define SCAN_SLIDER_STEP 10
+#define SCAN_STALE_MS  3000
+#define SCAN_FRAME_MS  40      // the sweep bar's step
+
+static const char* const SCAN_BTN_TEXT[SCAN_BTN_COUNT] = { "START", "STOP", "MUTE", "NEXT", "EKRAN" };
+static const uint8_t SCAN_BTN_CMD[SCAN_BTN_COUNT] = { SCAN_CMD_START, SCAN_CMD_STOP, SCAN_CMD_MUTE, SCAN_CMD_NEXT, 0 };
+
+static const struct { const lgfx::IFont* font; uint8_t capH; float tall; } SCAN_NAME_FONTS[] = {
+  { &fonts::DejaVu72, 51, 1.9f }, { &fonts::FreeSansBold24pt7b, 34, 1.8f },
+  { &fonts::FreeSansBold18pt7b, 25, 1.6f }, { &fonts::FreeSansBold12pt7b, 17, 1.4f },
+};
+#define SCAN_NAME_WIDEST    2.4f
+#define SCAN_NAME_NARROWEST 0.9f
+
+static ScanRadio g_scanShown[SCAN_RADIOS];
+static bool      g_scanSoundOffShown[SCAN_RADIOS];
+static bool      g_scanRepaint = false;
+static bool      g_scanMutedShown = false;
+static int8_t    g_scanBtn = -1;
+static bool      g_scanBlockDown = false;
+static uint16_t  g_scanDownX = 0, g_scanDownY = 0;
+static int16_t   g_scanSlider = 0;
+static int8_t    g_scanSliderDir = 1;
+
+static int16_t scanSliderNext() {
+  int16_t next = g_scanSlider + g_scanSliderDir * SCAN_SLIDER_STEP;
+  if (next < 0 || next > LCD_W - SCAN_SLIDER_W) {
+    g_scanSliderDir = -g_scanSliderDir;
+    next = g_scanSlider + g_scanSliderDir * SCAN_SLIDER_STEP;
+  }
+  return next;
+}
+
+static void scanSlide(int16_t y0, int16_t x, int16_t next, bool whole, uint16_t bg) {
+  int16_t y = y0 + SCAN_TRACK_Y;
+  if (whole) {
+    gfx.fillRect(0, y, LCD_W, SCAN_TRACK_H, bg);
+    gfx.fillRect(next, y, SCAN_SLIDER_W, SCAN_TRACK_H, TFT_CYAN);
+  } else if (next > x) {
+    gfx.fillRect(x, y, SCAN_SLIDER_STEP, SCAN_TRACK_H, bg);
+    gfx.fillRect(x + SCAN_SLIDER_W, y, SCAN_SLIDER_STEP, SCAN_TRACK_H, TFT_CYAN);
+  } else {
+    gfx.fillRect(next + SCAN_SLIDER_W, y, SCAN_SLIDER_STEP, SCAN_TRACK_H, bg);
+    gfx.fillRect(next, y, SCAN_SLIDER_STEP, SCAN_TRACK_H, TFT_CYAN);
+  }
+}
+
+static void scanDrawButton(int b, bool pressed) {
+  int16_t x = b * SCAN_BTN_STEP;
+  bool muted = b == SCAN_BTN_MUTE && g_scanMutedShown;
+  uint16_t bg = pressed ? (uint16_t)TFT_LIGHTGREY : muted ? (uint16_t)SCAN_OFF_RED : (uint16_t)SCAN_BTN_GREY;
+  gfx.fillRoundRect(x, SCAN_BAR_Y + 4, SCAN_BTN_W, SCAN_BTN_H - 4, 10, bg);
+  gfx.setFont(&fonts::FreeSansBold18pt7b);
+  gfx.setTextSize(1);
+  gfx.setTextPadding(0);
+  gfx.setTextDatum(textdatum_t::middle_center);
+  gfx.setTextColor(pressed ? (uint16_t)TFT_BLACK : (uint16_t)TFT_WHITE, bg);
+  gfx.drawString(SCAN_BTN_TEXT[b], x + SCAN_BTN_W / 2, SCAN_BAR_Y + 2 + SCAN_BTN_H / 2);
+}
+
+static void scanDrawRadio(int i, const ScanRadio& r, bool soundOff, int16_t barNext) {
+  ScanRadio& s = g_scanShown[i];
+  int16_t y0 = i * SCAN_BLOCK_H;
+  bool hold = r.state == SCAN_HOLD;
+  uint16_t bg  = soundOff ? (uint16_t)SCAN_OFF_RED : (uint16_t)TFT_BLACK;
+  uint16_t dim = soundOff ? (uint16_t)SCAN_OFF_GREY : (uint16_t)SCAN_DIM_GREY;
+  bool recolour = g_scanRepaint || soundOff != g_scanSoundOffShown[i];
+  bool all = recolour || s.state != r.state;
+
+  gfx.setClipRect(0, y0, LCD_W, SCAN_BLOCK_H - 1);
+
+  if (recolour) {
+    g_scanSoundOffShown[i] = soundOff;
+    gfx.fillRect(0, y0, LCD_W, SCAN_BLOCK_H - 1, bg);
+  }
+
+  if (s.state == SCAN_RUNNING && r.state != SCAN_RUNNING)
+    gfx.fillRect(0, y0 + SCAN_TRACK_Y, LCD_W, SCAN_TRACK_H, bg);
+
+  gfx.setFont(&fonts::FreeSansBold18pt7b);
+  gfx.setTextSize(1);
+  if (all || strcmp(s.freq, r.freq) != 0) {
+    gfx.fillRect(0, y0 + SCAN_NAME_H, SCAN_FREQ_W, SCAN_TRACK_Y - SCAN_NAME_H, bg);
+    gfx.setTextPadding(0);
+    gfx.setTextDatum(textdatum_t::middle_left);
+    gfx.setTextColor(!hold ? dim : soundOff ? (uint16_t)SCAN_OFF_FREQ : (uint16_t)TFT_RED, bg);
+    gfx.drawString(r.freq, SCAN_MARGIN, y0 + SCAN_LINE_Y);
+  }
+  if (all || s.dbm != r.dbm) {
+    char txt[12] = "";
+    if (hold) snprintf(txt, sizeof(txt), "%d dBm", (int)r.dbm);
+    gfx.setTextDatum(textdatum_t::middle_right);
+    gfx.setTextColor(TFT_GREEN, bg);
+    gfx.setTextPadding(SCAN_DBM_W);
+    gfx.drawString(txt, LCD_W - SCAN_MARGIN, y0 + SCAN_LINE_Y);
+    gfx.setTextPadding(0);
+  }
+  if (all || strcmp(s.name, r.name) != 0) {
+    bool hangs = hold && strpbrk(r.name, "JQ") != nullptr;
+    gfx.fillRect(0, y0, LCD_W, hold ? SCAN_NAME_H : SCAN_TRACK_Y, bg);
+    gfx.setTextPadding(0);
+    gfx.setTextDatum(textdatum_t::baseline_center);
+    gfx.setTextColor(hold ? (uint16_t)TFT_WHITE : dim);
+    float wide = 1, tall = 1;
+    int capH = 0;
+    for (const auto& f : SCAN_NAME_FONTS) {
+      gfx.setFont(f.font);
+      gfx.setTextSize(1);
+      int tw = gfx.textWidth(r.name);
+      wide = tw > 0 ? (float)(LCD_W - 2 * SCAN_MARGIN) / tw : SCAN_NAME_WIDEST;
+      tall = hangs ? 1.4f : f.tall;
+      capH = f.capH * tall;
+      if (wide >= SCAN_NAME_NARROWEST) break;
+    }
+    gfx.setTextSize(wide < SCAN_NAME_WIDEST ? wide : SCAN_NAME_WIDEST, tall);
+    gfx.drawString(r.name, LCD_W / 2, y0 + 1 + (hangs ? capH + 4 : (SCAN_NAME_H + capH) / 2));
+    gfx.setTextSize(1);
+  }
+  if (r.state == SCAN_RUNNING) scanSlide(y0, g_scanSlider, barNext, all, bg);
+  gfx.clearClipRect();
+  s = r;
+}
+
+static void scanDrawUpdate() {
+  ScanRadio cur[SCAN_RADIOS];
+  portENTER_CRITICAL(&g_scanMux);
+  memcpy(cur, g_scanIn, sizeof(cur));
+  portEXIT_CRITICAL(&g_scanMux);
+
+  if (millis() - g_scanRxMs > SCAN_STALE_MS) {
+    if (g_scanAuto) g_scanToggle = true;
+    for (int i = 0; i < SCAN_RADIOS; i++) {
+      cur[i].state = SCAN_OFFLINE;
+      snprintf(cur[i].name, sizeof(cur[i].name), "%s", g_stats.connected ? "CZEKAM NA DANE" : "BRAK SERWERA");
+      cur[i].freq[0] = 0;
+    }
+  }
+  int16_t barNext = scanSliderNext();
+  uint8_t flags = g_scanFlags;
+  for (int i = 0; i < SCAN_RADIOS; i++)
+    scanDrawRadio(i, cur[i], (flags & (SCAN_FLAG_RADIO0_OFF << i)) != 0, barNext);
+  g_scanSlider = barNext;
+
+  bool muted = (flags & SCAN_FLAG_MUTED) != 0;
+  if (muted != g_scanMutedShown) {
+    g_scanMutedShown = muted;
+    if (g_scanBtn != SCAN_BTN_MUTE) scanDrawButton(SCAN_BTN_MUTE, false);
+  }
+  g_scanRepaint = false;
+}
+
+static void scanPaintAll() {
+  gfx.fillScreen(TFT_BLACK);
+  gfx.fillRect(0, SCAN_BLOCK_H - 1, LCD_W, 1, SCAN_BTN_GREY);
+  gfx.fillRect(0, 2 * SCAN_BLOCK_H - 1, LCD_W, 1, SCAN_BTN_GREY);
+  g_scanMutedShown = (g_scanFlags & SCAN_FLAG_MUTED) != 0;
+  for (int b = 0; b < SCAN_BTN_COUNT; b++) scanDrawButton(b, false);
+  g_scanRepaint = true;
+  scanDrawUpdate();
+}
+
+static void barPaintAll();
+
+static void scanEnter() {
+  g_scanMode = true;
+  g_scanBtn = -1;
+  g_scanBlockDown = false;
+  g_scanRxMs = millis();
+  linkSendOpt(OPT_SCANNER, 1);
+  fbHome();   // the page is gfx's, in buffer 0 (g_scanMode keeps switching off meanwhile)
+  if (g_fbLock) {
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    fbUntracked();
+    xSemaphoreGive(g_fbLock);
+  }
+  scanPaintAll();
+}
+
+static void scanLeave() {
+  g_scanMode = false;
+  g_scanAuto = false;
+  g_scanBtn = -1;
+  g_scanBlockDown = false;
+  gfx.setFont(&fonts::Font0);
+  gfx.setTextPadding(0);
+  gfx.setTextSize(1);
+  gfx.fillScreen(TFT_BLACK);
+  if (g_fbLock) {
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    fbUntracked();
+    xSemaphoreGive(g_fbLock);
+  }
+  barPaintAll();
+  // OPT_SCANNER 0 is also the server's cue to repaint everything.
+  linkSendOpt(OPT_SCANNER, 0);
+}
+
+// ---------------------------------------------------------------- bottom bar (mirror mode)
+
+#define BAR_Y      WS_H
+#define BAR_SY     0          // where the bar is drawn (top)
+#define BAR_H      (LCD_H - WS_H)
+// The bar's colours follow the panel's light / dark mode (27.11, user: the mode for every screen,
+// the moon switches it; OPT_DARK): dark grey with white icons, or light grey with dark ones.
+#define BAR_BG_DARK    0x10A2
+#define BAR_BTN_DARK   0x3A0C
+#define BAR_BG_LIGHT   0xE73D     // (226, 229, 234)
+#define BAR_BTN_LIGHT  0xBE7C     // (190, 205, 225)
+#define BAR_FG_LIGHT   0x2966     // (40, 44, 52)
+#define BAR_BG     ((uint16_t)(g_dark ? BAR_BG_DARK : BAR_BG_LIGHT))
+#define BAR_BTN    ((uint16_t)(g_dark ? BAR_BTN_DARK : BAR_BTN_LIGHT))
+#define BAR_FG     ((uint16_t)(g_dark ? (uint16_t)TFT_WHITE : (uint16_t)BAR_FG_LIGHT))
+#define BAR_ZOOM   ((uint16_t)(g_dark ? 0xFFE0 : 0xCB20))   // the zoom %: yellow, dark orange on light
+
+// The top bar (27.11): the screens as icons on the left - monitor, scanner, weather, power,
+// camera, settings (BAR_LEFT_ORDER) - the link figures in the middle; on the right all sound
+// off, the magnifier, dark mode (moon) and screen off.
+#define BAR_ICON_W     40
+#define BAR_LEFT_ICONS 5          // the screens 0-4: icon b = screen b
+#define BAR_CAM        9          // the camera screen (5, 27.11): between power and settings
+#define BAR_LEFT_SLOTS 6
+#define BAR_ICONS      10         // 5 screens, 5 = magnifier, 6 = dark mode (moon), 7 = screen off, 8 = all sound off, 9 = camera
+#define BAR_RIGHT_ICONS 4
+static int8_t  g_barBtn = -1;
+static volatile bool g_screenOff = false;   // the power icon put the backlight out; a touch wakes it
+
+// The left-hand icons, left to right (27.11: the camera between power and settings).
+static const int8_t BAR_LEFT_ORDER[BAR_LEFT_SLOTS] = { 0, 1, 2, 3, BAR_CAM, 4 };
+// The right-hand icons, left to right.
+static const int8_t BAR_RIGHT_ORDER[BAR_RIGHT_ICONS] = { 8, 5, 6, 7 };
+
+// The bar's colours through the picture's own curve (contrast, gamma, brightness - the server
+// applies them to everything it sends; the bar is the panel's own drawing): every colour the bar
+// uses goes through barCol, and a change repaints the bar (g_barRepaint).
+static uint8_t g_lut5[32], g_lut6[64];
+static void barLutBuild() {
+  float c = constrain(g_set.contrast * 4, -255, 255);
+  float factor = (259.0f * (c + 255.0f)) / (255.0f * (259.0f - c));
+  float ex = 100.0f / constrain((int)g_set.gamma, 50, 300);
+  float br = constrain((int)g_brightPct, 10, 100) / 100.0f;
+  auto map8 = [&](int v8) {
+    float v = factor * (v8 - 128.0f) + 128.0f;
+    v = constrain(v, 0.0f, 255.0f) / 255.0f;
+    return (int)lroundf(powf(v, ex) * br * 255.0f);
+  };
+  for (int i = 0; i < 32; i++) g_lut5[i] = (uint8_t)constrain(map8((i << 3) | (i >> 2)) >> 3, 0, 31);
+  for (int i = 0; i < 64; i++) g_lut6[i] = (uint8_t)constrain(map8((i << 2) | (i >> 4)) >> 2, 0, 63);
+}
+static uint16_t barCol(uint16_t c) {
+  return (uint16_t)((g_lut5[c >> 11] << 11) | (g_lut6[(c >> 5) & 63] << 5) | g_lut5[c & 31]);
+}
+
+static int16_t barButtonX(int b) {
+  if (b < BAR_LEFT_ICONS || b == BAR_CAM) {
+    int s = 0;
+    while (s < BAR_LEFT_SLOTS - 1 && BAR_LEFT_ORDER[s] != b) s++;
+    return s * BAR_ICON_W;
+  }
+  int p = 0;
+  while (p < BAR_RIGHT_ICONS - 1 && BAR_RIGHT_ORDER[p] != b) p++;
+  return LCD_W - (BAR_RIGHT_ICONS - p) * BAR_ICON_W;
+}
+
+static int barButtonAt(uint16_t x) {
+  if (x < BAR_LEFT_SLOTS * BAR_ICON_W) return BAR_LEFT_ORDER[x / BAR_ICON_W];
+  if (x >= LCD_W - BAR_RIGHT_ICONS * BAR_ICON_W) {
+    int p = (x - (LCD_W - BAR_RIGHT_ICONS * BAR_ICON_W)) / BAR_ICON_W;
+    return BAR_RIGHT_ORDER[p < BAR_RIGHT_ICONS ? p : BAR_RIGHT_ICONS - 1];
+  }
+  return -1;
+}
+
+// One icon, drawn with lines and fills in its 40 x 32 cell.
+static void barDrawButton(int b, bool pressed) {
+  int16_t x = barButtonX(b);
+  bool active = (b < BAR_LEFT_ICONS && b == g_screen) || (b == BAR_CAM && g_screen == 5) ||
+                (b == 5 && g_zoom100 > 100) || (b == 6 && g_dark);
+  bool redMute = !pressed && b == 8 && g_muteAll;
+  uint16_t bg = barCol(pressed ? (uint16_t)TFT_LIGHTGREY : redMute ? (uint16_t)0xC945
+                       : active ? (uint16_t)BAR_BTN : (uint16_t)BAR_BG);
+  uint16_t fg = barCol(pressed ? (uint16_t)TFT_BLACK : redMute ? (uint16_t)TFT_WHITE : BAR_FG);
+  gfx.fillRect(x, BAR_SY, BAR_ICON_W, BAR_H, barCol(BAR_BG));
+  gfx.fillRoundRect(x + 2, BAR_SY + 2, BAR_ICON_W - 4, BAR_H - 4, 5, bg);
+  int16_t cx = x + BAR_ICON_W / 2, cy = BAR_SY + BAR_H / 2;
+  // Portrait: the icon goes upright into a 28 x 28 sprite and onto the bar turned a quarter back.
+  LovyanGFX* dv = &gfx;
+  const bool turned = g_rot90 && g_iconSpr.getBuffer();
+  if (turned) {
+    dv = &g_iconSpr;
+    g_iconSpr.fillScreen(bg);
+    cx = 14; cy = 14;
+  }
+  switch (b) {
+    case 0:   // monitor
+      dv->drawRect(cx - 12, cy - 10, 24, 16, fg);
+      dv->drawRect(cx - 11, cy - 9, 22, 14, fg);
+      dv->fillRect(cx - 2, cy + 6, 4, 3, fg);
+      dv->fillRect(cx - 7, cy + 9, 14, 2, fg);
+      break;
+    case 1: { // scanner: a spectrum line over a baseline
+      const int8_t px[] = { -13, -8, -6, -4, -1, 2, 4, 6, 9, 13 };
+      const int8_t py[] = { 7, 7, -7, 7, 7, 2, -2, 7, 7, 7 };
+      for (int i = 0; i < 9; i++) {
+        dv->drawLine(cx + px[i], cy + py[i], cx + px[i + 1], cy + py[i + 1], fg);
+        dv->drawLine(cx + px[i], cy + py[i] - 1, cx + px[i + 1], cy + py[i + 1] - 1, fg);
+      }
+      dv->drawFastHLine(cx - 13, cy + 10, 26, fg);
+      break;
+    }
+    case 2:   // weather: sun behind a cloud
+      dv->drawCircle(cx - 5, cy - 4, 6, fg);
+      for (int a = 0; a < 8; a++) {
+        float r = a * 0.785398f;
+        dv->drawLine(cx - 5 + (int)(8 * cosf(r)), cy - 4 + (int)(8 * sinf(r)),
+                     cx - 5 + (int)(11 * cosf(r)), cy - 4 + (int)(11 * sinf(r)), fg);
+      }
+      dv->fillCircle(cx + 2, cy + 3, 6, fg);
+      dv->fillCircle(cx + 9, cy + 5, 4, fg);
+      dv->fillCircle(cx - 4, cy + 6, 4, fg);
+      dv->fillRect(cx - 4, cy + 5, 13, 5, fg);
+      break;
+    case 3:   // power: a lightning bolt
+      dv->fillTriangle(cx + 4, cy - 12, cx - 7, cy + 2, cx + 1, cy + 2, fg);
+      dv->fillTriangle(cx - 4, cy + 12, cx + 7, cy - 2, cx - 1, cy - 2, fg);
+      break;
+    case 4:   // settings: a gear
+      for (int a = 0; a < 8; a++) {
+        float r = a * 0.785398f;
+        dv->fillCircle(cx + (int)(9 * cosf(r)), cy + (int)(9 * sinf(r)), 3, fg);
+      }
+      dv->fillCircle(cx, cy, 8, fg);
+      dv->fillCircle(cx, cy, 3, bg);
+      break;
+    case 5:   // magnifier
+      dv->drawCircle(cx - 3, cy - 3, 7, fg);
+      dv->drawCircle(cx - 3, cy - 3, 8, fg);
+      for (int d = -1; d <= 1; d++) dv->drawLine(cx + 3 + d, cy + 3, cx + 10 + d, cy + 10, fg);
+      break;
+    case 6:   // dark mode: a moon
+      dv->fillCircle(cx, cy, 10, fg);
+      dv->fillCircle(cx + 6, cy - 4, 9, bg);
+      break;
+    case 7:   // screen off: the power sign
+      for (int a = 0; a < 3; a++) dv->drawArc(cx, cy + 1, 10 - a, 9 - a, 300, 240 + 360, fg);
+      dv->fillRect(cx - 1, cy - 11, 3, 11, fg);
+      break;
+    case BAR_CAM: // the camera: a camcorder
+      dv->fillRoundRect(cx - 12, cy - 7, 17, 14, 3, fg);
+      dv->fillTriangle(cx + 6, cy, cx + 12, cy - 6, cx + 12, cy + 6, fg);
+      dv->fillCircle(cx - 4, cy, 3, bg);
+      break;
+    case 8: { // all sound off: a loudspeaker, crossed out while muted
+      dv->fillRect(cx - 11, cy - 4, 6, 8, fg);
+      dv->fillTriangle(cx - 6, cy - 4, cx + 1, cy - 11, cx + 1, cy + 11, fg);
+      dv->fillTriangle(cx - 6, cy + 4, cx + 1, cy - 11, cx + 1, cy + 11, fg);
+      if (g_muteAll) {
+        for (int d = -1; d <= 1; d++) {
+          dv->drawLine(cx + 4 + d, cy - 6, cx + 12 + d, cy + 6, fg);
+          dv->drawLine(cx + 4 + d, cy + 6, cx + 12 + d, cy - 6, fg);
+        }
+      } else {
+        dv->drawArc(cx + 1, cy, 6, 5, 300, 60, fg);
+        dv->drawArc(cx + 1, cy, 11, 10, 300, 60, fg);
+      }
+      break;
+    }
+  }
+  if (turned) g_iconSpr.pushRotateZoom(&gfx, x + BAR_ICON_W / 2, BAR_SY + BAR_H / 2, 270, 1, 1);
+  barMirror(x, BAR_ICON_W);
+}
+
+static int screenIcon(uint8_t s) { return s < BAR_LEFT_ICONS ? s : BAR_CAM; }
+
+// The screen on show changes: the server is told (it draws the picture for it) and the icons follow.
+static void screenSet(uint8_t s) {
+  uint8_t old = g_screen;
+  g_screen = s;
+  // The scanner's waterfalls are no longer there: the next picture paints over them everywhere.
+  g_wf[0].lastMs = g_wf[1].lastMs = 0;
+  linkSendOpt(OPT_SCREEN, s);
+  barDrawButton(screenIcon(old), false);
+  barDrawButton(screenIcon(s), false);
+  barDrawButton(5, false);
+}
+
+#define BAR_STAT_GAP 24
+
+// One stats field at a fixed place: the value right-aligned in a box as wide as `widest`, the
+// unit right after the box. Only the digits change; nothing moves when a number gets longer or
+// shorter (it used to: the whole line was one centred string). The background is painted only
+// where the text is not, so the field does not flicker. Returns where the next field starts.
+static int16_t barStatField(int16_t x, const char* value, const char* widest, const char* unit) {
+  const int16_t yc = BAR_SY + BAR_H / 2;
+  int16_t box = gfx.textWidth(widest), tw = gfx.textWidth(value);
+  if (tw < box) gfx.fillRect(x, BAR_SY, box - tw, BAR_H, barCol(BAR_BG));
+  gfx.setTextDatum(textdatum_t::middle_right);
+  gfx.drawString(value, x + box, yc);
+  int16_t ux = x + box + 4;
+  gfx.setTextDatum(textdatum_t::middle_left);
+  gfx.drawString(unit, ux, yc);
+  return ux + gfx.textWidth(unit) + BAR_STAT_GAP;
+}
+
+// The middle of the bar: what is wrong with the link, the stats if asked for, or the zoom.
+static void barDrawText() {
+  if (g_scanMode) return;
+  const int16_t x0 = BAR_LEFT_SLOTS * BAR_ICON_W + 4, w = LCD_W - x0 - BAR_RIGHT_ICONS * BAR_ICON_W - 4;
+  if (g_rot90) {
+    // Portrait: the bar is a narrow strip at the user's side, the figures do not fit.
+    gfx.fillRect(x0, BAR_SY, w, BAR_H, barCol(BAR_BG));
+    barMirror(x0, w);
+    return;
+  }
+  // A different kind of content leaves nothing of the previous one behind.
+  static uint8_t lastKind = 0xFF;
+  uint8_t kind = !g_stats.connected ? 0 : g_set.stats ? 1 : 2;
+  gfx.setFont(&fonts::Font2);
+  gfx.setTextSize(1);
+  gfx.setTextPadding(0);
+  if (kind != lastKind) {
+    gfx.fillRect(x0, BAR_SY, w, BAR_H, barCol(BAR_BG));
+    lastKind = kind;
+  }
+  if (kind == 1) {
+    // Fixed columns, white (dark in light mode), laid out once from the widest values so the block stays centred.
+    gfx.setTextColor(barCol(BAR_FG), barCol(BAR_BG));
+    static int16_t xStart = -1;
+    if (xStart < 0) {
+      int16_t total = gfx.textWidth("88.8") + 4 + gfx.textWidth("fps") + BAR_STAT_GAP
+                    + gfx.textWidth("8888") + 4 + gfx.textWidth("kB/s") + BAR_STAT_GAP
+                    + gfx.textWidth("-888") + 4 + gfx.textWidth("dBm") + BAR_STAT_GAP
+                    + gfx.textWidth("255.255.255.255");
+      xStart = x0 + (total < w ? (w - total) / 2 : 0);
+    }
+    char a[8], b[8], c[8];
+    snprintf(a, sizeof(a), "%u.%u", g_stats.fps10 / 10, g_stats.fps10 % 10);
+    snprintf(b, sizeof(b), "%u", g_stats.kbps);
+    snprintf(c, sizeof(c), "%d", (int)g_stats.rssi);
+    int16_t x = barStatField(xStart, a, "88.8", "fps");
+    x = barStatField(x, b, "8888", "kB/s");
+    x = barStatField(x, c, "-888", "dBm");
+    // The address, left-aligned at its fixed place; the rest of its field cleared. While the
+    // picture is zoomed (two fingers, the magnifier) the zoom in % stands there instead, yellow.
+    char zt[20];
+    const char* last = g_ipStr;
+    if (g_zoom100 > 100) {
+      snprintf(zt, sizeof(zt), "zoom %u%%", (unsigned)g_zoom100);
+      last = zt;
+      gfx.setTextColor(barCol(BAR_ZOOM), barCol(BAR_BG));
+    }
+    gfx.setTextDatum(textdatum_t::middle_left);
+    gfx.drawString(last, x, BAR_SY + BAR_H / 2);
+    int16_t end = x + gfx.textWidth(last), lim = x0 + w - 4;
+    if (end < lim) gfx.fillRect(end, BAR_SY, lim - end, BAR_H, barCol(BAR_BG));
+    barMirror(x0, w);
+    return;
+  }
+  char t[96];
+  uint16_t fg = TFT_GREEN;
+  if (kind == 0) {
+    snprintf(t, sizeof(t), "%s", WiFi.status() == WL_CONNECTED ? "szukam serwera..." : "brak WiFi");
+    fg = 0xFD20;
+  } else if (g_zoom100 > 100) {
+    snprintf(t, sizeof(t), "zoom %u%%", (unsigned)g_zoom100);
+    fg = BAR_ZOOM;
+  } else {
+    t[0] = 0;
+  }
+  gfx.setFont(&fonts::Font2);
+  gfx.setTextSize(1);
+  gfx.setTextDatum(textdatum_t::middle_center);
+  gfx.setTextColor(barCol(fg), barCol(BAR_BG));
+  gfx.setTextPadding(w - 8);
+  gfx.drawString(t, x0 + w / 2, BAR_SY + BAR_H / 2);
+  gfx.setTextPadding(0);
+  barMirror(x0, w);
+}
+
+static void barPaintAll() {
+  if (g_scanMode) return;
+  gfx.fillRect(0, BAR_SY, LCD_W, BAR_H, barCol(BAR_BG));
+  for (int b = 0; b < BAR_ICONS; b++) barDrawButton(b, g_barBtn == b);
+  barDrawText();
+  barMirror(0, LCD_W);
+  g_barDirty = false;
+}
+
+// ---------------------------------------------------------------- touch
+//
+// GT911 contacts become, depending on where and how they land:
+//  * the bottom bar or the scanner page: this panel's own buttons (UI events for drawTask);
+//  * one finger on the mirror: a touch in Windows (MSG_TOUCHES) - after WS_TOUCH_HOLD_MS or as
+//    soon as it moves, so the first finger of a pinch never clicks;
+//  * two fingers on the mirror: zoom and pan of the mirrored picture (MSG_VIEW), or, with the
+//    "two fingers to Windows" setting, every finger goes to Windows as it is.
+//
+// A finger the settings page puts down (POST /api/touch) runs through the same path, so the
+// whole chain can be tested without a hand on the glass.
+
+static portMUX_TYPE g_simMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t g_simStart = 0, g_simMs = 0;
+static uint16_t g_simX0 = 0, g_simY0 = 0, g_simX1 = 0, g_simY1 = 0;
+
+static void postUi(uint8_t kind, bool scan, uint16_t x, uint16_t y) {
+  UiEvt e = { kind, (uint8_t)scan, x, y };
+  xQueueSend(uiQ, &e, 0);
+}
+
+// Every contact in mask that is down, as one MSG_TOUCHES; y is kept on the canvas.
+static void sendTouches(uint8_t flags, const Contact* c, uint8_t mask) {
+  if (!touchLinkUp()) return;
+  uint8_t m[3 + TOUCH_MAX * 5];
+  size_t i = 0;
+  m[i++] = MSG_TOUCHES;
+  m[i++] = flags;
+  size_t np = i++;
+  uint8_t n = 0;
+  for (int k = 0; k < TOUCH_MAX; k++) {
+    if (!(mask & (1 << k)) || !c[k].on) continue;
+    int yy = (int)c[k].y - MIRROR_Y;
+    uint16_t x = c[k].x, y = yy < 0 ? 0 : (yy >= WS_H ? WS_H - 1 : yy);
+    m[i++] = (uint8_t)k;
+    m[i++] = x & 0xFF; m[i++] = x >> 8;
+    m[i++] = y & 0xFF; m[i++] = y >> 8;
+    n++;
+  }
+  m[np] = n;
+  txRaw(m, i);
+  g_touchesSent = g_touchesSent + 1;
+}
+
+static void twoFingers(const Contact* c, uint16_t& cx, uint16_t& cy, uint16_t& dist) {
+  int a = -1, b = -1;
+  for (int k = 0; k < TOUCH_MAX && b < 0; k++) {
+    if (!c[k].on) continue;
+    if (a < 0) a = k; else b = k;
+  }
+  if (b < 0) { cx = cy = dist = 0; return; }
+  int dx = (int)c[a].x - c[b].x, dy = (int)c[a].y - c[b].y;
+  cx = (c[a].x + c[b].x) / 2;
+  int cyy = (c[a].y + c[b].y) / 2 - MIRROR_Y;
+  cy = cyy < 0 ? 0 : (cyy >= WS_H ? WS_H - 1 : cyy);
+  dist = (uint16_t)sqrtf((float)(dx * dx + dy * dy));
+}
+
+static void touchTask(void*) {
+  Contact slot[TOUCH_MAX] = {};
+  TouchPoint pts[TOUCH_MAX + 1];
+  enum : uint8_t { T_IDLE, T_PENDING, T_WIN, T_VIEW, T_UI, T_TAP, T_DEAD } st = T_IDLE;
+  int8_t   first = -1;
+  bool     firstScan = false;     // T_UI: whether it began on the scanner page
+  uint16_t p0x = 0, p0y = 0, lastX = 0, lastY = 0;
+  uint32_t t0 = 0, lastSend = 0, tapUpAt = 0, lastView = 0;
+  uint32_t releaseAt[2] = { 0, 0 };
+  uint8_t  winMask = 0;
+  uint16_t sentX[TOUCH_MAX] = {}, sentY[TOUCH_MAX] = {};
+  uint16_t vX = 0, vY = 0, vD = 0;
+  bool     simWasOn = false;
+  const uint8_t SIM_TID = 0xFF;
+
+  auto downMask = [&]() {
+    uint8_t m = 0;
+    for (int k = 0; k < TOUCH_MAX; k++) if (slot[k].on) m |= 1 << k;
+    return m;
+  };
+  auto release = [&](uint32_t now) {
+    sendTouches(0, slot, 0);
+    releaseAt[0] = now + 60;
+    releaseAt[1] = now + 200;
+    winMask = 0;
+  };
+  auto sendWin = [&](uint32_t now) {
+    sendTouches(0, slot, winMask);
+    lastSend = now;
+    for (int k = 0; k < TOUCH_MAX; k++) { sentX[k] = slot[k].x; sentY[k] = slot[k].y; }
+  };
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(WS_TOUCH_POLL_MS));
+    uint32_t now = millis();
+
+    int n = (g_touchOk && !(g_dbg & 2)) ? touchRead(pts, TOUCH_MAX) : -1;
+
+    // The simulated finger.
+    bool simOn = false;
+    uint16_t simX = 0, simY = 0;
+    portENTER_CRITICAL(&g_simMux);
+    if (g_simMs) {
+      uint32_t e = now - g_simStart;
+      if (e < g_simMs) {
+        simOn = true;
+        simX = g_simX0 + (int32_t)(g_simX1 - g_simX0) * (int32_t)e / (int32_t)g_simMs;
+        simY = g_simY0 + (int32_t)(g_simY1 - g_simY0) * (int32_t)e / (int32_t)g_simMs;
+      } else {
+        g_simMs = 0;
+      }
+    }
+    portEXIT_CRITICAL(&g_simMux);
+    if (n < 0 && (simOn || simWasOn)) {
+      // No news from the glass, but the simulated finger moved: the real ones stay as they are.
+      n = 0;
+      for (int k = 0; k < TOUCH_MAX; k++)
+        if (slot[k].on && slot[k].tid != SIM_TID) pts[n++] = { slot[k].tid, slot[k].x, slot[k].y };
+    }
+    if (n >= 0 && simOn && n < TOUCH_MAX) pts[n++] = { SIM_TID, simX, simY };
+    simWasOn = simOn;
+
+    if (n >= 0) {
+      bool seen[TOUCH_MAX] = {};
+      for (int i = 0; i < n; i++) {
+        int k = -1;
+        for (int j = 0; j < TOUCH_MAX; j++) if (slot[j].on && slot[j].tid == pts[i].tid) { k = j; break; }
+        if (k < 0) {
+          for (int j = 0; j < TOUCH_MAX; j++) if (!slot[j].on && !seen[j]) { k = j; break; }
+          if (k < 0) continue;
+          slot[k].on = true;
+          slot[k].tid = pts[i].tid;
+        }
+        slot[k].x = pts[i].x;
+        slot[k].y = pts[i].y;
+        seen[k] = true;
+      }
+      for (int k = 0; k < TOUCH_MAX; k++) if (slot[k].on && !seen[k]) slot[k].on = false;
+    }
+
+    uint8_t down = downMask();
+    int count = __builtin_popcount(down);
+    bool scan = g_scanMode;
+
+    if (count) g_lastTouchMs = now;
+    else if (g_autoOffMin && !g_screenOff && !g_scanMode && now - g_lastTouchMs > (uint32_t)g_autoOffMin * 60000UL) {
+      // Nobody touched it for the time set on the settings screen: the backlight goes out.
+      g_screenOff = true;
+      backlightSet(false);
+    }
+    if (g_screenOff && count && st == T_IDLE) {
+      g_screenOff = false;
+      backlightSet(true);
+      st = T_DEAD;
+    }
+
+    switch (st) {
+      case T_IDLE: {
+        if (!count) break;
+        first = __builtin_ctz(down);
+        p0x = lastX = slot[first].x;
+        p0y = lastY = slot[first].y;
+        t0 = now;
+        g_touchX = p0x; g_touchY = p0y;
+        releaseAt[0] = releaseAt[1] = 0;
+        if (scan || p0y < MIRROR_Y) {
+          st = T_UI;
+          firstScan = scan;
+          postUi(UI_DOWN, scan, p0x, p0y);
+        } else if (!touchLinkUp()) {
+          st = T_DEAD;              // nobody to send it to
+        } else if (g_set.twoFinger) {
+          st = T_WIN;
+          winMask = down;
+          sendWin(now);
+        } else if (count >= 2) {
+          st = T_VIEW;
+          twoFingers(slot, vX, vY, vD);
+          sendView(VIEW_BEGIN, vX, vY, vD);
+          lastView = now;
+        } else {
+          st = T_PENDING;
+        }
+        break;
+      }
+
+      case T_PENDING: {
+        if (scan || !touchLinkUp()) { st = count ? T_DEAD : T_IDLE; break; }
+        if (!slot[first].on) {
+          // A quick tap: down where it landed, and the lift a moment later, so that Windows
+          // sees a press and not a contact of no duration.
+          Contact tap[TOUCH_MAX] = {};
+          tap[first] = { true, 0, p0x, p0y };
+          sendTouches(0, tap, 1 << first);
+          tapUpAt = now + 40;
+          st = T_TAP;
+        } else if (count >= 2) {
+          st = T_VIEW;
+          twoFingers(slot, vX, vY, vD);
+          sendView(VIEW_BEGIN, vX, vY, vD);
+          lastView = now;
+        } else if (now - t0 >= WS_TOUCH_HOLD_MS ||
+                   abs((int)slot[first].x - p0x) > WS_TOUCH_SLOP_PX ||
+                   abs((int)slot[first].y - p0y) > WS_TOUCH_SLOP_PX) {
+          // It is a touch, from where it landed.
+          Contact start[TOUCH_MAX] = {};
+          start[first] = { true, 0, p0x, p0y };
+          sendTouches(0, start, 1 << first);
+          st = T_WIN;
+          winMask = 1 << first;
+          sendWin(now);
+        }
+        break;
+      }
+
+      case T_TAP:
+        if (now >= tapUpAt) {
+          release(now);
+          st = count ? T_DEAD : T_IDLE;
+        }
+        break;
+
+      case T_WIN: {
+        if (scan || !touchLinkUp()) {
+          sendTouches(TOUCHES_CANCEL, slot, 0);
+          winMask = 0;
+          st = count ? T_DEAD : T_IDLE;
+          break;
+        }
+        if (!g_set.twoFinger && count >= 2) {
+          // A second finger turns it into a zoom: the touch so far is cancelled, not clicked.
+          sendTouches(TOUCHES_CANCEL, slot, 0);
+          winMask = 0;
+          st = T_VIEW;
+          twoFingers(slot, vX, vY, vD);
+          sendView(VIEW_BEGIN, vX, vY, vD);
+          lastView = now;
+          break;
+        }
+        uint8_t was = winMask;
+        winMask = g_set.twoFinger ? down : (winMask & down);
+        if (!winMask) {
+          release(now);
+          st = count ? T_DEAD : T_IDLE;
+          break;
+        }
+        bool moved = winMask != was;
+        for (int k = 0; k < TOUCH_MAX && !moved; k++)
+          if ((winMask & (1 << k)) && (slot[k].x != sentX[k] || slot[k].y != sentY[k])) moved = true;
+        if (moved || now - lastSend >= 50) sendWin(now);
+        break;
+      }
+
+      case T_VIEW: {
+        if (scan || !touchLinkUp() || count < 2) {
+          sendView(VIEW_END, vX, vY, vD);
+          st = count ? T_DEAD : T_IDLE;
+          break;
+        }
+        uint16_t x, y, d;
+        twoFingers(slot, x, y, d);
+        if ((abs((int)x - vX) >= 2 || abs((int)y - vY) >= 2 || abs((int)d - vD) >= 2) && now - lastView >= 30) {
+          vX = x; vY = y; vD = d;
+          sendView(VIEW_UPDATE, vX, vY, vD);
+          lastView = now;
+        }
+        break;
+      }
+
+      case T_UI:
+        if (!slot[first].on) {
+          postUi(UI_UP, firstScan, lastX, lastY);
+          st = count ? T_DEAD : T_IDLE;
+        } else {
+          lastX = slot[first].x;
+          lastY = slot[first].y;
+        }
+        break;
+
+      case T_DEAD:
+        if (!count) st = T_IDLE;
+        break;
+    }
+
+    // The empty set again, in case the first one was dropped on the way.
+    for (int r = 0; r < 2; r++) {
+      if (releaseAt[r] && (int32_t)(now - releaseAt[r]) >= 0) {
+        releaseAt[r] = 0;
+        if (st == T_IDLE) sendTouches(0, slot, 0);
+      }
+    }
+    g_touchBusy = st == T_PENDING || st == T_WIN || st == T_VIEW || st == T_TAP;
+  }
+}
+
+// ---------------------------------------------------------------- draw task
+
+static void showServerTextIfFirst() {
+  if (!g_showServerText) return;
+  g_showServerText = false;
+  if (g_stats.framesDrawn != 0) return;
+  splash("Polaczono", g_serverTextL1, g_serverTextL2[0] ? g_serverTextL2 : nullptr, 1);
+}
+
+// Decodes one rectangle (tw tiles x one tile row) into g_stage. False when it cannot be.
+static bool decodeRect(uint8_t mode, const uint8_t* src, uint16_t len, uint16_t w) {
+  static uint8_t jpgBuf[JPEG_HDR_RESERVE + DG_MAX_BYTES + 2];
+  uint32_t px = (uint32_t)w * TILE_H;
+  if (mode == ENC_JPEG) {
+    if (len == 0 || len > DG_MAX_BYTES) return false;
+    memcpy(jpgBuf + JPEG_HDR_RESERVE, src, len);
+    int off = jpegAssemble(jpgBuf, w, TILE_H, len);
+    if (off < 0) return false;
+    bool ok = false;
+    uint32_t t0 = micros();
+    bool opened = jpegDec.openRAM(jpgBuf + off, JPEG_HDR_RESERVE - off + len + 2, jpegNoDraw);
+    g_perfOpenUs = g_perfOpenUs + (micros() - t0);
+    if (opened) {
+      jpegDec.setPixelType(RGB565_BIG_ENDIAN);
+      jpegDec.setFramebuffer(g_stage);
+      ok = jpegDec.decode(0, 0, 0) != 0;
+      jpegDec.close();
+    }
+    g_perfJpegUs = g_perfJpegUs + (micros() - t0);
+    g_perfJpegN  = g_perfJpegN + 1;
+    g_perfJpegPx = g_perfJpegPx + px;
+    return ok;
+  }
+  if (mode == ENC_RAW) {
+    if (len != px * 2) return false;
+    memcpy(g_stage, src, len);
+    return true;
+  }
+  if (mode <= ENC_PAL4) {
+    decodeStrip(mode, src, len, (uint8_t*)g_stage, px);
+    return true;
+  }
+  return false;
+}
+
+#if !WS_NO_UDP
+// drawTask only. Draws the rectangles of one datagram; true when it closes a frame. A
+// rectangle over tiles a newer datagram already drew is not drawn over them (see the CYD).
+static bool drawDatagram(const uint8_t* d, uint16_t n, uint32_t seq) {
+  uint8_t  rects = d[8];
+  uint16_t p = DG_HDR_BYTES;
+  for (uint8_t r = 0; r < rects; r++) {
+    if (p + DG_RECT_HDR_BYTES > n) break;
+    uint8_t  tx = d[p], ty = d[p + 1], tw = d[p + 2], mode = d[p + 3];
+    uint16_t len = rdU16(d + p + 4);
+    p += DG_RECT_HDR_BYTES;
+    if (tw == 0 || tw > DG_MAX_RECT_TILES || tx + tw > TILES_X || ty >= TILES_Y || p + len > n) break;
+    const uint8_t* src = d + p;
+    p += len;
+
+    uint16_t t0 = ty * TILES_X + tx;
+    uint32_t fresh = 0;
+    for (uint8_t i = 0; i < tw; i++)
+      if ((int32_t)(seq - tileSeq[t0 + i]) > 0 && !wfTile(tx + i, ty)) fresh |= 1u << i;
+    if (!fresh) { g_rxStale = g_rxStale + 1; continue; }
+
+    uint16_t w = tw * TILE_W;
+    if (!decodeRect(mode, src, len, w)) continue;
+
+    // Checked again under the lock: a film decoder on the other core may have drawn newer
+    // tiles here while this rectangle was being decoded.
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    fresh = 0;
+    for (uint8_t i = 0; i < tw; i++)
+      if ((int32_t)(seq - tileSeq[t0 + i]) > 0 && !wfTile(tx + i, ty)) fresh |= 1u << i;
+    uint16_t x0 = tx * TILE_W, y0 = ty * TILE_H;
+    if (fresh == (tw == 32 ? 0xFFFFFFFFu : ((1u << tw) - 1))) {
+      fbBlit(x0, y0, w, TILE_H, g_stage, w);
+    } else {
+      for (uint8_t a = 0; a < tw;) {
+        if (!((fresh >> a) & 1)) { a++; continue; }
+        uint8_t b = a;
+        while (b < tw && ((fresh >> b) & 1)) b++;
+        fbBlit(x0 + a * TILE_W, y0, (b - a) * TILE_W, TILE_H, g_stage + a * TILE_W, w);
+        a = b;
+      }
+    }
+    for (uint8_t i = 0; i < tw; i++)
+      if ((fresh >> i) & 1) { tileSeq[t0 + i] = seq; tverMark(t0 + i, seq); }
+    xSemaphoreGive(g_fbLock);
+  }
+  return (d[1] & DG_FLAG_FRAME_END) != 0;
+}
+
+// ---------------------------------------------------------------- film bands (DG_FILM)
+//
+// The server sends the film rectangle every frame as bands of up to 400x64 px, each a
+// standalone JPEG scan in a few datagrams. udpRxTask collects the fragments straight into one
+// of the band's two PSRAM buffers (filmCollect); a complete band goes to filmTask on core 0
+// (even bands) or core 1 (odd bands), which decodes it with esp_new_jpeg 16 lines at a time and
+// blits each block under g_fbLock with drawDatagram's tileSeq rule. Measured 26.11: a 400x64
+// band in 6 ms, a 400x448 frame on both cores at ~7.9 Mpx/s (the per-datagram JPEG strips
+// managed ~1 Mpx/s on one core). A lost fragment loses its band for one frame, never resent.
+
+#define FILM_SLOTS     3   // one collecting, one queued, one decoding
+#define FILM_BUF_BYTES (JPEG_HDR_RESERVE + FILM_SCAN_MAX + 2)
+
+static FilmBuf       g_film[FILM_MAX_BANDS][FILM_SLOTS];
+static QueueHandle_t filmQ[2];
+static volatile uint32_t g_filmDone[2] = {0, 0}, g_filmUs[2] = {0, 0};
+static volatile uint32_t g_filmDropped = 0, g_filmBusy = 0, g_filmStale = 0, g_filmErr = 0, g_filmSkipped = 0;
+static TaskHandle_t  g_filmTask[2] = { nullptr, nullptr };
+static volatile bool g_filmBlkInternal[2] = { false, false };
+
+// Frame sync (27.11). A complete band used to go to a decoder at once, and under load each band
+// dropped frames of its own: bands of two or three frames showed side by side, a torn picture at
+// every fast scene change. Now the complete bands are held (state 3) and handed to both decoders
+// together, once all bands the server listed for the newest frame (frameBands) are in - or, if
+// one was lost, FILM_HOLD_MS after it started. With page flipping (flipOn) they go into a buffer
+// not on show (g_asmBuf) and filmPresentTask puts it on show when the last band is decoded; one
+// frame is assembled at a time, and while one is, the held bands wait - a newer copy of a band
+// replaces the older one, so what waits is always the newest picture. udpRxTask only.
+#define FILM_HOLD_MS 60
+
+static QueueHandle_t presentQ = nullptr;
+static portMUX_TYPE  g_fpMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t g_filmPresented = 0, g_filmDirect = 0;
+
+// A decoder finished (or skipped) a band: the last one of a frame hands its buffer to the presenter.
+static void filmBandDone(const FilmJob& j, bool ok) {
+  (void)ok;
+  if (j.back == FILM_DIRECT) return;
+  portENTER_CRITICAL(&g_fpMux);
+  uint8_t left = g_asmPending > 0 ? --g_asmPending : 0;
+  portEXIT_CRITICAL(&g_fpMux);
+  if (left == 0) {
+    uint8_t bk = j.back;
+    if (!presentQ || xQueueSend(presentQ, &bk, 0) != pdTRUE) g_asmBuf = -1;
+  }
+}
+static uint16_t g_ffFrame = 0, g_ffMask = 0, g_ffDone = 0;
+static bool     g_ffAny = false;
+static uint32_t g_ffStartMs = 0;
+static FilmJob  g_ffHeld[FILM_MAX_BANDS];
+static uint8_t  g_ffHeldN = 0;
+static volatile uint32_t g_filmWhole = 0, g_filmPart = 0;   // frames released complete / incomplete
+
+// Hands the held bands to the decoders. False when they have to wait: page flipping on and the
+// previous frame not on show yet.
+static bool filmRelease(bool whole) {
+  if (!g_ffHeldN) return true;
+  uint8_t bk = FILM_DIRECT;
+  if (flipOn() && presentQ) {
+    if (g_asmBuf >= 0) return false;
+    uint8_t s = s_fbShown, a = s_fbAsked, k = 0;
+    while (k == s || k == a) k++;
+    bk = k;
+    memset(g_twrit, 0, sizeof(g_twrit));
+    g_asmPending = g_ffHeldN;
+    g_asmBuf = (int8_t)k;
+  } else {
+    g_filmDirect = g_filmDirect + 1;
+  }
+  if (whole) g_filmWhole = g_filmWhole + 1; else g_filmPart = g_filmPart + 1;
+  // Alternately to the two decoders, starting with the one that has less waiting.
+  int q = uxQueueMessagesWaiting(filmQ[1]) <= uxQueueMessagesWaiting(filmQ[0]) ? 1 : 0;
+  uint8_t n = g_ffHeldN;
+  g_ffHeldN = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    FilmJob j = g_ffHeld[i];
+    j.back = bk;
+    j.idx = i;
+    FilmBuf& f = g_film[j.band][j.slot];
+    f.state = 2;
+    if (xQueueSend(filmQ[q], &j, 0) != pdTRUE) {
+      f.state = 0;
+      g_filmBusy = g_filmBusy + 1;
+      filmBandDone(j, false);
+    }
+    q ^= 1;
+  }
+  return true;
+}
+
+// A complete band joins the held ones (in place of an older copy of the same band).
+static void filmHold(const FilmJob& j, FilmBuf* f) {
+  f->state = 3;
+  bool placed = false;
+  for (uint8_t i = 0; i < g_ffHeldN; i++) {
+    if (g_ffHeld[i].band != j.band) continue;
+    g_film[j.band][g_ffHeld[i].slot].state = 0;   // filmCollect only completes newer copies
+    g_filmSkipped = g_filmSkipped + 1;
+    g_ffHeld[i] = j;
+    placed = true;
+    break;
+  }
+  if (!placed && g_ffHeldN < FILM_MAX_BANDS) g_ffHeld[g_ffHeldN++] = j;
+  if (f->frame == g_ffFrame) g_ffDone |= (uint16_t)(1u << j.band);
+  if ((g_ffDone & g_ffMask) == g_ffMask) filmRelease(true);
+}
+
+// A new UDP session (the server restarted, the panel reconnected): its film frames count from
+// the start again, and a band slot left collecting or held from the last session made every
+// new frame look older than what that band had - 27.11: one band stuck on an old picture.
+static void filmSessionReset() {
+  g_ffAny = false;
+  for (uint8_t i = 0; i < g_ffHeldN; i++) g_film[g_ffHeld[i].band][g_ffHeld[i].slot].state = 0;
+  g_ffHeldN = 0;
+  for (int b = 0; b < FILM_MAX_BANDS; b++)
+    for (int k = 0; k < FILM_SLOTS; k++)
+      if (g_film[b][k].state == 1 || g_film[b][k].state == 3) g_film[b][k].state = 0;
+}
+
+// udpRxTask, every pass: held bands whose frame is complete (waiting for a buffer) or whose
+// missing band never came.
+static void filmHoldTick(uint32_t now) {
+  if (!g_ffHeldN) return;
+  bool whole = (g_ffDone & g_ffMask) == g_ffMask;
+  if (whole || now - g_ffStartMs >= FILM_HOLD_MS) filmRelease(whole);
+}
+
+// udpRxTask only. Always true - the fragment arrived, so it is acknowledged even when the
+// decoders are behind and it has to be dropped: counted as lost, it made the server cut its
+// rate for everything (27.11). The decoders then just show the newest frame they get to.
+static bool filmCollect(const uint8_t* rx, int n, uint32_t seq) {
+  if (!g_filmReady || n <= FILM_HDR_BYTES) return true;
+  uint16_t frame = rdU16(rx + 8);
+  uint8_t  band = rx[10], frag = rx[11], frags = rx[12];
+  uint8_t  tx = rx[13], ty = rx[14], tw = rx[15], th = rx[16];
+  uint16_t scanLen = rdU16(rx + 17);
+  uint16_t frameBands = rdU16(rx + 19);
+  uint8_t  half = (rx[1] & DG_FLAG_FILM_HALF) ? 1 : 0;
+  uint32_t part = (uint32_t)(n - FILM_HDR_BYTES);
+  if (band >= FILM_MAX_BANDS || frags == 0 || frags > FILM_MAX_FRAGS || frag >= frags ||
+      tw == 0 || tw > (half ? 2 * FILM_MAX_W_TILES : FILM_MAX_W_TILES) || th == 0 || th > FILM_BAND_H_TILES ||
+      (half && ((tw & 1) || (th & 1))) ||
+      tx + tw > TILES_X || ty + th > TILES_Y || scanLen == 0 || scanLen > FILM_SCAN_MAX ||
+      (uint32_t)frag * FILM_FRAG_BYTES + part > scanLen) {
+    g_filmErr = g_filmErr + 1;
+    return true;
+  }
+  if (!g_ffAny || (int16_t)(frame - g_ffFrame) > 0) {
+    // A newer frame starts: whatever of the last one is complete goes now (the rest was lost) -
+    // or, while the previous frame is still on its way to the screen, waits with the new one.
+    filmRelease(false);
+    g_ffAny = true;
+    g_ffFrame = frame;
+    g_ffMask = frameBands;
+    g_ffDone = 0;
+    g_ffStartMs = millis();
+  }
+  FilmBuf* b = g_film[band];
+  FilmBuf* f = nullptr;
+  for (int s = 0; s < FILM_SLOTS; s++)
+    if (b[s].state == 1 && b[s].frame == frame) { f = &b[s]; break; }
+  if (!f) {
+    // Older than what this band already has (or this very frame, complete already): useless.
+    for (int s = 0; s < FILM_SLOTS; s++) {
+      if (b[s].state == 0) continue;
+      int16_t d = (int16_t)(b[s].frame - frame);
+      if (d > 0 || (d == 0 && b[s].state != 1)) return true;
+    }
+    // A newer frame: an older one still collecting would only be stale once complete.
+    for (int s = 0; s < FILM_SLOTS; s++)
+      if (b[s].state == 1) { b[s].state = 0; g_filmDropped = g_filmDropped + 1; }
+    for (int s = 0; s < FILM_SLOTS; s++)
+      if (b[s].state == 0) { f = &b[s]; break; }
+    if (!f) { g_filmBusy = g_filmBusy + 1; return true; }
+    f->frame = frame; f->frags = frags; f->got = 0; f->mask = 0; f->scanLen = scanLen;
+    f->tx = tx; f->ty = ty; f->tw = tw; f->th = th; f->seq = seq; f->half = half;
+    f->state = 1;
+  }
+  if (f->frags != frags || f->scanLen != scanLen || f->half != half) { g_filmErr = g_filmErr + 1; return true; }
+  if (f->mask & (1u << frag)) return true;
+  memcpy(f->mem + JPEG_HDR_RESERVE + (uint32_t)frag * FILM_FRAG_BYTES, rx + FILM_HDR_BYTES, part);
+  f->mask |= 1u << frag;
+  if ((int32_t)(seq - f->seq) < 0) f->seq = seq;
+  if (++f->got == frags) {
+    // Held until the newest frame is whole (see filmRelease); a late band of an older frame
+    // joins the held ones too and goes with them (tileSeq keeps it from painting over newer).
+    FilmJob j = { band, (uint8_t)(f - b), FILM_DIRECT, 0 };
+    filmHold(j, f);
+  }
+  return true;
+}
+
+// One decoded 16-line block of a band, tile by tile, only where nothing newer has been drawn
+// (the same rule as drawDatagram, under the same lock): into buffer bk, the frame's own (page
+// flipping), or onto the screen (FILM_DIRECT).
+static void filmPut(uint8_t bk, int x, int y, int w, int h, const uint16_t* src, int stride) {
+  if (bk == FILM_DIRECT) fbBlit(x, y, w, h, src, stride);
+  else fbBlitTo(s_fbs[bk], x, y, w, h, src, stride);
+}
+static inline void filmMark(uint8_t bk, uint16_t t, uint32_t seq) {
+  tileSeq[t] = seq;
+  if (bk == FILM_DIRECT) { tverMark(t, seq); return; }
+  g_tver[bk][t] = seq;
+  g_twrit[t] = 1;
+}
+
+static void filmBlitRow(uint8_t bk, uint8_t tx, uint8_t ty, uint8_t tw, uint32_t seq, const uint16_t* src, uint16_t w) {
+  uint16_t t0 = ty * TILES_X + tx;
+  uint16_t x0 = tx * TILE_W, y0 = ty * TILE_H;
+  xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  uint64_t fresh = 0;
+  for (uint8_t i = 0; i < tw; i++)
+    if ((int32_t)(seq - tileSeq[t0 + i]) > 0) fresh |= 1ull << i;
+  for (uint8_t a = 0; a < tw;) {
+    if (!((fresh >> a) & 1)) { a++; continue; }
+    uint8_t e = a;
+    while (e < tw && ((fresh >> e) & 1)) e++;
+    filmPut(bk, x0 + a * TILE_W, y0, (e - a) * TILE_W, TILE_H, src + a * TILE_W, w);
+    a = e;
+  }
+  for (uint8_t i = 0; i < tw; i++)
+    if ((fresh >> i) & 1) filmMark(bk, t0 + i, seq);
+  xSemaphoreGive(g_fbLock);
+  if (!fresh) g_filmStale = g_filmStale + 1;
+}
+
+// A decoded block of a half-size scan (16 rows of sw px) onto two tile rows, each pixel doubled
+// both ways, only where nothing newer has been drawn (the rule of filmBlitRow).
+static void filmBlitRowX2(uint8_t bk, uint8_t tx, uint8_t ty, uint8_t tw, uint32_t seq, const uint16_t* src, uint16_t sw) {
+  static uint16_t line[LCD_W];   // filled and used under g_fbLock only
+  uint16_t t0 = ty * TILES_X + tx;
+  uint16_t x0 = tx * TILE_W, y0 = ty * TILE_H;
+  xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  uint64_t fresh = 0;
+  for (uint8_t i = 0; i < tw; i++)
+    if ((int32_t)(seq - tileSeq[t0 + i]) > 0) fresh |= 1ull << i;
+  for (uint8_t r = 0; r < TILE_H; r++) {
+    const uint16_t* s = src + (size_t)(r >> 1) * sw;
+    for (uint16_t x = 0; x < (uint16_t)tw * TILE_W / 2; x++) { line[2 * x] = s[x]; line[2 * x + 1] = s[x]; }
+    for (uint8_t a = 0; a < tw;) {
+      if (!((fresh >> a) & 1)) { a++; continue; }
+      uint8_t e = a;
+      while (e < tw && ((fresh >> e) & 1)) e++;
+      filmPut(bk, x0 + a * TILE_W, y0 + r, (e - a) * TILE_W, 1, line + a * TILE_W, 0);
+      a = e;
+    }
+  }
+  for (uint8_t i = 0; i < tw; i++)
+    if ((fresh >> i) & 1) filmMark(bk, t0 + i, seq);
+  xSemaphoreGive(g_fbLock);
+  if (!fresh) g_filmStale = g_filmStale + 1;
+}
+
+static bool filmDecode(FilmBuf& f, uint8_t* blk, uint8_t bk) {
+  uint16_t w = f.tw * TILE_W, h = f.th * TILE_H;
+  if (f.half) { w /= 2; h /= 2; }
+  uint16_t tablesLen = g_filmTablesLen;
+  int off = jpegAssembleWith(f.mem, w, h, f.scanLen, g_filmTables, tablesLen);
+  if (off < 0) { g_filmErr = g_filmErr + 1; return false; }
+  bool ok = false;
+  jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+  cfg.output_type  = JPEG_PIXEL_FORMAT_RGB565_BE;
+  cfg.block_enable = true;
+  jpeg_dec_handle_t dec = nullptr;
+  if (jpeg_dec_open(&cfg, &dec) != JPEG_ERR_OK) { g_filmErr = g_filmErr + 1; return false; }
+  jpeg_dec_io_t io = {};
+  io.inbuf     = f.mem + off;
+  io.inbuf_len = JPEG_HDR_RESERVE - off + f.scanLen + 2;
+  jpeg_dec_header_info_t info = {};
+  int cnt = 0;
+  if (jpeg_dec_parse_header(dec, &io, &info) == JPEG_ERR_OK && info.width == w && info.height == h &&
+      jpeg_dec_get_process_count(dec, &cnt) == JPEG_ERR_OK) {
+    io.outbuf = blk;
+    ok = true;
+    for (int k = 0; k < cnt && k < (f.half ? f.th / 2 : f.th); k++) {
+      if (jpeg_dec_process(dec, &io) != JPEG_ERR_OK) { g_filmErr = g_filmErr + 1; ok = false; break; }
+      if (g_scanMode) { ok = false; break; }   // the scanner page covers the picture now
+      if (f.half) {
+        // 16 rows of the half-size scan = two tile rows on the screen.
+        for (int j = 0; j < 2 && 2 * k + j < f.th; j++)
+          filmBlitRowX2(bk, f.tx, f.ty + 2 * k + j, f.tw, f.seq, (const uint16_t*)blk + (size_t)j * 8 * w, w);
+      } else {
+        filmBlitRow(bk, f.tx, f.ty + k, f.tw, f.seq, (const uint16_t*)blk, w);
+      }
+    }
+  } else {
+    g_filmErr = g_filmErr + 1;
+  }
+  jpeg_dec_close(dec);
+  return ok;
+}
+
+static void filmTask(void* arg) {
+  const int core = (int)(intptr_t)arg;
+  const size_t blkBytes = (size_t)FILM_MAX_W_TILES * TILE_W * TILE_H * 2;
+  // Internal RAM decodes ~20% faster than PSRAM, but only while WiFi keeps enough of it:
+  // film running, the internal heap bottoms out near 30 KB (27.11), so only core 1's decoder
+  // (the one WiFi does not share) gets an internal block; core 0's stays in PSRAM.
+  uint8_t* blk = nullptr;
+  if (core == 1 && heap_caps_get_free_size(MALLOC_CAP_INTERNAL) > blkBytes + 20000)
+    blk = (uint8_t*)heap_caps_aligned_alloc(16, blkBytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  bool internal = blk != nullptr;
+  g_filmBlkInternal[core] = internal;
+  if (!blk) blk = (uint8_t*)heap_caps_aligned_alloc(16, blkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  Serial.printf("[film] dekoder na rdzeniu %d, bufor bloku %s\n", core, internal ? "RAM" : "PSRAM");
+  for (;;) {
+    FilmJob j;
+    if (xQueueReceive(filmQ[core], &j, portMAX_DELAY) != pdTRUE) continue;
+    FilmBuf& f = g_film[j.band][j.slot];
+    // A newer frame of this band already complete (queued or on the other core): this one
+    // could only be painted over at once - skip it (27.11: ~1 in 8 decodes went to waste).
+    bool newer = false;
+    for (int s = 0; s < FILM_SLOTS; s++) {
+      const FilmBuf& o = g_film[j.band][s];
+      if (s != j.slot && o.state == 2 && (int16_t)(o.frame - f.frame) > 0) { newer = true; break; }
+    }
+    if (newer) {
+      g_filmSkipped = g_filmSkipped + 1;
+      f.state = 0;
+      filmBandDone(j, false);
+      continue;
+    }
+    uint32_t t0 = micros();
+    bool ok = blk && !g_scanMode && filmDecode(f, blk, j.back);
+    g_filmUs[core] = g_filmUs[core] + (micros() - t0);
+    g_filmDone[core] = g_filmDone[core] + 1;
+    f.state = 0;
+    filmBandDone(j, ok);
+  }
+}
+
+// Puts a film frame, decoded whole into its own buffer, on show: once the switch asked for before
+// has happened (until then the buffer on show is not settled), the buffer takes from the one on
+// show every tile it is behind on (fbCatchUp) and the panel is told to read it from the next
+// refresh on. Dropped (never shown) when switching went off meanwhile - the scanner page, another
+// screen, fbHome.
+static void filmPresentTask(void*) {
+  for (;;) {
+    uint8_t k;
+    if (xQueueReceive(presentQ, &k, portMAX_DELAY) != pdTRUE) continue;
+    uint32_t t0 = millis();
+    while (s_fbShown != s_fbAsked && millis() - t0 < 120) xSemaphoreTake(g_flipSem, pdMS_TO_TICKS(30));
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    if (flipOn() && s_fbShown == s_fbAsked && k != s_fbShown) {
+      fbCatchUp(s_fbShown, k);
+      lcdShow(k);
+      g_flips = g_flips + 1;
+      g_filmPresented = g_filmPresented + 1;
+    } else {
+      g_flipDrops = g_flipDrops + 1;
+    }
+    g_asmBuf = -1;
+    xSemaphoreGive(g_fbLock);
+  }
+}
+#endif
+
+// A touch on the panel's own controls: the bottom bar, or anything on the scanner page.
+static void handleUi(const UiEvt& e) {
+  if (e.kind == UI_DOWN) {
+    if (e.scan) {
+      if (!g_scanMode) return;
+      if (e.y >= SCAN_BAR_Y - 10) {
+        int b = e.x / SCAN_BTN_STEP;
+        if (b >= SCAN_BTN_COUNT) b = SCAN_BTN_COUNT - 1;
+        g_scanBtn = b;
+        scanDrawButton(b, true);
+      } else {
+        g_scanBlockDown = true;
+        g_scanDownX = e.x;
+        g_scanDownY = e.y;
+      }
+    } else if (!g_scanMode) {
+      int b = barButtonAt(e.x);
+      if (b >= 0) { g_barBtn = b; barDrawButton(b, true); }
+    }
+    return;
+  }
+
+  // UI_UP
+  if (e.scan) {
+    if (g_scanBtn >= 0) {
+      int b = g_scanBtn;
+      g_scanBtn = -1;
+      if (!g_scanMode) return;
+      scanDrawButton(b, false);
+      int at = e.x / SCAN_BTN_STEP;
+      if (at >= SCAN_BTN_COUNT) at = SCAN_BTN_COUNT - 1;
+      if (at != b || e.y < SCAN_BAR_Y - 30) return;   // slid off the button: no press
+      if (b == SCAN_BTN_SCREEN) scanLeave();
+      else sendScanCmd(SCAN_BTN_CMD[b]);
+    } else if (g_scanBlockDown) {
+      g_scanBlockDown = false;
+      // A tap on a radio's block turns that radio's sound on or off - at once, as there is no
+      // double tap to wait for here.
+      if (g_scanMode && abs((int)e.x - g_scanDownX) <= 30 && abs((int)e.y - g_scanDownY) <= 30 &&
+          e.y < SCAN_BAR_Y) {
+        int radio = e.y / SCAN_BLOCK_H;
+        if (radio < SCAN_RADIOS) sendScanCmd(SCAN_CMD_SOUND + radio);
+      }
+    }
+    return;
+  }
+  if (g_barBtn >= 0) {
+    int b = g_barBtn;
+    g_barBtn = -1;
+    if (g_scanMode) return;
+    barDrawButton(b, false);
+    if (barButtonAt(e.x) != b || e.y > BAR_SY + BAR_H + 20) return;
+    if (b < BAR_LEFT_ICONS || b == BAR_CAM) {
+      // 1 is the server's scanner screen (waterfall, the top bar stays); the panel's own full-screen
+      // scanner page now only opens by itself on a transmission (scanPop), if that is on.
+      screenSet(b == BAR_CAM ? 5 : (uint8_t)b);
+    } else if (b == 5) {
+      if (g_screen == 0) sendView(VIEW_RESET, 0, 0, 0);   // LUPA on / off
+    } else if (b == 6) {
+      linkSendOpt(OPT_DARK, 1);                            // dark mode on / off (the server confirms)
+    } else if (b == 8) {
+      linkSendOpt(OPT_MUTEALL, 1);                         // all sound on / off (the server confirms)
+    } else {
+      g_screenOff = true;
+      backlightSet(false);
+    }
+  }
+}
+
+static void drawTask(void*) {
+  bool     inFrame   = false;
+  uint32_t frameT0   = 0;
+  uint32_t lastBytes = 0, lastRate = 0, lastScan = 0, lastBar = 0;
+  uint32_t framesThisWindow = 0;
+  bool     otaShown = false;
+
+  // The end of a frame, whichever transport delivered it: count it and (over TCP) acknowledge
+  // it. Nothing has to be flushed - the panel already shows whatever is in the frame buffer.
+  auto closeFrame = [&](uint32_t ackSeq, bool tcpAck) {
+    inFrame = false;
+    uint32_t now    = millis();
+    uint16_t blitMs = (uint16_t)(now - frameT0);
+    framesThisWindow++;
+    g_stats.framesDrawn = g_stats.framesDrawn + 1;
+    if (g_stats.framesDrawn == 1 && !g_scanMode) barPaintAll();   // the splash covered the bar
+    g_stats.blitMs = blitMs;
+    g_stats.rssi   = WiFi.RSSI();
+    if (now - lastRate >= 1000) {
+      uint32_t elapsed = now - lastRate;
+      g_stats.fps10 = (uint16_t)((framesThisWindow * 10000UL + elapsed / 2) / elapsed);
+      g_stats.kbps = (uint16_t)((g_stats.bytesIn - lastBytes) / 1024);
+      framesThisWindow = 0;
+      lastBytes = g_stats.bytesIn;
+      lastRate  = now;
+      if (g_set.stats) g_barDirty = true;
+    }
+    if (tcpAck) sendAck(ackSeq, blitMs, g_stats.fps10);
+  };
+  auto beginJob = [&]() {
+    if (!inFrame) { inFrame = true; frameT0 = millis(); }
+  };
+
+  for (;;) {
+    UiEvt ev;
+    while (xQueueReceive(uiQ, &ev, 0) == pdTRUE) handleUi(ev);
+
+    // The panel turned upside down or back (OPT_ROTATE): buffer 0 on show, every buffer black,
+    // the bar drawn turned at its new place, and the whole picture asked for again (what came
+    // before this was drawn the old way round).
+    if (g_rotWant != g_rotNow && !g_scanMode) {
+      fbHome();
+      xSemaphoreTake(g_fbLock, portMAX_DELAY);
+      g_rotNow = g_rotWant;
+      g_rot180 = g_rotNow == 1;
+      g_rot90 = g_rotNow == 2;
+      g_mirrorPhys = g_rot180 ? 0 : MIRROR_Y;
+      g_barPhys = g_rot180 ? WS_H : 0;
+      for (int k = 0; k < s_nfbs; k++) memset(s_fbs[k], 0, (size_t)LCD_W * LCD_H * 2);
+      g_wf[0].lastMs = g_wf[1].lastMs = 0;
+      if (g_tver[0]) {
+        for (int k = 0; k < 3; k++) {
+          memset(g_tver[k], 0, sizeof(uint32_t) * TILES_X * TILES_Y);
+          g_tverOk[k] = k == s_fbAsked;
+        }
+        memset(g_twrit, 0, sizeof(g_twrit));
+      }
+      xSemaphoreGive(g_fbLock);
+      gfx.setRotation(g_rot180 ? 2 : 0);
+      barPaintAll();
+      linkRequestFullRefresh();
+    }
+
+    // Brightness, contrast or gamma changed: the bar in the new colours.
+    if (g_barRepaint && !g_scanMode) {
+      g_barRepaint = false;
+      barLutBuild();
+      barPaintAll();
+    }
+    // The bar's text asked for (the zoom while two fingers pinch, ...): at once, up to 10 times a
+    // second, also while pictures keep coming (the idle branch below waits for a quiet moment).
+    {
+      static uint32_t lastText = 0;
+      uint32_t now = millis();
+      if (g_barDirty && !g_scanMode && now - lastText >= 100 && (g_stats.framesDrawn != 0 || !g_stats.connected)) {
+        lastText = now;
+        g_barDirty = false;
+        barDrawText();
+      }
+    }
+    // Settings changed from the server, kept once the slider has stopped moving.
+    if (g_setDirtyMs && millis() - g_setDirtyMs > 3000) {
+      g_setDirtyMs = 0;
+      settingsSave();
+      lcdResync();
+    }
+
+    if (g_scanToggle) {
+      // An opening the transmission asked for waits until no finger is on the mirror: it would
+      // otherwise yank the picture away mid-drag (and cancel the touch in Windows).
+      bool hold = !g_scanMode && g_scanAuto && g_touchBusy;
+      if (!hold) {
+        portENTER_CRITICAL(&g_scanMux);
+        g_scanToggle = false;
+        bool open = !g_scanMode;
+        portEXIT_CRITICAL(&g_scanMux);
+        g_barBtn = -1;
+        if (open) scanEnter(); else scanLeave();
+      }
+    }
+
+    StripJob job;
+    if (xQueueReceive(drawQ, &job, pdMS_TO_TICKS(20)) != pdTRUE) {
+#if !WS_NO_UDP
+      // Over UDP a frame's last datagram may be lost, and nothing else would end the frame.
+      // It is not counted: only a frame the panel saw the end of is one.
+      if (inFrame && g_udpSession != 0) inFrame = false;
+#endif
+      uint32_t now = millis();
+      if (g_scanMode) {
+        if (now - lastScan >= SCAN_FRAME_MS) { lastScan = now; scanDrawUpdate(); }
+      } else {
+        showServerTextIfFirst();
+        if (g_barBtnDirty) {
+          g_barBtnDirty = false;
+          barDrawButton(5, g_barBtn == 5);
+        }
+        if (g_barDarkDirty) {
+          g_barDarkDirty = false;
+          barDrawButton(6, g_barBtn == 6);
+        }
+        if (g_barMuteDirty) {
+          g_barMuteDirty = false;
+          barDrawButton(8, g_barBtn == 8);
+        }
+        if (!(g_dbg & 8) && (g_barDirty || now - lastBar >= 1000)) {
+          lastBar = now;
+          if (g_stats.framesDrawn != 0 || !g_stats.connected) {
+            g_barDirty = false;
+            barDrawText();
+          }
+        }
+      }
+      if (g_otaActive && !otaShown) {
+        otaShown = true;
+        splash("Aktualizacja", "wgrywanie nowego firmware...", "obraz moze migac", 1);
+      }
+      if (g_restartPending) {
+        splash("Zapisano", g_restartMsg, "Restart...", 1);
+        delay(600);
+        ESP.restart();
+      }
+      continue;
+    }
+
+    if (g_scanMode) {
+      if (job.kind == JOB_FRAME_END) closeFrame(job.seq, true);
+#if !WS_NO_UDP
+      else if (job.kind == JOB_DGRAM) xQueueSend(dgFreeQ, &job.slot, 0);
+      else if (job.kind == JOB_UFRAME_END) { /* nothing held */ }
+#endif
+      else xQueueSend(freeQ, &job.slot, 0);
+      continue;
+    }
+
+    if (!inFrame) showServerTextIfFirst();
+
+    if (job.kind == JOB_STRIP) {
+      beginJob();
+      xSemaphoreTake(g_fbLock, portMAX_DELAY);
+      fbBlit(job.x, job.y, job.w, job.h, (const uint16_t*)pool[job.slot], job.w);
+      fbUntracked();
+      xSemaphoreGive(g_fbLock);
+      xQueueSend(freeQ, &job.slot, 0);
+      continue;
+    }
+
+    if (job.kind == JOB_JPEG) {
+      beginJob();
+      uint32_t t0 = micros();
+      bool opened = jpegDec.openRAM(pool[job.slot] + job.off, job.len, jpegNoDraw);
+      g_perfOpenUs = g_perfOpenUs + (micros() - t0);
+      if (opened) {
+        jpegDec.setPixelType(RGB565_BIG_ENDIAN);
+        jpegDec.setFramebuffer(g_stage);
+        bool ok = jpegDec.decode(0, 0, 0) != 0;
+        jpegDec.close();
+        g_perfJpegUs = g_perfJpegUs + (micros() - t0);
+        g_perfJpegN  = g_perfJpegN + 1;
+        g_perfJpegPx = g_perfJpegPx + (uint32_t)job.w * job.h;
+        if (ok) {
+          xSemaphoreTake(g_fbLock, portMAX_DELAY);
+          fbBlit(job.x, job.y, job.w, job.h, g_stage, job.w);
+          fbUntracked();
+          xSemaphoreGive(g_fbLock);
+        }
+      }
+      xQueueSend(freeQ, &job.slot, 0);
+      continue;
+    }
+
+#if !WS_NO_UDP
+    if (job.kind == JOB_DGRAM) {
+      const uint8_t* d = dgRing + (size_t)job.slot * DG_MAX_BYTES;
+      if (job.x == g_udpSession) {
+        if (g_tileSeqReset) {
+          g_tileSeqReset = false;
+          xSemaphoreTake(g_fbLock, portMAX_DELAY);
+          memset(tileSeq, 0, sizeof(tileSeq));
+          // The seqs start again: the tile versions mean nothing now; the buffer on show is the
+          // picture, the others take all of it at their next switch.
+          if (g_tver[0]) {
+            for (int k = 0; k < 3; k++) memset(g_tver[k], 0, sizeof(uint32_t) * TILES_X * TILES_Y);
+            memset(g_twrit, 0, sizeof(g_twrit));
+            for (int k = 0; k < 3; k++) g_tverOk[k] = k == s_fbAsked;   // on show, or about to be
+          }
+          xSemaphoreGive(g_fbLock);
+        }
+        beginJob();
+        bool frameEnd = drawDatagram(d, job.len, job.seq);
+        xQueueSend(dgFreeQ, &job.slot, 0);
+        if (frameEnd) closeFrame(job.seq, false);
+      } else {
+        xQueueSend(dgFreeQ, &job.slot, 0);
+      }
+      continue;
+    }
+#endif
+
+#if !WS_NO_UDP
+    if (job.kind == JOB_UFRAME_END) {
+      if (job.x == g_udpSession) { beginJob(); closeFrame(job.seq, false); }
+      continue;
+    }
+#endif
+
+    closeFrame(job.seq, true);   // JOB_FRAME_END
+  }
+}
+
+// ---------------------------------------------------------------- splash / provisioning
+
+// Three lines in the middle of the mirror's area; the bottom bar stays. l2Size 2 draws the
+// second line large (the IP address shown while waiting for the server).
+static void splash(const char* l1, const char* l2, const char* l3, uint8_t l2Size) {
+  fbHome();   // gfx draws into buffer 0
+  if (g_fbLock) {
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    fbUntracked();
+    xSemaphoreGive(g_fbLock);
+  }
+  gfx.fillRect(0, MIRROR_Y, LCD_W, WS_H, TFT_BLACK);
+  gfx.setTextSize(1);
+  gfx.setTextPadding(0);
+  gfx.setTextDatum(textdatum_t::middle_center);
+  gfx.setTextColor(TFT_WHITE, TFT_BLACK);
+  gfx.setFont(&fonts::FreeSansBold24pt7b);
+  gfx.drawString(l1, LCD_W / 2, MIRROR_Y + 170);
+  if (l2) {
+    gfx.setFont(l2Size >= 2 ? &fonts::FreeSansBold24pt7b : &fonts::FreeSans18pt7b);
+    gfx.drawString(l2, LCD_W / 2, MIRROR_Y + 250);
+  }
+  if (l3) {
+    gfx.setFont(&fonts::FreeSans12pt7b);
+    gfx.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    gfx.drawString(l3, LCD_W / 2, MIRROR_Y + 310);
+  }
+}
+
+static WebServer portal(80);
+static DNSServer dnsServer;
+
+static const char PORTAL_HTML[] PROGMEM =
+  "<!doctype html><meta charset=utf-8>"
+  "<meta name=viewport content='width=device-width,initial-scale=1'>"
+  "<title>Waveshare Monitor</title>"
+  "<style>body{font:16px system-ui;margin:0;padding:24px;background:#111;color:#eee}"
+  "h1{font-size:20px}label{display:block;margin:14px 0 4px}"
+  "input{width:100%;padding:10px;border-radius:8px;border:1px solid #444;"
+  "background:#1c1c1c;color:#eee;box-sizing:border-box}"
+  "button{margin-top:20px;width:100%;padding:12px;border:0;border-radius:8px;"
+  "background:#f5c518;font-weight:600}p{color:#999;font-size:13px}</style>"
+  "<h1>Waveshare Monitor &mdash; konfiguracja</h1><form method=POST action=/save>"
+  "<label>Sie&#263; WiFi (SSID)</label><input name=ssid required>"
+  "<label>Has&#322;o</label><input name=pass type=password>"
+  "<label>IP serwera <span style=color:#777>(puste = szukaj automatycznie)</span></label>"
+  "<input name=host placeholder=192.168.1.10>"
+  "<button type=submit>Zapisz i uruchom ponownie</button></form>"
+  "<p>Po zapisaniu monitor po&#322;&#261;czy si&#281; z sieci&#261; "
+  "i sam znajdzie serwer w LAN.</p>";
+
+static void runProvisioning() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("WS-Monitor-Setup");
+  delay(300);
+  splash("Konfiguracja", "WiFi: WS-Monitor-Setup", "http://192.168.4.1", 1);
+
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  portal.onNotFound([]() { portal.send_P(200, "text/html", PORTAL_HTML); });
+  portal.on("/", []() { portal.send_P(200, "text/html", PORTAL_HTML); });
+  portal.on("/save", HTTP_POST, []() {
+    settingsSaveWifi(portal.arg("ssid").c_str(), portal.arg("pass").c_str(),
+                     portal.arg("host").c_str());
+    portal.send(200, "text/html",
+                "<meta charset=utf-8><body style='font:16px system-ui;"
+                "background:#111;color:#eee;padding:24px'>Zapisano. Restart...");
+    delay(400);
+    ESP.restart();
+  });
+  portal.begin();
+
+  for (;;) {
+    dnsServer.processNextRequest();
+    portal.handleClient();
+    delay(2);
+  }
+}
+
+// ---------------------------------------------------------------- settings web server
+
+static volatile uint8_t g_cpuLoad[2] = {0, 0};
+
+// Load of each core from how much of the last second its idle task ran. Read straight from the
+// two idle tasks' run-time counters - NOT with uxTaskGetSystemState(), as the CYD firmware did:
+// that walks every task (stack high-water marks included) inside a critical section, and the
+// millisecond or two with interrupts off on core 1 made the LCD's bounce-buffer interrupt late,
+// which showed as the picture jumping every few seconds (measured: 22 jumps in 70 s with it,
+// none without).
+static void sampleCpuLoad() {
+  static uint32_t lastMs = 0;
+  static uint64_t lastUs = 0;
+  static uint64_t lastIdle[2] = {0, 0};
+  uint32_t now = millis();
+  if (now - lastMs < 1000) return;
+  lastMs = now;
+
+  uint64_t us = esp_timer_get_time();
+  for (int c = 0; c < 2; c++) {
+    uint64_t idle = ulTaskGetIdleRunTimeCounterForCore(c);
+    if (lastUs != 0 && us > lastUs) {
+      int load = 100 - (int)(100ULL * (idle - lastIdle[c]) / (us - lastUs));
+      g_cpuLoad[c] = (uint8_t)constrain(load, 0, 100);
+    }
+    lastIdle[c] = idle;
+  }
+  lastUs = us;
+}
+
+static String settingsStateJson() {
+#if !WS_NO_UDP
+  char udp[400];
+  // film: [decoded on core 0, core 1, decode us core 0, core 1, bands given up incomplete,
+  //        fragments refused (decoders behind), blocks not drawn (newer there), errors,
+  //        free stack of the two decoder tasks in bytes]
+  snprintf(udp, sizeof(udp),
+    ",\"udp\":%s,\"udpReady\":%s,\"rxDgrams\":%lu,\"rxDrops\":%lu,\"rxStale\":%lu,\"maxRxGapMs\":%lu,"
+    "\"filmReady\":%s,\"film\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%lu,%d,%d,%lu,%lu,%lu,%lu]",
+    g_udpSession != 0 ? "true" : "false", g_udpReady ? "true" : "false",
+    (unsigned long)g_rxDgrams, (unsigned long)g_rxDrops, (unsigned long)g_rxStale,
+    (unsigned long)g_rxMaxGapMs,
+    g_filmReady ? "true" : "false",
+    (unsigned long)g_filmDone[0], (unsigned long)g_filmDone[1],
+    (unsigned long)g_filmUs[0], (unsigned long)g_filmUs[1],
+    (unsigned long)g_filmDropped, (unsigned long)g_filmBusy, (unsigned long)g_filmStale,
+    (unsigned long)g_filmErr,
+    g_filmTask[0] ? (unsigned)uxTaskGetStackHighWaterMark(g_filmTask[0]) : 0u,
+    g_filmTask[1] ? (unsigned)uxTaskGetStackHighWaterMark(g_filmTask[1]) : 0u,
+    (unsigned long)g_filmSkipped, g_filmBlkInternal[0] ? 1 : 0, g_filmBlkInternal[1] ? 1 : 0,
+    (unsigned long)g_filmWhole, (unsigned long)g_filmPart, (unsigned long)g_filmPresented, (unsigned long)g_filmDirect);
+#else
+  const char* udp = "";
+#endif
+  // The scan-out's events (see LcdStats in board.h): the last 16 as [ms since boot, "J"|"V", us].
+  char lcd[700];
+  int lp = snprintf(lcd, sizeof(lcd),
+                    ",\"lcdFrames\":%lu,\"lcdJumps\":%lu,\"lcdVlates\":%lu,\"lcdMaxJumpUs\":%lu,\"lcdMaxVlateUs\":%lu,\"nowMs\":%lu,\"lcdLast\":[",
+                    (unsigned long)s_lcd.frames, (unsigned long)s_lcd.jumps, (unsigned long)s_lcd.vlates,
+                    (unsigned long)s_lcd.maxJumpUs, (unsigned long)s_lcd.maxVlateUs,
+                    (unsigned long)(esp_timer_get_time() / 1000));
+  uint32_t total = s_lcd.jumps + s_lcd.vlates;
+  uint32_t nh = total < 16 ? total : 16;
+  for (uint32_t k = 0; k < nh && lp < (int)sizeof(lcd) - 40; k++) {
+    uint8_t i = (s_lcd.head + 16 - nh + k) & 15;
+    lp += snprintf(lcd + lp, sizeof(lcd) - lp, "%s[%lu,\"%c\",%ld]", k ? "," : "",
+                   (unsigned long)s_lcd.atMs[i], s_lcd.kind[i], (long)s_lcd.val[i]);
+  }
+  snprintf(lcd + lp, sizeof(lcd) - lp, "]");
+  // Page flipping: buffers in use, the one on show, switches made / frames dropped, tiles caught up.
+  char fbs[140];
+  snprintf(fbs, sizeof(fbs), ",\"fbs\":%u,\"fbShown\":%u,\"flips\":%lu,\"flipDrops\":%lu,\"flipTiles\":%lu",
+           (unsigned)(g_tver[0] ? s_nfbs : 1), (unsigned)s_fbShown, (unsigned long)g_flips,
+           (unsigned long)g_flipDrops, (unsigned long)g_flipTiles);
+  char buf[2400];
+  snprintf(buf, sizeof(buf),
+    "{\"connected\":%s,\"contrast\":%d,\"gamma\":%d,\"sharpen\":%u,\"dither\":%s,\"scale\":%u,"
+    "\"srcRes\":%u,\"backlight\":%s,\"stats\":%s,\"scanPop\":%s,\"twoFinger\":%u,\"mouse\":%s,"
+    "\"deviceFps\":%.1f,\"rssi\":%d,\"kbps\":%u,\"zoom\":%.2f,\"serverTouch\":%s,\"touchesSent\":%lu,"
+    "\"touchChip\":\"%s\",\"touchAddr\":%u,\"touchMax\":[%u,%u],"
+    "\"cpu0\":%u,\"cpu1\":%u,\"heapFree\":%u,\"heapMin\":%u,\"psramFree\":%u,\"uptime\":%lu,"
+    "\"scan\":%s,\"touchX\":%u,\"touchY\":%u,\"serverIp\":\"%s\",\"ip\":\"%s\","
+    "\"perf\":[%lu,%lu,%lu,%lu,%lu]%s%s%s}",
+    g_stats.connected ? "true" : "false",
+    g_set.contrast, g_set.gamma, g_set.sharpen, g_set.dither ? "true" : "false", g_set.scaleMode,
+    g_set.srcRes, g_set.backlight ? "true" : "false", g_set.stats ? "true" : "false",
+    g_set.scanPop ? "true" : "false", g_set.twoFinger, g_set.mouse ? "true" : "false",
+    g_stats.fps10 / 10.0, (int)g_stats.rssi, g_stats.kbps, g_zoom100 / 100.0,
+    g_serverTouch ? "true" : "false", (unsigned long)g_touchesSent,
+    g_touchOk ? s_gtId : "brak", s_gtAddr, s_gtMaxX, s_gtMaxY,
+    (unsigned)g_cpuLoad[0], (unsigned)g_cpuLoad[1], (unsigned)ESP.getFreeHeap(),
+    (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram(), (unsigned long)(millis() / 1000),
+    g_scanMode ? "true" : "false", (unsigned)g_touchX, (unsigned)g_touchY, g_serverIp, g_ipStr,
+    (unsigned long)g_perfJpegUs, (unsigned long)g_perfJpegN, (unsigned long)g_perfJpegPx,
+    (unsigned long)g_perfBlitUs, (unsigned long)g_perfOpenUs,
+    udp, lcd, fbs);
+  return String(buf);
+}
+
+static void handleApiState() {
+  portal.send(200, "application/json", settingsStateJson());
+}
+
+static void handleApiSet() {
+  String key = portal.arg("key");
+  long value = portal.arg("value").toInt();
+  // A drag's intermediate ticks pass commit=0: the value goes over the link but not to flash,
+  // since every NVS write stalls both cores (and here also the LCD for a moment).
+  bool commit = portal.arg("commit") != "0";
+
+  if (key == "contrast") {
+    value = constrain(value, -64, 64);
+    linkSendOpt(OPT_CONTRAST, (int16_t)value);
+    g_set.contrast = (int16_t)value;
+  } else if (key == "gamma") {
+    value = constrain(value, 50, 300);
+    linkSendOpt(OPT_GAMMA, (int16_t)value);
+    g_set.gamma = (int16_t)value;
+  } else if (key == "sharpen") {
+    value = constrain(value, 0, 100);
+    linkSendOpt(OPT_SHARPEN, (int16_t)value);
+    g_set.sharpen = (uint8_t)value;
+  } else if (key == "dither") {
+    value = value ? 1 : 0;
+    linkSendOpt(OPT_DITHER, (int16_t)value);
+    g_set.dither = (uint8_t)value;
+  } else if (key == "scale") {
+    value = constrain(value, 0, 2);
+    linkSendOpt(OPT_SCALE_MODE, (int16_t)value);
+    g_set.scaleMode = (uint8_t)value;
+  } else if (key == "backlight") {
+    g_set.backlight = value ? 1 : 0;
+    backlightSet(g_set.backlight);
+    linkSendOpt(OPT_BRIGHTNESS, g_set.backlight ? 255 : 0);
+  } else if (key == "refresh") {
+    linkRequestFullRefresh();
+  } else if (key == "stats") {
+    g_set.stats = value ? 1 : 0;
+    g_barDirty = true;
+  } else if (key == "scanpop") {
+    g_set.scanPop = value ? 1 : 0;
+  } else if (key == "twofinger") {
+    g_set.twoFinger = value ? 1 : 0;
+  } else if (key == "mouse") {
+    g_set.mouse = value ? 1 : 0;
+    linkSendOpt(OPT_TOUCH_MODE, g_set.mouse);
+  } else if (key == "res") {
+    // An index into the server's table (Proto.ResTable); the server confirms what it really set.
+    value = constrain(value, 0, 6);
+    g_set.srcRes = (uint8_t)value;
+    linkSendOpt(OPT_SRC_RES, (int16_t)value);
+  } else if (key == "dbg") {
+    g_dbg = (uint32_t)value;
+    portal.send(200, "application/json", settingsStateJson());
+    return;
+  } else if (key == "view") {
+    sendView(VIEW_RESET, 0, 0, 0);
+    portal.send(200, "application/json", settingsStateJson());
+    return;
+  } else if (key == "scan") {
+    if ((value != 0) != g_scanMode) {
+      if (value) g_scanAuto = false;
+      g_scanToggle = true;
+    }
+    portal.send(200, "application/json", settingsStateJson());
+    return;
+  } else {
+    portal.send(400, "application/json", "{\"ok\":false,\"error\":\"nieznany klucz\"}");
+    return;
+  }
+  if (commit) {
+    settingsSave();
+    lcdResync();
+  }
+  portal.send(200, "application/json", settingsStateJson());
+}
+
+static void handleApiWifi() {
+  String ssid = portal.arg("ssid");
+  if (ssid.length() == 0) {
+    portal.send(400, "application/json", "{\"ok\":false,\"error\":\"SSID nie moze byc puste\"}");
+    return;
+  }
+  settingsSaveWifi(ssid.c_str(), portal.arg("pass").c_str(), portal.arg("host").c_str());
+  snprintf(g_restartMsg, sizeof(g_restartMsg), "Nowa siec WiFi");
+  g_restartPending = true;
+  portal.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleApiResetNet() {
+  settingsResetNetwork();
+  snprintf(g_restartMsg, sizeof(g_restartMsg), "Siec zresetowana");
+  g_restartPending = true;
+  portal.send(200, "application/json", "{\"ok\":true}");
+}
+
+// What is on the glass right now, as a 16-bit BMP - to check the picture without looking.
+static void handleScreenshot() {
+  const uint32_t rowBytes = LCD_W * 2, dataBytes = rowBytes * LCD_H, hdrBytes = 14 + 40 + 12;
+  uint8_t h[14 + 40 + 12] = {0};
+  auto w32 = [&](int o, uint32_t v) { h[o] = v; h[o + 1] = v >> 8; h[o + 2] = v >> 16; h[o + 3] = v >> 24; };
+  h[0] = 'B'; h[1] = 'M';
+  w32(2, hdrBytes + dataBytes);
+  w32(10, hdrBytes);
+  w32(14, 40);
+  w32(18, LCD_W);
+  w32(22, (uint32_t)(-LCD_H));           // top-down
+  h[26] = 1; h[28] = 16;
+  w32(30, 3);                            // BI_BITFIELDS
+  w32(34, dataBytes);
+  w32(54, 0xF800); w32(58, 0x07E0); w32(62, 0x001F);
+  // Large writes with Nagle off: one 1.6 KB write per row, Nagle and Windows' delayed ACKs held
+  // the whole picture to about 7 KB/s.
+  const int rowsPerChunk = 16;
+  static uint16_t* chunk = (uint16_t*)heap_caps_malloc(LCD_W * 2 * rowsPerChunk, MALLOC_CAP_SPIRAM);
+  if (!chunk) { portal.send(503, "text/plain", "brak pamieci"); return; }
+  portal.client().setNoDelay(true);
+  portal.setContentLength(hdrBytes + dataBytes);
+  portal.send(200, "image/bmp", "");
+  portal.sendContent((const char*)h, sizeof(h));
+  const uint16_t* shown = s_fbs[s_fbShown];   // the buffer on show
+  for (int y = 0; y < LCD_H; y += rowsPerChunk) {
+    const uint16_t* s = shown + (uint32_t)y * LCD_W;
+    for (int i = 0; i < LCD_W * rowsPerChunk; i++) chunk[i] = __builtin_bswap16(s[i]);
+    portal.sendContent((const char*)chunk, rowBytes * rowsPerChunk);
+  }
+}
+
+// A finger for testing: x,y (panel pixels), held ms (default 80), sliding to x2,y2 if given.
+static void handleApiTouch() {
+  int x = constrain(portal.arg("x").toInt(), 0, LCD_W - 1);
+  int y = constrain(portal.arg("y").toInt(), 0, LCD_H - 1);
+  int x2 = portal.hasArg("x2") ? constrain(portal.arg("x2").toInt(), 0, LCD_W - 1) : x;
+  int y2 = portal.hasArg("y2") ? constrain(portal.arg("y2").toInt(), 0, LCD_H - 1) : y;
+  int ms = portal.hasArg("ms") ? constrain(portal.arg("ms").toInt(), 20, 10000) : 80;
+  portENTER_CRITICAL(&g_simMux);
+  g_simX0 = x; g_simY0 = y; g_simX1 = x2; g_simY1 = y2;
+  g_simStart = millis();
+  g_simMs = ms;
+  portEXIT_CRITICAL(&g_simMux);
+  portal.send(200, "application/json", "{\"ok\":true}");
+}
+
+#if WS_OTA
+// Firmware over WiFi, written with the IDF's OTA calls rather than the Update library. Update
+// erases each flash sector as the data for it arrives; every erase stops both cores' caches,
+// WiFi included, and on this board the stalls added up until the web server gave up waiting
+// for data (measured: the upload died at 320 KB, about 9 KB/s). Here everything the image needs
+// is erased once at the start, from the request's length, before any of it is read - the PC
+// just waits - and the rest is plain writes.
+static esp_ota_handle_t       s_ota = 0;
+static const esp_partition_t* s_otaPart = nullptr;
+static bool                   s_otaOk = false;
+
+static void handleUpdateDone() {
+  bool ok = s_otaOk;
+  portal.send(ok ? 200 : 500, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+  if (ok) {
+    snprintf(g_restartMsg, sizeof(g_restartMsg), "Nowy firmware");
+    g_restartPending = true;
+  } else {
+    linkSendOpt(OPT_PAUSE, 0);
+  }
+  g_otaActive = false;
+}
+
+static void handleUpdateUpload() {
+  HTTPUpload& up = portal.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    g_otaActive = true;
+    s_otaOk = false;
+    linkSendOpt(OPT_PAUSE, 1);   // the picture would only fight the flash writes for the bus
+    s_otaPart = esp_ota_get_next_update_partition(nullptr);
+    size_t len = portal.clientContentLength();   // the file plus a few hundred bytes of form
+    Serial.printf("[ota] %s, %u B, kasuje %s...\n", up.filename.c_str(), (unsigned)len,
+                  s_otaPart ? s_otaPart->label : "?");
+    if (s_otaPart && len > 0 && len <= s_otaPart->size) {
+      esp_err_t e = esp_ota_begin(s_otaPart, len, &s_ota);
+      s_otaOk = e == ESP_OK;
+      if (!s_otaOk) Serial.printf("[ota] esp_ota_begin: %s\n", esp_err_to_name(e));
+    }
+    lcdResync();
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (s_otaOk) {
+      esp_err_t e = esp_ota_write(s_ota, up.buf, up.currentSize);
+      if (e != ESP_OK) { s_otaOk = false; Serial.printf("[ota] esp_ota_write: %s\n", esp_err_to_name(e)); }
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (s_otaOk) {
+      esp_err_t e = esp_ota_end(s_ota);
+      if (e == ESP_OK) e = esp_ota_set_boot_partition(s_otaPart);
+      s_otaOk = e == ESP_OK;
+      Serial.printf("[ota] koniec: %u B, %s\n", (unsigned)up.totalSize, esp_err_to_name(e));
+    }
+    s_ota = 0;
+    lcdResync();
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (s_ota) esp_ota_abort(s_ota);
+    s_ota = 0;
+    s_otaOk = false;
+    g_otaActive = false;
+    Serial.println("[ota] przerwane");
+    linkSendOpt(OPT_PAUSE, 0);
+    lcdResync();
+  }
+}
+#endif
+
+// ---------------------------------------------------------------- JPEG decode benchmark
+//
+// POST /api/jpegbench (multipart, one .jpg): how fast this board decodes one whole JPEG - a
+// film frame - on one core, on both cores at once, at half scale, from internal RAM and with its
+// pixels written to PSRAM. Decides whether "one JPEG per film frame" can reach 30 fps. Test only:
+// the picture is paused meanwhile, and two decoders of its own are used, so drawTask's is untouched.
+
+static uint8_t* s_benchBuf = nullptr;
+static size_t   s_benchLen = 0;
+static const size_t BENCH_MAX = 256 * 1024;
+
+static void handleBenchUpload() {
+  HTTPUpload& up = portal.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    if (!s_benchBuf) s_benchBuf = (uint8_t*)heap_caps_malloc(BENCH_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_benchLen = 0;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (s_benchBuf && s_benchLen + up.currentSize <= BENCH_MAX) {
+      memcpy(s_benchBuf + s_benchLen, up.buf, up.currentSize);
+      s_benchLen += up.currentSize;
+    }
+  }
+}
+
+// n decodes of src; the summed time of the decodes alone (open + decode + close), in us.
+static uint32_t benchRun(JPEGDEC* d, const uint8_t* src, size_t len, int n, int opt, uint16_t* fb) {
+  uint32_t sum = 0;
+  for (int i = 0; i < n; i++) {
+    uint32_t t0 = micros();
+    if (!d->openRAM((uint8_t*)src, (int)len, jpegNoDraw)) return 0;
+    d->setPixelType(RGB565_BIG_ENDIAN);
+    if (fb) d->setFramebuffer(fb);
+    d->decode(0, 0, opt);
+    d->close();
+    sum += micros() - t0;
+    delay(1);   // the idle task must get the core now and then (task watchdog)
+  }
+  return sum;
+}
+
+static uint32_t benchOpen(JPEGDEC* d, const uint8_t* src, size_t len, int n) {
+  uint32_t sum = 0;
+  for (int i = 0; i < n; i++) {
+    uint32_t t0 = micros();
+    if (!d->openRAM((uint8_t*)src, (int)len, jpegNoDraw)) return 0;
+    d->close();
+    sum += micros() - t0;
+  }
+  return sum;
+}
+
+struct BenchArg { JPEGDEC* d; const uint8_t* src; size_t len; int n; uint32_t us; volatile bool done; };
+
+static void benchTask(void* p) {
+  BenchArg* a = (BenchArg*)p;
+  a->us = benchRun(a->d, a->src, a->len, a->n, 0, nullptr);
+  a->done = true;
+  vTaskDelete(nullptr);
+}
+
+// esp_new_jpeg: n decodes of src (open + header + decode + close each time). Block mode
+// decodes 16 lines at a time into `out` and copies each block into `fb`, the way drawTask would
+// blit it; full mode writes the whole picture into `out` (16-byte aligned). err: 1 open,
+// 2 header, 3 decode.
+static uint32_t ejRun(const uint8_t* src, size_t len, int n, bool block, uint8_t* out, uint16_t* fb, int* err) {
+  uint32_t sum = 0;
+  for (int i = 0; i < n; i++) {
+    uint32_t t0 = micros();
+    jpeg_dec_config_t cfg = DEFAULT_JPEG_DEC_CONFIG();
+    cfg.output_type  = JPEG_PIXEL_FORMAT_RGB565_BE;
+    cfg.block_enable = block;
+    jpeg_dec_handle_t h = nullptr;
+    if (jpeg_dec_open(&cfg, &h) != JPEG_ERR_OK) { *err = 1; return 0; }
+    jpeg_dec_io_t io = {};
+    io.inbuf = (uint8_t*)src;
+    io.inbuf_len = (int)len;
+    jpeg_dec_header_info_t info = {};
+    if (jpeg_dec_parse_header(h, &io, &info) != JPEG_ERR_OK) { jpeg_dec_close(h); *err = 2; return 0; }
+    io.outbuf = out;
+    int cnt = 1;
+    if (block && jpeg_dec_get_process_count(h, &cnt) != JPEG_ERR_OK) cnt = 0;
+    size_t at = 0;
+    for (int k = 0; k < cnt; k++) {
+      if (jpeg_dec_process(h, &io) != JPEG_ERR_OK) { *err = 3; break; }
+      if (block && fb && io.out_size > 0) {
+        memcpy((uint8_t*)fb + at, out, io.out_size);
+        at += io.out_size;
+      }
+    }
+    jpeg_dec_close(h);
+    sum += micros() - t0;
+    delay(1);
+  }
+  return sum;
+}
+
+struct EjArg { const uint8_t* src; size_t len; int n; uint8_t* out; uint16_t* fb; uint32_t us; int err; volatile bool done; };
+
+static void ejTask(void* p) {
+  EjArg* a = (EjArg*)p;
+  a->us = ejRun(a->src, a->len, a->n, true, a->out, a->fb, &a->err);
+  a->done = true;
+  vTaskDelete(nullptr);
+}
+
+// 16-byte aligned; internal RAM when that leaves WiFi plenty, PSRAM otherwise.
+static uint8_t* ejAlloc(size_t n, bool* internal) {
+  uint8_t* p = nullptr;
+  if (ESP.getFreeHeap() > n + 40000)
+    p = (uint8_t*)heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  *internal = p != nullptr;
+  if (!p) p = (uint8_t*)heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p;
+}
+
+static JPEGDEC* benchNewDecoder() {
+  void* m = heap_caps_calloc(1, sizeof(JPEGDEC), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return m ? new (m) JPEGDEC() : nullptr;
+}
+
+static void handleBenchDone() {
+  if (!s_benchBuf || s_benchLen < 64) {
+    portal.send(400, "application/json", "{\"ok\":false,\"error\":\"brak pliku JPEG\"}");
+    return;
+  }
+  uint32_t heap0 = ESP.getFreeHeap();
+  JPEGDEC* d1 = benchNewDecoder();
+  JPEGDEC* d2 = benchNewDecoder();
+  if (!d1 || !d2) {
+    if (d1) heap_caps_free(d1);
+    if (d2) heap_caps_free(d2);
+    portal.send(500, "application/json", "{\"ok\":false,\"error\":\"brak RAM na dekodery\"}");
+    return;
+  }
+  int w = 0, h = 0;
+  if (d1->openRAM(s_benchBuf, (int)s_benchLen, jpegNoDraw)) { w = d1->getWidth(); h = d1->getHeight(); d1->close(); }
+  linkSendOpt(OPT_PAUSE, 1);
+  delay(300);
+  const int N = 6;
+  const uint8_t* src = s_benchBuf;
+  uint32_t tOpen = benchOpen(d1, src, s_benchLen, N);
+  uint32_t tOne  = benchRun(d1, src, s_benchLen, N, 0, nullptr);
+  uint32_t tHalf = benchRun(d1, src, s_benchLen, N, JPEG_SCALE_HALF, nullptr);
+  uint32_t tFb = 0;
+  uint16_t* fb = (uint16_t*)heap_caps_aligned_alloc(16, (size_t)w * h * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (fb) { tFb = benchRun(d1, src, s_benchLen, N, 0, fb); heap_caps_free(fb); }
+  // The same file from internal RAM, only when that leaves WiFi plenty of room.
+  uint32_t tInt = 0;
+  uint8_t* inl = ESP.getFreeHeap() > s_benchLen + 40000
+               ? (uint8_t*)heap_caps_malloc(s_benchLen, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
+  if (inl) { memcpy(inl, src, s_benchLen); tInt = benchRun(d1, inl, s_benchLen, N, 0, nullptr); heap_caps_free(inl); }
+  // Both cores at once: core 0 in a task of its own, core 1 here.
+  BenchArg a = { d2, src, s_benchLen, N, 0, false };
+  uint32_t t0 = micros();
+  xTaskCreatePinnedToCore(benchTask, "bench", 8192, &a, 2, nullptr, 0);
+  uint32_t tMine = benchRun(d1, src, s_benchLen, N, 0, nullptr);
+  while (!a.done) delay(1);
+  uint32_t tWall = micros() - t0;
+  heap_caps_free(d1);
+  heap_caps_free(d2);
+
+  // esp_new_jpeg: whole picture into PSRAM; 16-line blocks blitted into PSRAM; blocks on both cores.
+  int ejErr = 0;
+  uint32_t ejFull = 0, ejBlock = 0, ej0 = 0, ej1 = 0, ejWall = 0;
+  bool blkInt1 = false, blkInt2 = false;
+  size_t blkBytes = (size_t)w * 16 * 2;
+  uint16_t* efb  = (uint16_t*)heap_caps_aligned_alloc(16, (size_t)w * h * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  uint16_t* efb2 = (uint16_t*)heap_caps_aligned_alloc(16, (size_t)w * h * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (efb) ejFull = ejRun(src, s_benchLen, N, false, (uint8_t*)efb, nullptr, &ejErr);
+  uint8_t* blk1 = ejAlloc(blkBytes, &blkInt1);
+  if (blk1 && efb && !ejErr) ejBlock = ejRun(src, s_benchLen, N, true, blk1, efb, &ejErr);
+  uint8_t* blk2 = ejAlloc(blkBytes, &blkInt2);
+  if (blk1 && blk2 && efb && efb2 && !ejErr) {
+    EjArg e = { src, s_benchLen, N, blk2, efb2, 0, 0, false };
+    uint32_t t1 = micros();
+    xTaskCreatePinnedToCore(ejTask, "ejbench", 8192, &e, 2, nullptr, 0);
+    ej1 = ejRun(src, s_benchLen, N, true, blk1, efb, &ejErr);
+    while (!e.done) delay(1);
+    ejWall = micros() - t1;
+    ej0 = e.us;
+    if (e.err) ejErr = 10 + e.err;
+  }
+  if (blk1) heap_caps_free(blk1);
+  if (blk2) heap_caps_free(blk2);
+  if (efb) heap_caps_free(efb);
+  if (efb2) heap_caps_free(efb2);
+  linkSendOpt(OPT_PAUSE, 0);
+
+  double px = (double)w * h;
+  char buf[1100];
+  snprintf(buf, sizeof(buf),
+    "{\"ok\":true,\"w\":%d,\"h\":%d,\"bytes\":%u,\"n\":%d,\"cpuMHz\":%u,\"heapBefore\":%lu,"
+    "\"openUs\":%lu,\"decUs\":%lu,\"decInternalSrcUs\":%lu,\"decToPsramUs\":%lu,\"halfScaleUs\":%lu,"
+    "\"dualCore0Us\":%lu,\"dualCore1Us\":%lu,\"dualWallUs\":%lu,"
+    "\"mpxOneCore\":%.2f,\"mpxBothCores\":%.2f,"
+    "\"ej\":{\"err\":%d,\"fullUs\":%lu,\"blockBlitUs\":%lu,\"blockInternal\":[%s,%s],"
+    "\"dualCore0Us\":%lu,\"dualCore1Us\":%lu,\"dualWallUs\":%lu,\"mpxOneCore\":%.2f,\"mpxBothCores\":%.2f}}",
+    w, h, (unsigned)s_benchLen, N, (unsigned)getCpuFrequencyMhz(), (unsigned long)heap0,
+    (unsigned long)(tOpen / N), (unsigned long)(tOne / N), (unsigned long)(tInt / N),
+    (unsigned long)(tFb / N), (unsigned long)(tHalf / N),
+    (unsigned long)(a.us / N), (unsigned long)(tMine / N), (unsigned long)tWall,
+    tOne ? px * N / tOne : 0.0,
+    (a.us && tMine) ? px * N / a.us + px * N / tMine : 0.0,
+    ejErr, (unsigned long)(ejFull / N), (unsigned long)(ejBlock / N),
+    blkInt1 ? "true" : "false", blkInt2 ? "true" : "false",
+    (unsigned long)(ej0 / N), (unsigned long)(ej1 / N), (unsigned long)ejWall,
+    ejBlock ? px * N / ejBlock : 0.0,
+    (ej0 && ej1) ? px * N / ej0 + px * N / ej1 : 0.0);
+  portal.send(200, "application/json", buf);
+}
+
+static const char SETTINGS_HTML[] PROGMEM = R"HTML(
+<!doctype html><html lang=pl><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width, initial-scale=1">
+<title>Waveshare Monitor</title>
+<style>
+body{font:15px system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:20px;max-width:520px}
+h1{font-size:18px;margin:0 0 4px}
+h2{font-size:15px;margin-top:28px}
+.sub{color:#999;font-size:13px;margin-bottom:18px}
+.row{margin:16px 0}
+.row label{display:flex;justify-content:space-between;margin-bottom:6px}
+.row .val{color:#f5c518;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%}
+select,button,input[type=text],input[type=password],input[type=file]{width:100%;padding:10px;border-radius:8px;
+  border:1px solid #444;background:#1c1c1c;color:#eee;font-size:15px;box-sizing:border-box}
+button{background:#f5c518;color:#111;font-weight:600;border:0;margin-top:4px}
+.danger{background:#772222;color:#eee}
+.link{display:block;padding:12px;border-radius:8px;background:#f5c518;color:#111;font-weight:600;text-align:center;text-decoration:none;margin-bottom:10px}
+.link2{background:#2a2a2a;color:#eee}
+.toggle{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.status{padding:10px 12px;border-radius:8px;background:#1c1c1c;font-size:13px;margin-bottom:16px;line-height:1.6}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+.on{background:#3fb950}.off{background:#f85149}
+.note{color:#888;font-size:12px;margin-top:6px;line-height:1.5}
+</style></head><body>
+<a id=skaner class=link style="display:none">Skaner SDRoxide</a>
+<a href="/api/screen.bmp" target=_blank class="link link2">Podgląd ekranu panelu</a>
+<h1>Waveshare Monitor</h1>
+<div class=sub>Ustawienia obrazu i dotyku</div>
+<div class=status id=status>-</div>
+
+<!-- The settings of the panel's settings screen and the Tuya devices: drawn here by the
+     server's own script (http://server:7804/panel.js), loaded once the server is known. -->
+<div id=serwer></div>
+
+<h2>Panel</h2>
+<div class=row><label>Skalowanie</label><select id=scale>
+<option value=0>dopasuj</option><option value=1>rozciągnij</option>
+<option value=2>1:1 (podąża za kursorem)</option></select></div>
+<div class=row><label>Rozdzielczość ekranu panelu</label><select id=res>
+<option value=6>640x360 (największe ikony i tekst)</option>
+<option value=4>800x448 (piksel w piksel)</option>
+<option value=5>1024x576</option>
+<option value=0>1280x720</option>
+<option value=1>1366x768</option>
+<option value=2>1600x900</option>
+<option value=3>1920x1080</option></select>
+<div class=note>Działa, gdy serwer tworzy dla panelu osobny ekran Windows (wirtualny monitor). Przy kopii zwykłego monitora jego rozdzielczość się nie zmienia.</div></div>
+<div class=note>Sterowanie palcem (wyżej): dotyk Windows: stuknięcie = klik, przytrzymanie = prawy klik, przeciągnięcie = przeciąganie.
+Gładzik: przesuwanie palcem przesuwa kursor, stuknięcie = klik lewym tam, gdzie jest kursor, dwa stuknięcia = podwójny klik, stuknięcie i od razu przesunięcie = przeciąganie z wciśniętym lewym, stuknięcie dwoma palcami = prawy klik.</div>
+<div class=row><label>Dwa palce na obrazie</label><select id=twofinger>
+<option value=0>przybliżanie i przesuwanie obrazu na panelu</option>
+<option value=1>wielodotyk do Windows</option></select></div>
+<div class=row><button id=view>Cały ekran (cofnij przybliżenie)</button></div>
+<div class="row toggle"><label style="margin:0">Podświetlenie</label>
+<input type=checkbox id=backlight style="width:20px;height:20px"></div>
+<div class="row toggle"><label style="margin:0">Skaner otwiera się sam przy transmisji</label>
+<input type=checkbox id=scanpop style="width:20px;height:20px"></div>
+<div class="row toggle"><label style="margin:0">Dithering</label>
+<input type=checkbox id=dither style="width:20px;height:20px"></div>
+<div class=row><button id=refresh>Wymuś pełne odświeżenie</button></div>
+
+<h2>Sieć WiFi</h2>
+<div class=sub>Zapisuje i uruchamia panel ponownie w nowej sieci</div>
+<div class=row><label>SSID</label><input type=text id=wssid autocomplete=off></div>
+<div class=row><label>Hasło</label><input type=password id=wpass autocomplete=off></div>
+<div class=row><label>IP serwera <span style="color:#777">(puste = szukaj automatycznie)</span></label>
+<input type=text id=whost placeholder=192.168.1.10 autocomplete=off></div>
+<div class=row><button id=wsave>Zapisz i uruchom ponownie</button></div>
+<div id=wmsg style="font-size:13px;color:#f5c518;min-height:18px"></div>
+<div class=row><button id=resetnet class=danger>Resetuj sieć (wróć do konfiguracji)</button></div>
+
+<h2 id=otah>Aktualizacja firmware</h2>
+<div class=row id=otarow><input type=file id=otafile accept=".bin"><button id=otago>Wgraj</button>
+<div id=otamsg class=note></div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let applying = false;
+
+async function refreshState() {
+  const r = await fetch('/api/state');
+  const s = await r.json();
+  $('status').innerHTML = `<span class="dot ${s.connected ? 'on' : 'off'}"></span>` +
+    (s.connected ? `połączono z serwerem ${s.serverIp} &middot; ${s.deviceFps} fps &middot; ${s.rssi} dBm &middot; ${s.kbps} kB/s`
+                 : 'serwer niepodłączony') +
+    `<br>dotyk: ${s.touchChip === 'brak' ? 'nie wykryto kontrolera' : 'GT' + s.touchChip}` +
+    (s.connected ? (s.serverTouch ? ', serwer przyjmuje dotyk' : ', <b>serwer nie przyjmuje dotyku</b>') : '') +
+    (s.zoom > 1.001 ? ` &middot; przybliżenie x${s.zoom.toFixed(1)}` : '');
+  if (!applying) {
+    $('dither').checked = s.dither;
+    $('backlight').checked = s.backlight;
+    $('scanpop').checked = s.scanPop;
+    $('scale').value = s.scale;
+    $('twofinger').value = s.twoFinger;
+    $('res').value = s.srcRes;
+  }
+  if (s.serverIp) {
+    $('skaner').href = `http://${s.serverIp}:7793/`;
+    $('skaner').style.display = 'block';
+    // The server's part of the page (27.11): the panel's settings screen and the Tuya devices.
+    if (!window.srvJs) {
+      window.srvJs = 1;
+      const sc = document.createElement('script');
+      sc.src = `http://${s.serverIp}:7804/panel.js`;
+      document.body.appendChild(sc);
+    }
+  }
+}
+
+async function setOpt(key, value, commit = true) {
+  await fetch('/api/set', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: `key=${encodeURIComponent(key)}&value=${encodeURIComponent(value)}` + (commit ? '' : '&commit=0'),
+  });
+  if (!applying) refreshState();
+}
+
+function wireRange(id, key) {
+  const el = $(id);
+  el.addEventListener('pointerdown', () => { applying = true; });
+  el.addEventListener('input', e => setOpt(key, e.target.value, false));
+  el.addEventListener('change', () => { applying = false; setOpt(key, el.value, true); });
+}
+
+$('dither').addEventListener('change', e => setOpt('dither', e.target.checked ? 1 : 0));
+$('backlight').addEventListener('change', e => setOpt('backlight', e.target.checked ? 1 : 0));
+$('scanpop').addEventListener('change', e => setOpt('scanpop', e.target.checked ? 1 : 0));
+$('scale').addEventListener('change', e => setOpt('scale', e.target.value));
+$('twofinger').addEventListener('change', e => setOpt('twofinger', e.target.value));
+$('res').addEventListener('change', e => setOpt('res', e.target.value));
+$('refresh').addEventListener('click', () => setOpt('refresh', 1));
+$('view').addEventListener('click', () => setOpt('view', 1));
+
+$('wsave').addEventListener('click', async () => {
+  const ssid = $('wssid').value.trim();
+  const msg = $('wmsg');
+  if (!ssid) { msg.textContent = 'SSID nie może być puste'; return; }
+  msg.textContent = 'Zapisuję i uruchamiam ponownie...';
+  const body = `ssid=${encodeURIComponent(ssid)}&pass=${encodeURIComponent($('wpass').value)}` +
+               `&host=${encodeURIComponent($('whost').value.trim())}`;
+  try {
+    const r = await fetch('/api/wifi', { method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+    const j = await r.json();
+    msg.textContent = j.ok ? 'Zapisano. Restart...' : (j.error || 'Błąd');
+  } catch { msg.textContent = 'Panel już się restartuje...'; }
+});
+
+$('resetnet').addEventListener('click', async () => {
+  if (!confirm('Wyczyścić sieć WiFi i wrócić do konfiguracji?')) return;
+  try { await fetch('/api/resetnet', { method: 'POST' }); } catch {}
+  $('wmsg').textContent = 'Restart...';
+});
+
+$('otago').addEventListener('click', async () => {
+  const f = $('otafile').files[0];
+  if (!f) { $('otamsg').textContent = 'Wybierz plik .bin'; return; }
+  const fd = new FormData();
+  fd.append('firmware', f, f.name);
+  $('otamsg').textContent = 'Wgrywam ' + f.name + '...';
+  try {
+    const r = await fetch('/update', { method: 'POST', body: fd });
+    const j = await r.json();
+    $('otamsg').textContent = j.ok ? 'Wgrano. Panel uruchamia się ponownie.' : 'Błąd wgrywania';
+  } catch { $('otamsg').textContent = 'Błąd połączenia'; }
+});
+
+fetch('/update', { method: 'OPTIONS' }).then(r => { if (r.status === 404) { $('otah').style.display = 'none'; $('otarow').style.display = 'none'; } });
+refreshState();
+setInterval(refreshState, 1500);
+</script>
+</body></html>
+)HTML";
+
+static void startSettingsWeb() {
+  portal.on("/", []() { portal.send_P(200, "text/html", SETTINGS_HTML); });
+  portal.on("/api/state", handleApiState);
+  portal.on("/api/set", HTTP_POST, handleApiSet);
+  portal.on("/api/wifi", HTTP_POST, handleApiWifi);
+  portal.on("/api/resetnet", HTTP_POST, handleApiResetNet);
+  portal.on("/api/screen.bmp", HTTP_GET, handleScreenshot);
+  portal.on("/api/touch", HTTP_POST, handleApiTouch);
+  portal.on("/api/jpegbench", HTTP_POST, handleBenchDone, handleBenchUpload);
+#if WS_OTA
+  portal.on("/update", HTTP_OPTIONS, []() { portal.send(204); });
+  portal.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);
+#endif
+  portal.onNotFound([]() { portal.send(404, "text/plain", "not found"); });
+  portal.begin();
+}
+
+// ---------------------------------------------------------------- setup
+
+// No WiFi: there is no BOOT button to hold on this board (GPIO0 is a data line of the panel),
+// so the way into the settings portal is a button on the glass.
+static void wifiFailedScreen() {
+  splash("Brak WiFi", g_set.ssid, "restart za 10 s", 1);
+  const int bx = LCD_W / 2 - 180, by = 360, bw = 360, bh = 80;
+  gfx.fillRoundRect(bx, by, bw, bh, 12, 0x3A0C);
+  gfx.setFont(&fonts::FreeSansBold18pt7b);
+  gfx.setTextDatum(textdatum_t::middle_center);
+  gfx.setTextColor(TFT_WHITE, 0x3A0C);
+  gfx.drawString("USTAWIENIA WIFI", LCD_W / 2, by + bh / 2);
+  uint32_t t0 = millis();
+  TouchPoint p[TOUCH_MAX];
+  while (millis() - t0 < 10000) {
+    int n = g_touchOk ? touchRead(p, TOUCH_MAX) : -1;
+    if (n > 0 && p[0].x >= bx && p[0].x < bx + bw && p[0].y >= by - 20 && p[0].y < by + bh + 20)
+      runProvisioning();
+    delay(20);
+  }
+  ESP.restart();
+}
+
+void setup() {
+  Serial.begin(WS_SERIAL_BAUD);
+  settingsLoad();
+  barLutBuild();
+  g_vsyncSem = xSemaphoreCreateBinary();
+
+  g_touchOk = boardInit();
+  Serial.printf("[plytka] CH422G %s, GT911 %s (adres 0x%02X, id %s, %ux%u)\n",
+                s_exioOk ? "ok" : "BRAK", g_touchOk ? "ok" : "BRAK", s_gtAddr, s_gtId, s_gtMaxX, s_gtMaxY);
+
+  g_fb = lcdInit();
+  if (!g_fb) {
+    Serial.println("[lcd] nie udalo sie uruchomic panelu RGB (PSRAM?) - restart za 5 s");
+    delay(5000);
+    ESP.restart();
+  }
+  gfx.setBuffer(g_fb, LCD_W, LCD_H, 16);
+  gfx.fillScreen(TFT_BLACK);
+  g_iconSpr.setPsram(false);
+  g_iconSpr.setColorDepth(16);
+  g_iconSpr.createSprite(28, 28);
+  // Before any task draws: every drawing into the frame buffers is under it.
+  g_fbLock = xSemaphoreCreateMutex();
+  Serial.printf("[lcd] bufory ekranu: %u\n", (unsigned)s_nfbs);
+  backlightSet(g_set.backlight);
+
+  if (strlen(g_set.ssid) == 0) runProvisioning();
+
+  splash("Waveshare Monitor", "Laczenie z WiFi...", g_set.ssid, 1);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+      g_lastWifiReason = info.wifi_sta_disconnected.reason;
+      Serial.printf("WiFi STA rozlaczone, powod=%d\n", g_lastWifiReason);
+    }
+  });
+  WiFi.begin(g_set.ssid, g_set.pass);
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(200);
+  if (WiFi.status() != WL_CONNECTED) wifiFailedScreen();
+
+  snprintf(g_ipStr, sizeof(g_ipStr), "%s", WiFi.localIP().toString().c_str());
+  splash("Waveshare Monitor", g_ipStr, "szukam serwera...", 2);
+
+#if !WS_NO_WEB
+  startSettingsWeb();
+#endif
+
+  upQ   = xQueueCreate(32, sizeof(UpMsg));
+  uiQ   = xQueueCreate(16, sizeof(UiEvt));
+  freeQ = xQueueCreate(WS_STRIP_BUFFERS, sizeof(int8_t));
+#if !WS_NO_UDP
+  drawQ = xQueueCreate(WS_STRIP_BUFFERS + 2 + DG_SLOTS, sizeof(StripJob));
+#else
+  drawQ = xQueueCreate(WS_STRIP_BUFFERS + 2, sizeof(StripJob));
+#endif
+  scratch = (uint8_t*)heap_caps_malloc(MAX_STRIP_BYTES, MALLOC_CAP_SPIRAM);
+  g_stage = (uint16_t*)heap_caps_aligned_alloc(16, MAX_STRIP_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!scratch || !g_stage) { splash("Brak RAM", "bufory", nullptr, 1); for (;;) delay(1000); }
+  for (int i = 0; i < WS_STRIP_BUFFERS; i++) {
+    pool[i] = (uint8_t*)heap_caps_malloc(MAX_STRIP_BYTES + 2, MALLOC_CAP_SPIRAM);
+    if (!pool[i]) { splash("Brak RAM", "bufory paskow", nullptr, 1); for (;;) delay(1000); }
+    int8_t slot = i;
+    xQueueSend(freeQ, &slot, 0);
+  }
+
+  // The bar is the way to the scanner page, so it is there from the start, server or not.
+  barPaintAll();
+
+  xTaskCreatePinnedToCore(netTask,   "net",   8192, nullptr, 3, nullptr, 0);
+  xTaskCreatePinnedToCore(drawTask,  "draw",  8192, nullptr, 4, nullptr, 1);
+  xTaskCreatePinnedToCore(touchTask, "touch", 4096, nullptr, 5, nullptr, 1);
+
+#if !WS_NO_UDP
+  // PSRAM since the film decoders came (26.11): they need the internal RAM, and a datagram is
+  // only ever copied in once and read once.
+  dgRing  = (uint8_t*)heap_caps_malloc((size_t)DG_SLOTS * DG_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  dgFreeQ = xQueueCreate(DG_SLOTS, sizeof(int8_t));
+  if (dgRing && dgFreeQ && g_fbLock) {
+    for (int i = 0; i < DG_SLOTS; i++) {
+      int8_t slot = i;
+      xQueueSend(dgFreeQ, &slot, 0);
+    }
+    bool filmOk = true;
+    for (int b = 0; b < FILM_MAX_BANDS && filmOk; b++)
+      for (int s = 0; s < FILM_SLOTS && filmOk; s++) {
+        g_film[b][s].mem = (uint8_t*)heap_caps_malloc(FILM_BUF_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        filmOk = g_film[b][s].mem != nullptr;
+      }
+    filmQ[0] = xQueueCreate(FILM_MAX_BANDS, sizeof(FilmJob));
+    filmQ[1] = xQueueCreate(FILM_MAX_BANDS, sizeof(FilmJob));
+    // Page flipping (see "frame buffers"): the tile versions of the three buffers, the presenter.
+    if (s_nfbs >= 3) {
+      for (int k = 0; k < 3; k++)
+        g_tver[k] = (uint32_t*)heap_caps_calloc(TILES_X * TILES_Y, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+      g_flipSem = xSemaphoreCreateBinary();
+      presentQ = xQueueCreate(2, sizeof(uint8_t));
+      if (!g_tver[0] || !g_tver[1] || !g_tver[2] || !g_flipSem || !presentQ) {
+        Serial.println("[film] brak pamieci na przelaczanie buforow - film prosto na ekran");
+        g_tver[0] = nullptr;
+      } else {
+        xTaskCreatePinnedToCore(filmPresentTask, "filmshow", 4096, nullptr, 6, nullptr, 1);
+        Serial.println("[film] 3 bufory ekranu: klatki filmu podmieniane w calosci");
+      }
+    }
+    if (filmOk && filmQ[0] && filmQ[1]) {
+      xTaskCreatePinnedToCore(filmTask, "film0", 6144, (void*)0, 2, &g_filmTask[0], 0);
+      xTaskCreatePinnedToCore(filmTask, "film1", 6144, (void*)1, 2, &g_filmTask[1], 1);
+      g_filmReady = true;
+    } else {
+      Serial.println("[film] brak pamieci na bufory pasow - film idzie stara droga");
+    }
+    // Above lwIP's own task (18, core 0): the UDP socket holds only 6 datagrams
+    // (CONFIG_LWIP_UDP_RECVMBOX_SIZE), WiFi hands them over in bursts, and at priority 5 this
+    // task only ran once lwIP had posted the whole burst - the rest were dropped (27.11: ~3%
+    // of datagrams, a film frame in six incomplete). Its work per datagram is a copy.
+    xTaskCreatePinnedToCore(udpRxTask, "udp", 4096, nullptr, 19, nullptr, 0);
+  } else {
+    Serial.println("[udp] brak RAM na bufory datagramow - zostaje TCP");
+  }
+#endif
+  Serial.printf("[start] RAM wolny %u B, PSRAM wolny %u B\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+}
+
+void loop() {
+  if (!(g_dbg & 4)) sampleCpuLoad();
+  // Diagnostics: WiFi off for 60 s, to see whether it is what disturbs the LCD.
+  static uint32_t wifiOffAt = 0;
+  if ((g_dbg & 16) && !wifiOffAt) {
+    delay(300);   // let the answer to /api/set leave first
+    wifiOffAt = millis();
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  } else if (wifiOffAt && millis() - wifiOffAt >= 60000) {
+    wifiOffAt = 0;
+    g_dbg = g_dbg & ~16u;
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.begin(g_set.ssid, g_set.pass);
+  }
+#if !WS_NO_WEB
+  portal.handleClient();
+#endif
+  delay(10);
+}
