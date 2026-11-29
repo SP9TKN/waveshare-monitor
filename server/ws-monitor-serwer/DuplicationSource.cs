@@ -446,6 +446,19 @@ internal sealed unsafe class DuplicationSource : IFrameSource
             _quietRecreates = 0;
             if (info.LastPresentTime == 0) return false;   // pointer moved only
             using var tex = resource.QueryInterface<ID3D11Texture2D>();
+            // The frame itself says how big the desktop is. The output's description, which
+            // Recreate goes by, can be stale after a mode change: on 29.11 the monitor's night
+            // standby took the desktop to 1024x768 and back to 1920x1080, the description stayed
+            // at 1024x768, and the panel showed only that top-left corner, the rest black.
+            var td = tex.Description;
+            if (td.Width != (uint)_srcW || td.Height != (uint)_srcH)
+            {
+                Console.WriteLine($"\n  [ekran] rozmiar pulpitu {_srcW}x{_srcH} -> {td.Width}x{td.Height}");
+                _srcW = (int)td.Width; _srcH = (int)td.Height;
+                DisposePipeline();
+                CreatePipeline();
+                _haveBase = false;
+            }
             _ctx!.CopySubresourceRegion(_mip!, 0, 0, 0, 0, tex, 0);
             _ctx.GenerateMips(_mipSrv!);
             return true;
@@ -626,6 +639,9 @@ internal sealed unsafe class DuplicationSource : IFrameSource
             int w = desc.Right - desc.Left, h = desc.Bottom - desc.Top;
             if (w != _srcW || h != _srcH)
             {
+                // May still be the old size (stale description); PullFrame corrects it from the
+                // first frame either way.
+                Console.WriteLine($"\n  [ekran] rozmiar pulpitu {_srcW}x{_srcH} -> {w}x{h} (opis wyjscia)");
                 _srcW = w; _srcH = h;
                 DisposePipeline();
                 CreatePipeline();

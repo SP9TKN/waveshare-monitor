@@ -163,6 +163,13 @@ py -3 tools\fake_panel.py --port 7798 --zoom 2.5 --save test.png
 zapisuje go do PNG; `--zoom` wykonuje gest dwoma palcami i zapisuje obraz po nim oraz po
 „Cały ekran”. Dotyku do Windows nie wysyła.
 
+## Zmiana rozdzielczości pulpitu (od 29.11.2026)
+
+Gdy monitor w nocy zaśnie, Windows potrafi przełączyć pulpit na 1024×768, a po przebudzeniu wrócić do 1920×1080.
+Serwer brał rozmiar z opisu wyjścia DXGI, który po takiej zmianie bywa nieaktualny, i pokazywał na panelu tylko lewy
+górny wycinek 1024×768 (reszta czarna). Teraz `DuplicationSource` sprawdza rozmiar każdej klatki i przy zmianie
+przebudowuje przechwytywanie od razu; w logu: `[ekran] rozmiar pulpitu 1024x768 -> 1920x1080`.
+
 ## Do sprawdzenia na sprzęcie
 
 * Polaryzacja zegara (domyślnie opadające zbocze, jak w przykładach Waveshare).

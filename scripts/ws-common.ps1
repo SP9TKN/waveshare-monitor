@@ -4,6 +4,10 @@
 
 $wsRepo   = Split-Path -Parent $PSScriptRoot
 $wsExe    = Join-Path $wsRepo 'server\ws-monitor-serwer\bin\Release\net10.0-windows\ws-monitor-serwer.exe'
+# The release zip has no build folder: its single-file exe sits next to scripts\ (since 29.11).
+if (-not (Test-Path $wsExe) -and (Test-Path (Join-Path $wsRepo 'ws-monitor-serwer.exe'))) {
+    $wsExe = Join-Path $wsRepo 'ws-monitor-serwer.exe'
+}
 $wsLogDir = Join-Path $env:LOCALAPPDATA 'ws-monitor-serwer'
 $wsTask   = 'WS-Monitor-Serwer-Watchdog'
 
