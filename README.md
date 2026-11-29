@@ -2,6 +2,9 @@
 
 > 🇵🇱 Polish version: [README.pl.md](README.pl.md)
 
+<!-- ecosystem-link:aprs -->
+📡 Part of the **SP9TKN APRS station** — see [how the pieces work together](#part-of-the-sp9tkn-aprs-station).
+
 <!-- ecosystem-link:sdr -->
 📻 Part of the **SP9TKN SDR scanner** — see [how the pieces work together](#part-of-the-sp9tkn-sdr-scanner).
 
@@ -290,6 +293,70 @@ devices their screens simply stay empty.
 * [CYD-Monitor](https://github.com/SP9TKN/cyd-monitor) — the server this one started from.
 * The screenshots are the panel's own pictures (`/api/screen.bmp`); the names and readings of the smart plugs and a
   channel outside the amateur bands are blurred.
+
+<!-- ecosystem:aprs:start -->
+
+## Part of the SP9TKN APRS station
+
+Five projects work together as one APRS station on a Windows PC with a Yaesu FT-290R II (2 m). Each part does one job and also works on its own.
+
+| Project | Role |
+|---|---|
+| [ESP32 PTT trigger](https://github.com/SP9TKN/esp32-ptt-pc818) | keys the radio's PTT through a PC818 optocoupler (galvanic isolation), red/green TX/RX LEDs |
+| [Audio PTT](https://github.com/SP9TKN/audio-ptt) | radio audio as a UZ7HO-style waterfall + PTT lamps, read-only |
+| [APRSBox for Windows](https://github.com/SP9TKN/APRSBox) | the APRS application: iGate, digipeater, beacons, messages, map (Windows port of SQ9MDD's APRSBox) |
+| [CYD-Monitor](https://github.com/SP9TKN/cyd-monitor) or [WS-Monitor](https://github.com/SP9TKN/waveshare-monitor) **← you are here** | an ESP32 display as a wireless monitor: the station screen over Wi-Fi, with touch — the 2.8" "Cheap Yellow Display" or the 7" Waveshare ESP32-S3 |
+| [Direwolf — SP9TKN package](https://github.com/SP9TKN/direwolf) | sound-card modem / TNC (AFSK 1200): WB2OSZ's Direwolf 1.8.1 with a dark console window and the station configuration (PTT on DTR, KISS TCP for APRSBox) |
+
+![The station at work: Audio PTT (top left), Direwolf (bottom left) and APRSBox with the map. Coordinates of other stations in the Direwolf window are blurred.](docs/images/aprs-station-desktop.jpg)
+*The station at work: Audio PTT (top left), Direwolf (bottom left) and APRSBox with the map. Coordinates of other stations in the Direwolf window are blurred.*
+
+```mermaid
+flowchart LR
+    RIG["Yaesu FT-290R II<br/>2 m transceiver"]
+    SC["USB sound card"]
+    PTT["ESP32 PTT trigger<br/>PC818 optocoupler"]
+    NET(("APRS-IS"))
+    PANEL["CYD-Monitor 2.8 in<br/>or WS-Monitor 7 in<br/>Wi-Fi, touch"]
+    subgraph PC["Windows PC"]
+        DW["Direwolf<br/>AFSK 1200 modem"]
+        AB["APRSBox for Windows"]
+        AP["Audio PTT"]
+        SRV["CYD-Monitor or<br/>WS-Monitor server"]
+    end
+    RIG <-->|"audio"| SC
+    SC <--> DW
+    DW <-->|"KISS TCP"| AB
+    AB <--> NET
+    DW -->|"DTR"| PTT
+    PTT -->|"PTT, isolated"| RIG
+    SC -.->|"same audio"| AP
+    DW -.->|"DTR state, read-only"| AP
+    AB -.->|"screen"| SRV
+    AP -.->|"screen"| SRV
+    SRV -->|"Wi-Fi"| PANEL
+```
+
+**How it works**
+
+1. **Receive.** Audio from the FT-290R II goes through a USB sound card to **Direwolf**, which decodes the AFSK 1200
+   packets and hands them to **APRSBox** over KISS TCP. APRSBox stores them, draws them on the map, gates them to
+   APRS-IS and digipeats them according to its routing rules.
+2. **Transmit.** APRSBox queues a beacon, a message or a frame to digipeat and passes it to Direwolf over KISS.
+   Direwolf raises **DTR** on the USB serial port of the **ESP32 PTT trigger** (`PTT COMx DTR`); the board closes the
+   radio's PTT through the PC818 optocoupler and lights the red LED, and Direwolf plays the packet audio.
+3. **Watch.** **Audio PTT** shows the same radio audio as a waterfall, with two lamps that follow the PTT line. It
+   reads the DTR state from the port Direwolf holds, without opening the port, so it never gets in the way of
+   transmitting.
+4. **From any room.** **CYD-Monitor** or **WS-Monitor** mirrors the station desktop (APRSBox map, Audio PTT, Direwolf
+   log) over Wi-Fi, with touch: to a 2.8" ESP32 "Cheap Yellow Display" or to a 7" Waveshare ESP32-S3 display. The same
+   panel is also the display of the [SP9TKN SDR scanner](https://github.com/SP9TKN/waveshare-monitor#part-of-the-sp9tkn-sdr-scanner): CYD-Monitor jumps to the scanner page when SDR Oxide
+   hears something, WS-Monitor shows a bubble with the channel.
+5. **Unattended.** Watchdog scripts (in the APRSBox repository) restart any program that stops and put the windows
+   back in place after the monitor sleeps; a virtual display keeps the desktop at 1920×1080 while the physical
+   monitor is off.
+
+<!-- ecosystem:aprs:end -->
 
 <!-- ecosystem:sdr:start -->
 
