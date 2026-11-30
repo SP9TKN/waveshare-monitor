@@ -181,6 +181,24 @@ static volatile bool g_showServerText = false;
 static volatile uint8_t g_lastWifiReason = 0;
 static const uint8_t REASON_SHORT_SESSIONS = 250;
 static const uint8_t REASON_LINK_DROP = 251;
+static const uint8_t REASON_WIFI_REJOIN = 252;    // value: ms without the server until it was found again
+static const uint8_t REASON_SELF_RESTART = 253;   // value: ms without the server before the panel restarted
+
+// Self-healing when the server cannot be reached although WiFi says "connected" (30.11.2026: the
+// panel searched for 6 minutes, neither the last address nor the broadcast got through, until it
+// was power-cycled). After 30 s without the server the panel rejoins WiFi (again every minute),
+// after 3 minutes it restarts itself; netTask.
+static const uint32_t REJOIN_AFTER_MS  = 30000;
+static const uint32_t REJOIN_EVERY_MS  = 60000;
+static const uint32_t RESTART_AFTER_MS = 180000;
+static volatile uint32_t g_wifiRejoins = 0;     // this boot
+static volatile uint32_t g_noServerSince = 0;   // millis() since there is no session; 0 = connected
+// Kept across a software restart (not across a power cut): why the panel restarted itself.
+static RTC_NOINIT_ATTR uint32_t s_rtcMagic;
+static RTC_NOINIT_ATTR uint32_t s_rtcSelfRestartMs;
+static RTC_NOINIT_ATTR uint32_t s_rtcRejoins;
+static const uint32_t RTC_MAGIC = 0x57534D31;   // "WSM1"
+static uint32_t g_prevSelfRestartMs = 0, g_prevRejoins = 0;
 static char          g_serverTextL1[129] = {0};
 static char          g_serverTextL2[129] = {0};
 
@@ -885,9 +903,24 @@ static void netTask(void*) {
   const uint32_t ShortSessionMs = 8000;
   const int ReportStreak = 3;
   bool     pendingRejoinDiag = false;
+  uint32_t lastRejoin = 0;          // the last self-healing WiFi rejoin (millis)
+  uint32_t episodeRejoins = 0;      // rejoins since the last session
+  bool     selfRestartReported = false;
+  g_noServerSince = millis();
 
   for (;;) {
-    if (g_dbg & (1 | 16)) { vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+    // Diagnostics with WiFi off or the link paused must not count as "no server".
+    if (g_dbg & (1 | 16)) { g_noServerSince = millis(); vTaskDelay(pdMS_TO_TICKS(200)); continue; }
+    if (g_noServerSince == 0) g_noServerSince = millis();
+    uint32_t withoutServer = millis() - g_noServerSince;
+    if (withoutServer >= RESTART_AFTER_MS && !g_otaActive) {
+      Serial.printf("brak serwera od %lu ms - restart panelu\n", (unsigned long)withoutServer);
+      s_rtcMagic = RTC_MAGIC;
+      s_rtcSelfRestartMs = withoutServer;
+      s_rtcRejoins = g_wifiRejoins;
+      vTaskDelay(pdMS_TO_TICKS(200));
+      ESP.restart();
+    }
     if (WiFi.status() != WL_CONNECTED) {
       if (g_stats.connected) Serial.println("WiFi stracone");
       g_stats.connected = false;
@@ -906,6 +939,20 @@ static void netTask(void*) {
       pendingDiagMs = millis() - wifiDownSince;
       Serial.printf("WiFi odzyskane po %lu ms\n", pendingDiagMs);
       wifiDownSince = 0;
+    }
+
+    // WiFi says "connected" but the server has not been reachable for 30 s: leave the AP and join
+    // it again (fresh association and DHCP). The WiFi-down branch above takes it from there.
+    if (withoutServer >= REJOIN_AFTER_MS && (lastRejoin == 0 || millis() - lastRejoin >= REJOIN_EVERY_MS)) {
+      lastRejoin = millis();
+      g_wifiRejoins = g_wifiRejoins + 1;
+      episodeRejoins++;
+      Serial.printf("brak serwera od %lu ms mimo WiFi - lacze WiFi od nowa\n", (unsigned long)withoutServer);
+      WiFi.disconnect();
+      vTaskDelay(pdMS_TO_TICKS(300));
+      WiFi.begin(g_set.ssid, g_set.pass);
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
     }
 
     IPAddress host;
@@ -947,6 +994,14 @@ static void netTask(void*) {
       sendDiag(REASON_SHORT_SESSIONS, ReportStreak);
       pendingRejoinDiag = false;
     }
+    if (episodeRejoins > 0) sendDiag(REASON_WIFI_REJOIN, millis() - g_noServerSince);
+    if (g_prevSelfRestartMs > 0 && !selfRestartReported) {
+      sendDiag(REASON_SELF_RESTART, g_prevSelfRestartMs);
+      selfRestartReported = true;
+    }
+    g_noServerSince = 0;
+    episodeRejoins = 0;
+    lastRejoin = 0;
     linkRequestFullRefresh();
 
     g_dropReason = DROP_NONE;
@@ -955,6 +1010,7 @@ static void netTask(void*) {
     }
     lastDropReason = g_dropReason != DROP_NONE ? g_dropReason : DROP_PEER_CLOSED;
     client.stop();
+    g_noServerSince = millis();
     g_stats.connected = false;
     g_serverTouch = false;
     g_barDirty = true;
@@ -2823,7 +2879,27 @@ static String settingsStateJson() {
   snprintf(fbs, sizeof(fbs), ",\"fbs\":%u,\"fbShown\":%u,\"flips\":%lu,\"flipDrops\":%lu,\"flipTiles\":%lu",
            (unsigned)(g_tver[0] ? s_nfbs : 1), (unsigned)s_fbShown, (unsigned long)g_flips,
            (unsigned long)g_flipDrops, (unsigned long)g_flipTiles);
-  char buf[2400];
+  // Why the panel last started, and the self-healing of a link without the server (30.11.2026).
+  const char* why;
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  why = "zasilanie"; break;
+    case ESP_RST_EXT:      why = "przycisk RESET"; break;
+    case ESP_RST_SW:       why = "programowo (zapis ustawien)"; break;
+    case ESP_RST_PANIC:    why = "blad programu (panic)"; break;
+    case ESP_RST_INT_WDT:  why = "watchdog przerwan"; break;
+    case ESP_RST_TASK_WDT: why = "watchdog zadan"; break;
+    case ESP_RST_WDT:      why = "watchdog (tak tez po aktualizacji przez WiFi)"; break;
+    case ESP_RST_BROWNOUT: why = "spadek napiecia"; break;
+    default:               why = "inny"; break;
+  }
+  if (g_prevSelfRestartMs) why = "sam: brak serwera";
+  uint32_t nss = g_noServerSince;
+  char heal[220];
+  snprintf(heal, sizeof(heal),
+           ",\"resetReason\":\"%s\",\"wifiRejoins\":%lu,\"noServerMs\":%lu,\"prevNoServerMs\":%lu,\"prevRejoins\":%lu",
+           why, (unsigned long)g_wifiRejoins, (unsigned long)(nss ? millis() - nss : 0),
+           (unsigned long)g_prevSelfRestartMs, (unsigned long)g_prevRejoins);
+  static char buf[2600];   // off the stack: only the web server's task (loop) builds this
   snprintf(buf, sizeof(buf),
     "{\"connected\":%s,\"contrast\":%d,\"gamma\":%d,\"sharpen\":%u,\"dither\":%s,\"scale\":%u,"
     "\"srcRes\":%u,\"backlight\":%s,\"stats\":%s,\"scanPop\":%s,\"twoFinger\":%u,\"mouse\":%s,"
@@ -2831,7 +2907,7 @@ static String settingsStateJson() {
     "\"touchChip\":\"%s\",\"touchAddr\":%u,\"touchMax\":[%u,%u],"
     "\"cpu0\":%u,\"cpu1\":%u,\"heapFree\":%u,\"heapMin\":%u,\"psramFree\":%u,\"uptime\":%lu,"
     "\"scan\":%s,\"touchX\":%u,\"touchY\":%u,\"serverIp\":\"%s\",\"ip\":\"%s\","
-    "\"perf\":[%lu,%lu,%lu,%lu,%lu]%s%s%s}",
+    "\"perf\":[%lu,%lu,%lu,%lu,%lu]%s%s%s%s}",
     g_stats.connected ? "true" : "false",
     g_set.contrast, g_set.gamma, g_set.sharpen, g_set.dither ? "true" : "false", g_set.scaleMode,
     g_set.srcRes, g_set.backlight ? "true" : "false", g_set.stats ? "true" : "false",
@@ -2844,7 +2920,7 @@ static String settingsStateJson() {
     g_scanMode ? "true" : "false", (unsigned)g_touchX, (unsigned)g_touchY, g_serverIp, g_ipStr,
     (unsigned long)g_perfJpegUs, (unsigned long)g_perfJpegN, (unsigned long)g_perfJpegPx,
     (unsigned long)g_perfBlitUs, (unsigned long)g_perfOpenUs,
-    udp, lcd, fbs);
+    udp, lcd, fbs, heal);
   return String(buf);
 }
 
@@ -3486,6 +3562,16 @@ static void wifiFailedScreen() {
 
 void setup() {
   Serial.begin(WS_SERIAL_BAUD);
+  // A restart of the panel's own (netTask: no server for 3 minutes) left its reason in RTC memory.
+  // Not tied to ESP_RST_SW: on this board a restart after an update over WiFi reports ESP_RST_WDT.
+  // The magic is cleared on every start and written only just before the panel's own restart.
+  if (s_rtcMagic == RTC_MAGIC && esp_reset_reason() != ESP_RST_POWERON) {
+    g_prevSelfRestartMs = s_rtcSelfRestartMs;
+    g_prevRejoins = s_rtcRejoins;
+  }
+  s_rtcMagic = 0;
+  s_rtcSelfRestartMs = 0;
+  s_rtcRejoins = 0;
   settingsLoad();
   barLutBuild();
   g_vsyncSem = xSemaphoreCreateBinary();

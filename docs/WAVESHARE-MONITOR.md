@@ -163,6 +163,29 @@ py -3 tools\fake_panel.py --port 7798 --zoom 2.5 --save test.png
 zapisuje go do PNG; `--zoom` wykonuje gest dwoma palcami i zapisuje obraz po nim oraz po
 „Cały ekran”. Dotyku do Windows nie wysyła.
 
+## Gdy panel nie widzi serwera (od 30.11.2026)
+
+30.11 panel przez 6 minut pokazywał „szukam serwera...”, choć serwer działał: WiFi panelu było „połączone”,
+ale nie przechodziło nic — ani połączenie z zapamiętanym adresem, ani rozgłoszenie `WSMON?`. Firmware w takim stanie
+tylko szukał dalej (WiFi łączył od nowa jedynie wtedy, gdy samo zgłosiło rozłączenie), aż panel odłączono od
+zasilania. Teraz `netTask`:
+
+* po **30 s bez serwera** przy „połączonym” WiFi łączy się z WiFi od nowa (nowe skojarzenie i DHCP), potem co minutę;
+* po **3 minutach bez serwera** restartuje się sam (nie w trakcie aktualizacji przez WiFi); przyczyna przeżywa restart
+  w pamięci RTC.
+
+Po odzyskaniu serwera panel mówi mu, co się działo (log serwera: `panel: nie widzial serwera N s mimo WiFi
+'connected', polaczyl sie z WiFi od nowa...` albo `panel: zrestartowal sie sam po N s bez serwera`). W `/api/state`:
+`resetReason` (przyczyna ostatniego startu), `wifiRejoins`, `noServerMs`, `prevNoServerMs`, `prevRejoins`.
+
+Uwaga do przyczyn startu: na tej płytce restart po aktualizacji przez WiFi zgłasza się jako „watchdog”
+(`ESP_RST_WDT`, serwer pisze „inny watchdog”), tak było od początku. „brownout” w logu serwera 27.11–30.11 to jeden
+start (27.11 21:23) powtarzany przy każdym ponownym połączeniu tej samej sesji pracy panelu.
+
+Krótkie zerwania (ok. 4 s ciszy w obie strony, kilka razy na godzinę w dzień, w nocy prawie wcale) to sieć domowa:
+o 16:04:40 30.11 komputer też chwilowo stracił DNS. Komputer jest na WiFi 5 GHz (sygnał 90%), panel na 2,4 GHz
+(ok. −65 dBm).
+
 ## Zmiana rozdzielczości pulpitu (od 29.11.2026)
 
 Gdy monitor w nocy zaśnie, Windows potrafi przełączyć pulpit na 1024×768, a po przebudzeniu wrócić do 1920×1080.

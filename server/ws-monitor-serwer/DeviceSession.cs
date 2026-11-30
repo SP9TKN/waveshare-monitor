@@ -1070,6 +1070,15 @@ internal sealed class DeviceSession : IDisposable
                         {
                             Console.WriteLine($"  panel: poprzednia sesja zakonczona, powod: {DropReasonText((byte)diagValue)}");
                         }
+                        else if (reason == WifiRejoinReason)
+                        {
+                            Console.WriteLine($"  panel: nie widzial serwera {diagValue / 1000.0:0} s mimo WiFi 'connected', " +
+                                               "polaczyl sie z WiFi od nowa i znalazl serwer");
+                        }
+                        else if (reason == SelfRestartReason)
+                        {
+                            Console.WriteLine($"  panel: zrestartowal sie sam po {diagValue / 1000.0:0} s bez serwera");
+                        }
                         else if (reason == ShortSessionsReason)
                         {
                             Console.WriteLine($"  panel: {diagValue} sesji pod rzad umarlo w kilka sekund, mimo ze WiFi.status() caly czas " +
@@ -2262,6 +2271,10 @@ internal sealed class DeviceSession : IDisposable
     private const byte ShortSessionsReason = 250;
     // Mirrors REASON_LINK_DROP; the value is one of the firmware's DROP_* codes.
     private const byte LinkDropReason = 251;
+    // Mirror REASON_WIFI_REJOIN / REASON_SELF_RESTART (30.11.2026): the panel rejoined WiFi after 30 s
+    // without the server, or restarted after 3 minutes; the value is the time without the server, ms.
+    private const byte WifiRejoinReason = 252;
+    private const byte SelfRestartReason = 253;
 
     private static string DropReasonText(byte code) => code switch
     {
