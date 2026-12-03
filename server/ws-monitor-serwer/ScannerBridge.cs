@@ -163,7 +163,7 @@ internal sealed partial class ScannerBridge : IDisposable
         if (hz != r.StillHz || strength != r.StillStrength)
         {
             if (r.StillLogged)
-                Console.WriteLine($"\n  [skaner] radio {i + 1}: ruszylo po {(now - r.StillSinceMs) / 1000} s bez zmian");
+                Console.WriteLine($"\n  [skaner] radio {i}: ruszylo po {(now - r.StillSinceMs) / 1000} s bez zmian");
             r.StillHz = hz;
             r.StillStrength = strength;
             r.StillSinceMs = now;
@@ -172,7 +172,7 @@ internal sealed partial class ScannerBridge : IDisposable
         else if (!r.StillLogged && now - r.StillSinceMs >= StillLogMs)
         {
             r.StillLogged = true;
-            Console.WriteLine($"\n  [skaner] radio {i + 1}: {FormatMhz(hz)} i poziom stoja bez zmian od {StillLogMs / 1000} s");
+            Console.WriteLine($"\n  [skaner] radio {i}: {FormatMhz(hz)} i poziom stoja bez zmian od {StillLogMs / 1000} s");
         }
         // Here, because this is the thread that talks to rigctld. It is Oxide's own mute, so
         // the radio's MUTE button follows; a read lags the change by a moment.
@@ -481,13 +481,14 @@ internal sealed partial class ScannerBridge : IDisposable
             catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException) { }
         }
 
-        private static readonly byte[] AskAll = "f\nm\nl STRENGTH\nu MUTE\nl AF\ne\nl SQL\n"u8.ToArray();
+        private static readonly byte[] AskAll = "f\nm\nl STRENGTH\nu MUTE\nl AF\ne\nl SQL\nu SCAN\n"u8.ToArray();
 
         /// <summary>
-        /// What the web page shows. The last two answers only a patched Oxide can give, so they may be
-        /// missing; squelch stays null then, which is how the page knows it can't set it either.
+        /// What the web page shows. The last three answers only a patched Oxide can give, so they may be
+        /// missing; squelch stays null then, which is how the page knows it can't set it either, and
+        /// scanning null (whether the radio's own scanner runs, 3.12: the panel's START/STOP).
         /// </summary>
-        public bool TryReadAll(out long hz, out string mode, out int strength, out bool muted, out double volume, out int memory, out int bandwidth, out double? squelch)
+        public bool TryReadAll(out long hz, out string mode, out int strength, out bool muted, out double volume, out int memory, out int bandwidth, out double? squelch, out bool? scanning)
         {
             hz = 0;
             mode = "";
@@ -497,6 +498,7 @@ internal sealed partial class ScannerBridge : IDisposable
             memory = 0;
             bandwidth = 0;
             squelch = null;
+            scanning = null;
             try
             {
                 using var c = Connect();
@@ -513,6 +515,7 @@ internal sealed partial class ScannerBridge : IDisposable
                 {
                     _ = int.TryParse(input.ReadLine(), out memory);
                     if (double.TryParse(input.ReadLine(), NumberStyles.Float, CultureInfo.InvariantCulture, out double sql)) squelch = sql;
+                    scanning = input.ReadLine() switch { "1" => true, "0" => false, _ => null };
                 }
                 catch (IOException) { }
                 return true;
@@ -549,10 +552,14 @@ internal sealed partial class ScannerBridge : IDisposable
         /// </summary>
         public void Tune(int ticks, long stepHz)
         {
+            if (ticks == 0 || stepHz <= 0) return;
             long hz = ReadHz();
             if (hz == 0) return;
             long from = (ticks > 0 ? hz : hz + stepHz - 1) / stepHz * stepHz;
-            Say($"F {from + ticks * stepHz}");
+            long to = from + ticks * stepHz;
+            // Not past what Oxide can tune (3.12, test: 100 steps of 10 MHz went below zero or over its top).
+            if (to < 100_000 || to > 1_766_000_000) return;
+            Say($"F {to}");
         }
 
         /// <summary>The memory channel last recalled or scanned here, 0 when there is none or it can't be asked.</summary>
@@ -574,7 +581,7 @@ internal sealed partial class ScannerBridge : IDisposable
         public void Recall(int id)
         {
             string? answer = Say($"E {id}");
-            if (answer is not "RPRT 0") Console.WriteLine($"[dial] port {port}: Oxide nie przywolal kanalu {id}: {answer}");
+            if (answer is not "RPRT 0") Console.WriteLine($"[rig] port {port}: Oxide nie przywolal kanalu {id}: {answer}");
         }
 
         private string? Say(string line)
@@ -596,14 +603,19 @@ internal sealed partial class ScannerBridge : IDisposable
             var c = new TcpClient { NoDelay = true };
             try
             {
-                if (c.ConnectAsync("127.0.0.1", port).Wait(300))
+                if (c.ConnectAsync("127.0.0.1", port).Wait(1000))
                 {
                     c.ReceiveTimeout = 500;
                     c.SendTimeout = 500;
                     return c;
                 }
+                // Slow to answer (the PC busy, many requests at once): only this call fails (3.12: such a timeout
+                // shut the radio for 2 s - it read "off" and dropped every press meanwhile).
+                c.Dispose();
+                return null;
             }
             catch (AggregateException) { }
+            // Refused: Oxide is not running - not asked again for a while.
             c.Dispose();
             _retryAt = Environment.TickCount64 + 2000;
             return null;
@@ -634,6 +646,10 @@ internal sealed partial class ScannerBridge : IDisposable
         private string _audio = "";
         private DateTime _stamp;
         private long _checkedAt = -ReloadMs;
+        // One caller at a time (3.12): the poll reads both radios in parallel and the HTTP threads step channels,
+        // while Reload clears and fills the very sets they read (an enumeration could throw, a step could walk
+        // every channel instead of the scan list).
+        private readonly object _gate = new();
 
         /// <summary>
         /// The channel the radio stands on, "VFO" off every channel. Oxide's own word comes first,
@@ -642,17 +658,20 @@ internal sealed partial class ScannerBridge : IDisposable
         /// </summary>
         public string ChannelName(int radio, long hz, int memory = 0)
         {
-            Reload();
-            Mem? any = null, folder = null;
-            foreach (var m in _mems)
+            lock (_gate)
             {
-                if (Math.Abs(m.Hz - hz) > 100) continue;
-                if (m.Id == memory) return m.Name;
-                if (_folders[radio].Contains(m.Folder)) folder ??= m;
-                any ??= m;
+                Reload();
+                Mem? any = null, folder = null;
+                foreach (var m in _mems)
+                {
+                    if (Math.Abs(m.Hz - hz) > 100) continue;
+                    if (m.Id == memory) return m.Name;
+                    if (_folders[radio].Contains(m.Folder)) folder ??= m;
+                    any ??= m;
+                }
+                // Off every memory the frequency is the name, as on the web page.
+                return (folder ?? any)?.Name ?? ScannerBridge.FormatMhz(hz).Replace(" MHz", "");
             }
-            // Off every memory the frequency is the name, as on the web page.
-            return (folder ?? any)?.Name ?? ScannerBridge.FormatMhz(hz).Replace(" MHz", "");
         }
 
         /// <summary>
@@ -662,35 +681,58 @@ internal sealed partial class ScannerBridge : IDisposable
         /// </summary>
         public int MemoryFrom(int radio, int current, long hz, int by)
         {
-            Reload();
-            var list = _mems.FindAll(m => _folders[radio].Count == 0 || _folders[radio].Contains(m.Folder));
-            if (list.Count == 0) return 0;
-            int at = list.FindIndex(m => m.Id == current);
-            if (at < 0) at = list.FindIndex(m => Math.Abs(m.Hz - hz) <= 100);
-            if (at < 0) at = by > 0 ? -1 : 0;
-            return list[((at + by) % list.Count + list.Count) % list.Count].Id;
+            lock (_gate)
+            {
+                Reload();
+                var list = _mems.FindAll(m => _folders[radio].Count == 0 || _folders[radio].Contains(m.Folder));
+                if (list.Count == 0) return 0;
+                int at = list.FindIndex(m => m.Id == current);
+                if (at < 0) at = list.FindIndex(m => Math.Abs(m.Hz - hz) <= 100);
+                if (at < 0) at = by > 0 ? -1 : 0;
+                return list[((at + by) % list.Count + list.Count) % list.Count].Id;
+            }
+        }
+
+        /// <summary>A channel of that id is in Oxide's memories (3.12: a recall of any other id ended the scan on
+        /// whatever channel it stood).</summary>
+        public bool HasMemory(int id)
+        {
+            lock (_gate)
+            {
+                Reload();
+                return _mems.Exists(m => m.Id == id);
+            }
         }
 
         public int SquelchDbm(int radio, string rigMode)
         {
-            Reload();
-            string mode = rigMode switch { "FM" => "Nfm", "WFM" => "Wfm", "AM" => "Am", "AMS" => "Sam", _ => "" };
-            // The squelch is a dBFS rail at the converter. The meter is the level at the antenna: that
-            // minus the tuner's gain (since Oxide 2.2, for an RTL-SDR too), plus the S-meter's offset.
-            return _squelch[radio].TryGetValue(mode, out double db) ? (int)Math.Round(db - _tunerDb[radio] + _calDb) : DefaultSquelchDbm;
+            lock (_gate)
+            {
+                Reload();
+                string mode = rigMode switch { "FM" => "Nfm", "WFM" => "Wfm", "AM" => "Am", "AMS" => "Sam", _ => "" };
+                // The squelch is a dBFS rail at the converter. The meter is the level at the antenna: that
+                // minus the tuner's gain (since Oxide 2.2, for an RTL-SDR too), plus the S-meter's offset.
+                return _squelch[radio].TryGetValue(mode, out double db) ? (int)Math.Round(db - _tunerDb[radio] + _calDb) : DefaultSquelchDbm;
+            }
         }
 
         public string AudioOutput()
         {
-            Reload();
-            return _audio;
+            lock (_gate)
+            {
+                Reload();
+                return _audio;
+            }
         }
 
         /// <summary>Switched off in Oxide's own list of radios: one receiver scanning both bands.</summary>
         public bool IsOff(int radio)
         {
-            Reload();
-            return _off[radio];
+            lock (_gate)
+            {
+                Reload();
+                return _off[radio];
+            }
         }
 
         private void Reload()

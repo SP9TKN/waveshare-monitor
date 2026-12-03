@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Net.Http;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace CydMonitor;
 
@@ -29,7 +30,10 @@ internal static class ScannerScreen
     // the tiles inside it from the server's (black) picture, and a tile only partly inside used
     // to paint black over its edge (27.11: "artefakty po prawej na waterfall").
     private const int LeftW = 304;                        // the text and the buttons
-    private const int SpecTop = 8, SpecH = 38;            // the spectrum line, above the waterfall
+    // The spectrum line above the waterfall, on whole 16 px tiles since 3.12 (y 0-47 of each card): the panel
+    // draws it itself and keeps the tiles out of it, and a tile only partly inside (it was y 8-45) left the
+    // rows beside the strip as they were - artefacts between 2 m and 70 cm, as at the waterfall's edge on 27.11.
+    private const int SpecTop = 0, SpecH = 48;
     private const int WaterTop = 48;
     private const int WaterW = Proto.W - LeftW - 16;      // 480
     private const int WaterH = PanelH - WaterTop;         // 176
@@ -39,12 +43,850 @@ internal static class ScannerScreen
         public string State = "", Mode = "";
         public long Hz;
         public int Dbm = -140, Mem = -1, Bw, Sql;
-        public bool Muted, Seen;
+        public bool Muted, Seen, Held;
+        public bool? Scanning;   // the radio's own scanner runs, as Oxide says (null: not said)
+        // The spectrum line as Oxide draws it (3.12): power per bin averaged with Oxide's spectrum time constant.
+        public double[] SpecPow = Array.Empty<double>();
+        public long SpecPowCenter;
         public byte[] Spectrum = Array.Empty<byte>();
         public long SpecCenter, SpecVfo, SpecSpan;
         // The waterfall kept here too, for when the server draws it (portrait): a ring of rows, ARGB.
         public readonly int[] Water = new int[WaterW * WaterH];
         public int WaterTop;
+        // Oxide's floor flattening, row to row: the card's waterfall and the lupa's.
+        public float[] Flat = Array.Empty<float>(), FlatZoom = Array.Empty<float>();
+        // The last rows as they came (the lupa redraws its whole waterfall from them when it opens,
+        // changes radio or zooms - 2.12, user: "jak zoomuję to musi widmo startować od nowa?").
+        public readonly (byte[] Bins, long Center, long Vfo, long Span, int Bw, long Seq, string Mode)[] Hist = new (byte[], long, long, long, int, long, string)[ZoomH];
+        public int HistNext, HistCount;
+        public long RowSeq;   // the rows' running number: the filter's edges dash by it
+        // The last picture of each frequency around the radio's IQ (Remember): the waterfall's dB and the spectrum
+        // line's power, one value per bin over MemSpans spans, MemOrigin the first one's frequency; NaN: not seen.
+        public double[] MemDb = Array.Empty<double>(), MemPow = Array.Empty<double>();
+        public double MemOrigin, MemStep;
+    }
+
+    // ---- the lupa (2.12.2026, user: "lupa ... ustawiać się na waterfall, proponuję 2m", then "podwójny
+    // klik na waterfall 2m albo 70cm ma otwierać zoom, lupa ma otwierać 2m ale ma tam być też
+    // przełącznik 70cm", "możliwość kolejnego zoomowania 2 palcami") ----
+    // One radio's waterfall over the whole screen, 800 columns, a strip above it with the radio's state,
+    // channel, frequency, the 2 m / 70 cm switch and the frequency scale. The magnifier opens it on
+    // 2 m (and closes it), a double tap on a card's waterfall opens it on that radio. Two fingers zoom
+    // the frequency up to 10x (4x until 3.12) and move it. The panel scrolls it like the cards' waterfalls (MSG_WFLINE
+    // into this rectangle, whole tiles); every change of what it shows clears it (the old rows would
+    // stand in another scale for a minute).
+    // 3.12: 720 wide (whole tiles), the 80 px right of it hold the levels bar (floor and contrast).
+    private const int ZoomTop = 48, ZoomH = Proto.H - ZoomTop, ZoomW = 720;
+
+    // What the lupa shows (3.12, user: "przełącznik widmo, waterfall i waterfall plus widmo", the button
+    // under the levels bar): the waterfall, the spectrum, or both - the spectrum on the top third.
+    public const int ViewWater = 0, ViewSpectrum = 1, ViewBoth = 2;
+    private static readonly string[] ViewText = { "WODOSPAD", "WIDMO", "OBA" };
+    private static volatile int _view;
+    private const int BothSpecH = 128;   // whole tiles
+    private static volatile int _layout;
+    /// <summary>The lupa's waterfall, the panel draws it (empty: the spectrum only).</summary>
+    public static Rectangle ZoomRect => _view switch
+    {
+        ViewSpectrum => Rectangle.Empty,
+        ViewBoth => new(0, ZoomTop + BothSpecH, ZoomW, ZoomH - BothSpecH),
+        _ => new(0, ZoomTop, ZoomW, ZoomH),
+    };
+    /// <summary>The lupa's spectrum, drawn here (empty: the waterfall only).</summary>
+    private static Rectangle SpecZoomRect => _view switch
+    {
+        ViewSpectrum => new(0, ZoomTop, ZoomW, ZoomH),
+        ViewBoth => new(0, ZoomTop, ZoomW, BothSpecH),
+        _ => Rectangle.Empty,
+    };
+    /// <summary>The lupa's view, as kept in the settings.</summary>
+    public static int View { get => _view; set => _view = Math.Clamp(value, 0, 2); }
+    public static Action<int>? ViewChanged;
+    /// <summary>Changes whenever the scanner screen's layout does (lupa on / off, its view): the panel keeps
+    /// the old waterfall rectangles from the tiles 3 s longer, so the picture is sent again after that.</summary>
+    public static int LayoutVersion => _layout;
+
+    private static void CycleView()
+    {
+        _view = (_view + 1) % 3;
+        _layout++;
+        StoresReset();   // the lupa's rectangle is another one: the panel's stores start again
+        Restart();
+        ViewChanged?.Invoke(_view);
+        Console.WriteLine($"\n  [skaner] lupa: widok {ViewText[_view]}");
+    }
+    private const double ZoomMax = 10;   // 4 until 3.12 ("zoom ma być x10 max")
+    private static volatile bool _zoom;
+    private static volatile int _zoomRadio;
+    private static readonly double[] _zf = { 1, 1 }, _zc = { 0.5, 0.5 };   // per radio: zoom, centre (0..1 of the span)
+    // The lupa's window stays on its frequencies (3.12, user: "jak przesuwam paluchem freq, to ma tam zostać; ma nic
+    // nie przestawiać samo, to ja klikam CENTER i ma się centrować"): the centre of each radio's window in Hz. Oxide
+    // moves the radio's IQ centre (where its data comes from) by itself - near the edge of its span after a frequency
+    // moved by hand -, and the window, a fraction of that span, went with it, the red line back to the middle. Now
+    // the fraction follows the IQ centre instead (RehomeZoom). The window moves by itself only while the scan runs
+    // or when the tuned frequency is out of it (another channel); CENTER puts the tuned frequency in its middle.
+    private static readonly double[] _holdHz = { double.NaN, double.NaN };
+    private static readonly int[] _holdMem = { -2, -2 };   // the channel the held window was on
+
+    // Radio r's window as a fraction of its IQ span now, kept on the same frequencies (under Lock). True when it
+    // had to go round the tuned frequency (out of it).
+    private static bool RehomeZoom(int r, Radio d)
+    {
+        if (d.SpecSpan <= 0) return false;
+        double z = _zf[r], left0 = d.SpecCenter - d.SpecSpan / 2.0;
+        double c = _zc[r];
+        bool jumped = false;
+        double vf0 = (d.SpecVfo - left0) / d.SpecSpan;
+        if (_gActive && r == _zoomRadio) { }   // two fingers zooming: the window as they put it
+        else if (ScanRuns(d) || d.Mem != _holdMem[r] || double.IsNaN(_holdHz[r]))
+        {
+            // The scan runs, or another channel came (arrows, NEXT, a recall): the window round the tuned frequency
+            // (3.12, test: a window held from before a scan stayed off the middle all through it, a black band).
+            double nc = Math.Clamp(vf0, 0.5 / z, 1 - 0.5 / z);
+            jumped = Math.Abs(nc - c) > 1e-6;
+            c = nc;
+        }
+        else
+        {
+            c = (_holdHz[r] - left0) / d.SpecSpan;
+            double vf = vf0;
+            // The tuned frequency out of the window (another channel, far off): the window goes round it. A little
+            // past its edge does not count (a line dragged to the very edge, rounded to 0.5 kHz).
+            double margin = 0.03 / z;
+            if (vf < c - 0.5 / z - margin || vf > c + 0.5 / z + margin) { c = Math.Clamp(vf, 0.5 / z, 1 - 0.5 / z); jumped = true; }
+        }
+        _holdMem[r] = d.Mem;
+        _zc[r] = c;
+        _holdHz[r] = left0 + c * d.SpecSpan;
+        return jumped;
+    }
+
+    // The window's frequencies as they are now (after the window itself was moved: two fingers).
+    private static void HoldHere(int r)
+    {
+        lock (Lock)
+        {
+            var d = _r[r];
+            if (d.SpecSpan > 0) _holdHz[r] = d.SpecCenter - d.SpecSpan / 2.0 + _zc[r] * d.SpecSpan;
+        }
+    }
+    // The lupa's whole waterfall is to be redrawn from the history (and its live rows wait for that).
+    private static volatile bool _imagePending;
+    private static long _imageAt = long.MinValue / 2;
+    private const long ImageEveryMs = 300;   // while two fingers zoom: about three redraws a second
+    private static double _gD0, _gX0, _gZ0, _gC0;
+    private static long _lastTapAt;
+    private static int _lastTapRadio = -1;
+
+    /// <summary>The lupa's waterfall is on show instead of the two cards.</summary>
+    public static bool WaterZoom => _zoom;
+
+    /// <summary>The magnifier tapped on the scanner screen: the 2 m waterfall over the screen, or back.</summary>
+    public static void ToggleZoom()
+    {
+        if (_zoom) ZoomOff(); else OpenZoom(0);
+    }
+
+    /// <summary>Radio r's waterfall over the whole screen.</summary>
+    public static void OpenZoom(int r)
+    {
+        if (_bufMode || !PanelWaterfall) return;
+        bool was = _zoom;
+        _zoomRadio = r;
+        _zoom = true;
+        if (!was) _layout++;   // 2 m <-> 70 cm in the lupa: the same rectangle, no new layout
+        ShowStore();
+        Console.WriteLine($"\n  [skaner] lupa: wodospad {_radioNames[r]} na caly ekran");
+    }
+
+    /// <summary>Back to the cards (the magnifier again, or leaving the scanner screen).</summary>
+    public static void ZoomOff()
+    {
+        if (!_zoom) return;
+        _zoom = false;
+        _layout++;
+        lock (_streams) foreach (var s in _streams) { s.Q.Clear(); s.LastOut = 0; }
+        _version++;
+    }
+
+    // What the lupa shows changed: its queued rows go, and its whole waterfall is drawn again from the
+    // history in the new radio / zoom / place (TakeImage).
+    private static void Restart()
+    {
+        int r = _zoomRadio;
+        lock (_streams) { _streams[ZoomStreamOf(r)].Q.Clear(); _streams[ZoomStreamOf(r)].LastOut = 0; }
+        _storeRows[r] = 0;
+        _imagePending = true;
+        _version++;
+    }
+
+    // ---- the panel's stores (OPT_WFCODES 3, 3.12, user: switching cards / lupa lagged): the lupa of each
+    // radio is kept on the panel and kept current while the scanner screen is on show (rows of the one
+    // not on show come "store only"), the cards too while the lupa is open. Opening the lupa or switching
+    // 2 m / 70 cm then draws from the panel's memory at once - a whole picture (288 KB over the panel's
+    // slow TCP, ~1.5 s) only when the store is not whole: after a zoom, another view, a new session. ----
+    /// <summary>The panel keeps the lupa of each radio and the cards apart (OPT_WFCODES 3).</summary>
+    public static volatile bool PanelStores;
+    private static readonly int[] _storeRows = new int[Radios];   // rows the panel's store of each radio has, as now
+    private static volatile bool _storeShowDue;
+    private static int ZoomStreamOf(int r) => 2 + r;
+
+    /// <summary>The lupa of radio r as the panel keeps it: the lupa's rectangle, x tagged with the radio (stores).</summary>
+    public static Rectangle StoreRect(int r)
+    {
+        var z = ZoomRect;
+        return PanelStores && !z.IsEmpty ? new Rectangle(z.X | ((r + 1) << 12), z.Y, z.Width, z.Height) : z;
+    }
+
+    /// <summary>A new session: the panel keeps nothing yet.</summary>
+    public static void StoresReset() { _storeRows[0] = _storeRows[1] = 0; }
+
+    // The lupa opened or switched radio: the panel's store when it is whole (its colours sent, it draws it),
+    // else a whole new picture.
+    private static void ShowStore()
+    {
+        int r = _zoomRadio;
+        var z = ZoomRect;
+        if (PanelStores && !z.IsEmpty && _storeRows[r] >= z.Height) { _storeShowDue = true; _version++; }
+        else Restart();
+    }
+
+    /// <summary>The lupa's store is to be drawn from the panel's memory now (its table sent forced).</summary>
+    public static bool TakeStoreShow()
+    {
+        if (!_storeShowDue) return false;
+        _storeShowDue = false;
+        return true;
+    }
+
+    /// <summary>
+    /// The lupa's whole waterfall, when it is due (opened, another radio, zoomed or moved; while two
+    /// fingers zoom, at most every <see cref="ImageEveryMs"/>): its rectangle and RGB565 big-endian
+    /// rows, the newest on top, drawn from the history as the live rows would have been.
+    /// </summary>
+    public static bool TakeImage(out Rectangle rect, out byte[] image, out int radio)
+    {
+        rect = StoreRect(_zoomRadio);
+        image = Array.Empty<byte>();
+        radio = _zoomRadio;
+        if (!_zoom || !_imagePending || _bufMode || !PanelWaterfall) return false;
+        if (rect.IsEmpty) { _imagePending = false; return false; }   // the spectrum only
+        if (_gActive) return false;   // stretched by the panel until the fingers lift
+        long now = Environment.TickCount64;
+        if (now - _imageAt < ImageEveryMs) return false;
+        _imagePending = false;
+        _imageAt = now;
+        lock (Lock)
+        {
+            int r = _zoomRadio, w = rect.Width;
+            radio = r;
+            var d = _r[r];
+            double lo = _zc[r] - 0.5 / _zf[r], hi = _zc[r] + 0.5 / _zf[r];
+            image = new byte[w * rect.Height];   // codes (OxideLook): the colours are the radio's table
+            var flat = Array.Empty<float>();
+            // Oldest first, so the flattening runs forward as it does live; the newest lands on top.
+            for (int age = Math.Min(d.HistCount, rect.Height) - 1; age >= 0; age--)
+            {
+                var h = d.Hist[(d.HistNext - 1 - age + 2 * ZoomH) % ZoomH];
+                var (rlo, rhi) = RowWindow(d, h.Center, h.Span, lo, hi);
+                var hcols = Columns(h.Bins, w, rlo, rhi);
+                FillGap(hcols, d, h.Center, h.Span, rlo, rhi, false);
+                var codes = OxideLook.Codes(r, hcols, ref flat);
+                MarkEdges(codes, h.Center, h.Vfo, h.Span, h.Bw, h.Mode, rlo, rhi, h.Seq);
+                Buffer.BlockCopy(codes, 0, image, age * w, w);
+            }
+            d.FlatZoom = flat;
+            _storeRows[r] = rect.Height;
+        }
+        lock (_streams) { _streams[ZoomStreamOf(radio)].Q.Clear(); _streams[ZoomStreamOf(radio)].LastOut = 0; }
+        return true;
+    }
+
+    /// <summary>The panel keeps coded waterfalls (OPT_WFCODES): a new floor or contrast is a colour table, no picture.</summary>
+    public static volatile bool PanelCodes;
+
+    /// <summary>The waterfalls on show now and whose colours they take: the lupa's, or both cards'.</summary>
+    public static List<(Rectangle Rect, int Radio, bool KeepOnly)> ActiveWaterfalls()
+    {
+        var list = new List<(Rectangle, int, bool)>(4);
+        if (_bufMode || !PanelWaterfall) return list;
+        // With stores every waterfall the panel keeps, those not on show "keep only" (no drawing).
+        for (int k = 0; k < Radios; k++)
+            if (!_zoom || PanelStores) list.Add((WaterRect(k), k, _zoom));
+        if (!ZoomRect.IsEmpty)
+            for (int r = 0; r < Radios; r++)
+            {
+                bool shown = _zoom && r == _zoomRadio;
+                if (shown || PanelStores) list.Add((StoreRect(r), r, !shown));
+            }
+        return list;
+    }
+
+    // The 2 m / 70 cm switch on the strip (narrower since 3.12: CENTER went in beside it).
+    private static Rectangle RadioBtn(int k) => new(Proto.W - 4 - (2 - k) * 52, 3, 48, 22);
+
+    // CENTER (3.12, user: "brakuje mi guzika center, wciśniesz go w tą samą belkę?", "center ma centrować widok"):
+    // the red line in the middle at any zoom. The radio's IQ centre goes onto its tuned frequency - the scanner page
+    // has Oxide move its hardware centre there (after a frequency moved by hand Oxide leaves it where it was, so
+    // the line stood off the middle, at x1 too) - and the lupa's window onto the middle of the IQ, where the tuned
+    // frequency then stands.
+    private static readonly Rectangle CenterBtn = new(630, 3, 58, 22);
+
+    private static void CenterZoom()
+    {
+        int r = _zoomRadio;
+        Post($"/api/srodek/{r}");
+        Console.WriteLine($"\n  [skaner] lupa: CENTER {_radioNames[r]}");
+        lock (Lock)
+        {
+            var d = _r[r];
+            if (d.SpecSpan <= 0 || d.SpecVfo <= 0) return;
+            // Round the tuned frequency at once (a part may be past the IQ until Oxide has moved there - dark).
+            _holdHz[r] = d.SpecVfo;
+            double c = (d.SpecVfo - (d.SpecCenter - d.SpecSpan / 2.0)) / d.SpecSpan;
+            // While the scan runs the window is a place in the span (RehomeZoom): there, within the span (3.12, review).
+            if (ScanRuns(d)) c = Math.Clamp(c, 0.5 / _zf[r], 1 - 0.5 / _zf[r]);
+            _zc[r] = c;
+        }
+        Restart();
+    }
+
+    /// <summary>Two fingers on the lupa's waterfall (MSG_VIEW): spread or pinch zooms, moving moves.</summary>
+    public static void Gesture(byte phase, int cx, int cy, int dist)
+    {
+        // The fingers lifted: heard with the lupa shut as well (3.12, review: an end that came after the lupa closed left
+        // "two fingers zooming" on, and the reopened lupa's waterfall stayed black).
+        if (phase == Proto.ViewEnd && _gActive && !_zoom) { _gActive = false; return; }
+        if (!_zoom) return;
+        int r = _zoomRadio;
+        _vfoHold = _vfoGrab = false;   // two fingers: no frequency by finger
+        if (phase == Proto.ViewBegin)
+        {
+            _gD0 = Math.Max(10, dist); _gX0 = cx; _gZ0 = _zf[r]; _gC0 = _zc[r];
+            // A panel that can stretch its waterfall (OPT_WFCODES 2) shows the zoom at once from what it
+            // keeps; the window that has is this one (3.12, user: "zoomowanie nadal laguje").
+            _gLo0 = _zc[r] - 0.5 / _zf[r]; _gHi0 = _zc[r] + 0.5 / _zf[r];
+            _gActive = PanelView && !ZoomRect.IsEmpty;
+            return;
+        }
+        if (phase == Proto.ViewEnd)
+        {
+            // The fingers lifted: the sharp picture of the new window (the stretched one meanwhile).
+            if (_gActive) { _gActive = false; Restart(); }
+            return;
+        }
+        if (phase != Proto.ViewUpdate) return;
+        double z = Math.Clamp(_gZ0 * Math.Max(10, dist) / _gD0, 1, ZoomMax);
+        // The frequency under the fingers' first midpoint stays under their midpoint now.
+        double f = _gC0 + (_gX0 / ZoomW - 0.5) / _gZ0;
+        double c = f - (cx / (double)ZoomW - 0.5) / z;
+        c = Math.Clamp(c, 0.5 / z, 1 - 0.5 / z);
+        if (Math.Abs(z - _zf[r]) < 0.01 && Math.Abs(c - _zc[r]) < 0.002) return;
+        _zf[r] = z; _zc[r] = c;
+        HoldHere(r);
+        _storeRows[r] = 0;   // the store holds the old window until the whole picture after the fingers lift
+        if (_gActive) { _viewDue = true; _version++; }
+        else Restart();
+    }
+
+    /// <summary>The panel stretches its kept waterfall (MSG_WFVIEW, OPT_WFCODES 2).</summary>
+    public static volatile bool PanelView;
+    private static volatile bool _gActive, _viewDue;
+    private static double _gLo0, _gHi0;
+    private static long _viewAt;
+
+    /// <summary>
+    /// While two fingers zoom (at most every 40 ms): how the panel is to stretch the waterfall it keeps,
+    /// 16.16 - screen column i shows kept column (a + i * b) >> 16, the nearest one.
+    /// </summary>
+    public static bool TakeView(out Rectangle rect, out int a, out int b)
+    {
+        rect = StoreRect(_zoomRadio); a = 0; b = 65536;
+        if (!_viewDue || !_gActive || !_zoom || rect.IsEmpty) return false;
+        long now = Environment.TickCount64;
+        if (now - _viewAt < 40) return false;
+        _viewDue = false;
+        _viewAt = now;
+        int r = _zoomRadio;
+        double lo1 = _zc[r] - 0.5 / _zf[r], hi1 = _zc[r] + 0.5 / _zf[r], w0 = _gHi0 - _gLo0;
+        if (w0 <= 0) return false;
+        double scale = (hi1 - lo1) / w0;
+        // Screen column i shows the fraction lo1 + (i + 0.5) / W * (hi1 - lo1) of the span, which is kept
+        // column (f - lo0) / w0 * W - 0.5; + 0.5 rounds it, the panel takes the floor.
+        double a0 = (lo1 - _gLo0) / w0 * rect.Width + 0.5 * scale;
+        a = (int)Math.Round(a0 * 65536);
+        b = (int)Math.Round(scale * 65536);
+        return true;
+    }
+
+    // ---- the frequency by finger (3.12, user: "chwytak przesuwak freq tam gdzie czerwona linia środka
+    // częstotliwości, 1 s trzymania i można przesuwać freq", step 0.5 kHz; then 500 ms): a finger held within
+    // 25 px of the red line takes it; the line then follows the finger over the picture as it stands, and the
+    // radio is told once, where the finger lifts. Not while the finger moves (3.12, user: "jak chcę przesunąć
+    // palcem częstotliwość to włącza się skan"): Oxide keeps the spectrum centred on the tuned frequency, so
+    // each retune slid the picture under a still finger, the next reading under it was further on again, and
+    // the radio ran away like a scan. Taking the line stops a running scan, so the picture stands still while
+    // it is aimed (Oxide ends a scan on a radio told a frequency anyway). ----
+    private const int VfoGrabPx = 25, VfoHoldMs = 500, VfoStepHz = 500;   // 1 s until 3.12 ("zmień na 500ms")
+    private static volatile bool _vfoHold, _vfoGrab;
+    private static long _vfoT0, _vfoSentAt;
+    private static int _vfoX0, _vfoY0;
+    private static volatile int _vfoX, _vfoShift;   // the finger's column now; the line's column minus the finger's
+    // Held away from the line (3.12, user: "kliknąć i jak przytrzymam gdziekolwiek, to tam się sama kreska ustawi"):
+    // the line comes to the finger when the hold is up, and the radio goes there when it lifts (moved or not).
+    private static volatile bool _vfoFar;
+    private static long _vfoSent = -1;
+    private static int _vfoSentRadio = -1;   // the radio _vfoSent went to
+
+    // The zoom window of radio r in Hz: its left edge and its width.
+    private static (double Left, double Span) ZoomHz(Radio d, int r)
+    {
+        double lo = _zc[r] - 0.5 / _zf[r];
+        return (d.SpecCenter - d.SpecSpan / 2.0 + lo * d.SpecSpan, d.SpecSpan / _zf[r]);
+    }
+
+    /// <summary>The frequency under column x of radio r's lupa as its picture stands now, on the 0.5 kHz
+    /// steps; 0 without a picture.</summary>
+    private static long HzAtX(Radio d, int r, int x)
+    {
+        var (left, span) = ZoomHz(d, r);
+        if (span <= 0) return 0;
+        return (long)Math.Round((left + Math.Clamp(x, 0, ZoomW - 1) / (double)ZoomW * span) / VfoStepHz) * VfoStepHz;
+    }
+
+    /// <summary>The lupa's column of the tuned frequency at position vx: one rule for the tick on the scale and the mark
+    /// on the panel's spectrum.</summary>
+    private static int VfoMarkCol(double vx) => double.IsFinite(vx) ? (int)Math.Floor(vx) : -1;
+
+    /// <summary>The frequency radio r's lupa shows as tuned: under the line a finger holds, then the one
+    /// sent until the radio has it.</summary>
+    private static long VfoShownHz(Radio d, int r)
+    {
+        if (r != _zoomRadio) return d.SpecVfo;
+        if (_vfoGrab)
+        {
+            long under = HzAtX(d, r, _vfoX + _vfoShift);
+            if (under > 0) return under;
+        }
+        if (_vfoSent > 0 && _vfoSentRadio == r && Environment.TickCount64 - _vfoSentAt < 3000 && d.SpecVfo != _vfoSent) return _vfoSent;
+        return d.SpecVfo;
+    }
+
+    /// <summary>A finger down on the lupa: true when it is near the red line (the hold has begun).</summary>
+    public static bool VfoDown(int x, int y)
+    {
+        if (!_zoom || _bufMode || x >= ZoomW || y < ZoomTop - 14) return false;
+        double vx;
+        lock (Lock)
+        {
+            var d = _r[_zoomRadio];
+            var (left, span) = ZoomHz(d, _zoomRadio);
+            if (span <= 0) return false;
+            vx = (VfoShownHz(d, _zoomRadio) - left) / span * ZoomW;
+        }
+        bool near = Math.Abs(x - vx) <= VfoGrabPx;
+        // Away from the line only on the waterfall or the spectrum (the scale's row above them takes the line only).
+        if (!near && y < ZoomTop) return false;
+        _vfoGrab = false;
+        _vfoT0 = Environment.TickCount64; _vfoX0 = x; _vfoY0 = y;
+        // By the line: it moves as far as the finger does, from where it is - a finger a little beside it that lifts
+        // again where it came down leaves the frequency as it was. Away from it: the line comes under the finger.
+        _vfoFar = !near;
+        _vfoX = x; _vfoShift = near ? (int)Math.Round(vx) - x : 0;
+        _vfoHold = true;
+        return true;
+    }
+
+    public static void VfoMove(int x, int y)
+    {
+        if (!_vfoHold) return;
+        if (!_vfoGrab)
+        {
+            if (Environment.TickCount64 - _vfoT0 >= VfoHoldMs) VfoTake();
+            else
+            {
+                // Moved before the hold was up: not a grab (and nothing else either).
+                if (Math.Abs(x - _vfoX0) > 12 || Math.Abs(y - _vfoY0) > 12) _vfoHold = false;
+                return;
+            }
+        }
+        if (x != _vfoX)
+        {
+            _vfoX = x;
+            _version++;
+            // The line's part in the spectrum (the panel draws it) goes along now, not with the next row of data -
+            // it lagged behind the part on the scale and the line looked broken (3.12, user: "kreska się załamuje").
+            _specDue[_zoomRadio] = true;
+        }
+    }
+
+    /// <summary>The finger lifted: true when it had taken the line (else the touch was a plain tap).</summary>
+    public static bool VfoUp(int x, bool cancel)
+    {
+        bool took = _vfoGrab;
+        if (took && !cancel) VfoSet(x);
+        _vfoHold = _vfoGrab = false;
+        _vfoFar = false;
+        _specDue[_zoomRadio] = true;
+        _version++;
+        return took;
+    }
+
+    private const int LupaTap = -2;   // _lastTapRadio: the last tap was on the lupa's waterfall / spectrum
+
+    // Every frame (Want): the line is taken once the finger has held still for a second.
+    private static void VfoTick()
+    {
+        if (_vfoHold && !_vfoGrab && Environment.TickCount64 - _vfoT0 >= VfoHoldMs) VfoTake();
+    }
+
+    private static void VfoTake()
+    {
+        _vfoGrab = true;
+        _specDue[_zoomRadio] = true;
+        _version++;
+        // Nothing happens to a scanner that is not running (the scanner page asks Oxide first).
+        Post($"/api/skan/{_zoomRadio}/stop");
+    }
+
+    // Where the finger lifted: the frequency under the line, to the radio (unless the finger came back to
+    // where it took the line).
+    private static void VfoSet(int x)
+    {
+        if (!_vfoFar && Math.Abs(x - _vfoX0) <= 2) return;
+        int r = _zoomRadio;
+        long hz;
+        lock (Lock) hz = HzAtX(_r[r], r, x + _vfoShift);
+        if (hz <= 0) return;
+        _vfoSent = hz; _vfoSentAt = Environment.TickCount64; _vfoSentRadio = r;
+        Post($"/api/czest/{r}/{hz}");
+        Console.WriteLine($"\n  [skaner] {_radioNames[r]}: {(hz / 1e6).ToString("0.0000", CultureInfo.InvariantCulture)} MHz (czerwona linia przesunieta palcem)");
+    }
+
+    // ---- the lupa's settings (3.12, user: "panel solo traktujemy jako rozszerzony z ustawieniami";
+    // the cards' page stays the basic one) ----
+    // Right of the waterfall one upright bar, as in SDR# (user: "w jednej linii po prawej stronie, tło
+    // jest zarazem legendą"): the dB scale with the waterfall's own colours painted along it, a handle at
+    // the floor (below it: the background colour) and one at the top colour; closer together = more
+    // contrast, a finger between them moves both. The panel's own levels, saved, independent of Oxide
+    // (OxideLook). On the strip, between the frequency and the 2 m / 70 cm switch,
+    // the filter's width with its value, in steps of 0.5 kHz: Oxide's own filter of that radio (the
+    // scanner page's /api/bw = rigctld "M <mode> <width>", which this Oxide applies while the mode stays;
+    // the next channel of a scan brings its own width).
+    // The settings column right of the lupa (3.12): "jak Oxide" (Oxide's floor and ceiling at one tap), the
+    // levels bar (the legend), the palette, the view.
+    private static readonly Rectangle RightCol = new(ZoomW, ZoomTop, Proto.W - ZoomW, ZoomH);
+    private static readonly Rectangle OxideBtn = new(ZoomW + 4, ZoomTop + 4, Proto.W - ZoomW - 8, 26);
+    private static readonly Rectangle PalBtn = new(ZoomW + 4, Proto.H - 80, Proto.W - ZoomW - 8, 36);
+    private static readonly Rectangle ViewBtn = new(ZoomW + 4, Proto.H - 40, Proto.W - ZoomW - 8, 36);   // WODOSPAD / WIDMO / OBA
+    private const int BarX = 752, BarW = 22;                                 // the bar; figures left of it, handles right
+    private const int BarTop = ZoomTop + 44, BarBottom = Proto.H - 94;
+    private static readonly Rectangle LevelCol = new(ZoomW, BarTop - 14, Proto.W - ZoomW, BarBottom - BarTop + 28);   // a finger on a handle
+    /// <summary>Drawn in the waterfall's own colours, past the picture's curve: the levels bar (the legend).</summary>
+    // The tick of the tuned frequency on the scale too (3.12): through the picture's filters its 3 px came out as two
+    // bright and two dim ones, half a pixel beside the panel's own mark on the spectrum under it.
+    public static Rectangle[] ExactAreas => _zoom && !_bufMode
+        ? (_tickRect.IsEmpty ? new[] { new Rectangle(BarX, BarTop, BarW, BarBottom - BarTop + 1) }
+                             : new[] { new Rectangle(BarX, BarTop, BarW, BarBottom - BarTop + 1), _tickRect })
+        : Array.Empty<Rectangle>();
+    private static Rectangle _tickRect;   // where DrawZoom put the tick last (the live lupa)
+    // The column of that tick, gold or not, and its radio (-1: none drawn): the panel's mark on the spectrum is sent in
+    // the same column right after the picture (TakeSpecLines), so the two move together under a finger.
+    private static int _tickCol = -1, _tickRadio = -1;
+    private static bool _tickGold;
+    // The tuned frequency's mark last sent to the panel's spectrum (TakeSpecLines): a moved one goes at once.
+    private static int _specMarkCol = -1, _specMarkRadio = -1;
+    private static bool _specMarkGold;
+    private const double BarMinDb = OxideLook.FloorMin, BarMaxDb = 0;
+    private static int _barMode;                                             // under the finger: 0 floor, 1 top, 2 both
+    private static double _barDb0, _barFloor0, _barTop0;
+    private static double DbAtY(int y) => BarMaxDb - (y - BarTop) * (BarMaxDb - BarMinDb) / (BarBottom - BarTop);
+    private static int YAtDb(double db) => (int)Math.Round(BarTop + (BarMaxDb - db) * (BarBottom - BarTop) / (BarMaxDb - BarMinDb));
+    private static readonly Rectangle BwBox = new(392, 0, 234, 28);      // the width's value and its track
+    private const int BwTrackX0 = 496, BwTrackX1 = 616;                  // where its knob's centre travels (640 until CENTER)
+    private const int BwStep = 500;
+    private static int _bwDrag = -1, _bwSent = -1, _bwPosted = -1;        // Hz
+    private static long _bwSentAt, _bwPostAt;
+    private static int _bwSentRadio = -1, _bwGrabDx, _bwGrab0;            // the radio _bwSent went to; the finger's offset from the knob
+
+    /// <summary>The widths this slider offers a mode (Hz), or null: not one it changes.</summary>
+    private static (int Min, int Max)? BwRange(string mode) => mode.ToUpperInvariant() switch
+    {
+        "FM" or "AM" => (3000, 25000),
+        "USB" or "LSB" => (500, 6000),
+        "CW" or "CWR" => (500, 3000),
+        _ => null,
+    };
+
+    /// <summary>The width to show: the one under the finger, then the one sent until the radio reports it.</summary>
+    private static int BwShown(Radio d, int r)
+    {
+        if (_bwDrag > 0 && r == _zoomRadio) return _bwDrag;
+        if (_bwSent > 0 && _bwSentRadio == r && Environment.TickCount64 - _bwSentAt < 3000 && d.Bw != _bwSent) return _bwSent;
+        return d.Bw;
+    }
+
+    // The lupa's state on the strip, a button: the scan of its radio started or stopped.
+    private static Rectangle _stateBtn;
+
+    // The channel arrows on the strip while the scan is stopped (empty while it runs).
+    private const int ChArrowW = 30;
+    private static Rectangle _chPrev, _chNext;
+
+    private static void StepChannel(int by)
+    {
+        int r = _zoomRadio;
+        Post($"/api/kanal/{r}/{(by > 0 ? "nastepny" : "poprzedni")}");
+        Console.WriteLine($"\n  [skaner] {_radioNames[r]}: kanal {(by < 0 ? "poprzedni" : "nastepny")} (strzalka w lupie)");
+    }
+
+    private static void DrawArrow(Graphics g, Rectangle b, int dir, bool pressed = false)
+    {
+        using (var bg = new SolidBrush(pressed ? Color.FromArgb(0, 120, 190) : Color.FromArgb(58, 62, 70))) g.FillRectangle(bg, b);
+        float cx = b.X + b.Width / 2f, cy = b.Y + b.Height / 2f;
+        var tri = dir < 0
+            ? new[] { new PointF(cx + 5, cy - 7), new PointF(cx + 5, cy + 7), new PointF(cx - 6, cy) }
+            : new[] { new PointF(cx - 5, cy - 7), new PointF(cx - 5, cy + 7), new PointF(cx + 6, cy) };
+        g.FillPolygon(Brushes.White, tri);
+    }
+
+    // Oxide's own state decides (the scanner page asks it): the state shown here only reads the frequency,
+    // so a scan held on a transmission showed ODBIÓR and a tap there asked a running scanner to start.
+    private static void ToggleScan()
+    {
+        int r = _zoomRadio;
+        Post($"/api/skan/{r}/przelacz");
+        Console.WriteLine($"\n  [skaner] {_radioNames[r]}: skanowanie przelaczone (przycisk stanu w lupie)");
+    }
+
+    /// <summary>A slider of the lupa under (x, y): 0 the levels bar, 2 the filter's width; -1 none.</summary>
+    public static int SliderAt(int x, int y)
+    {
+        if (!_zoom || _bufMode) return -1;
+        if (LevelCol.Contains(x, y))
+        {
+            // Only a handle takes the finger, the nearer one within 18 px (3.12, user: "tylko chwytakiem
+            // suwaka, nie klikiem w pozycję" - a tap meant for the view button below moved the floor).
+            var (fl, rg) = OxideLook.Levels(_zoomRadio);
+            double top = fl + rg;
+            int yf = YAtDb(fl), yt = YAtDb(top);
+            int df = Math.Abs(y - yf), dt = Math.Abs(y - yt);
+            if (Math.Min(df, dt) > 18) return -1;
+            _barMode = dt <= df ? 1 : 0;
+            _barDb0 = DbAtY(y); _barFloor0 = fl; _barTop0 = top;
+            return 0;
+        }
+        if (BwBox.Contains(x, y))
+        {
+            // Only the knob takes the finger, as on the levels bar (3.12, review: a tap on the value text set the filter to
+            // its narrowest, and the next-channel arrow ends a finger's width from it). It moves by as much as the finger.
+            (int Min, int Max)? range;
+            int now;
+            lock (Lock) { var d = _r[_zoomRadio]; range = BwRange(d.Mode); now = BwShown(d, _zoomRadio); }
+            if (range is not { } rg || now <= 0 || rg.Max <= rg.Min) return -1;
+            double p = Math.Clamp((now - rg.Min) / (double)(rg.Max - rg.Min), 0, 1);
+            int kx = (int)Math.Round(BwTrackX0 + p * (BwTrackX1 - BwTrackX0));
+            if (Math.Abs(x - kx) > 18) return -1;
+            _bwGrabDx = x - kx;
+            _bwGrab0 = _bwPosted = now;
+            _bwPostAt = Environment.TickCount64;
+            return 2;
+        }
+        return -1;
+    }
+
+    /// <summary>A finger on slider k at (x, y): the waterfall (or the filter) follows it; commit = it lifted.</summary>
+    public static void Slide(int k, int x, int y, bool commit)
+    {
+        int r = _zoomRadio;
+        if (k == 2)
+        {
+            (int Min, int Max)? range;
+            lock (Lock) range = BwRange(_r[r].Mode);
+            if (range is not { } rg) { _bwDrag = -1; return; }
+            double p = Math.Clamp((x - _bwGrabDx - BwTrackX0) / (double)(BwTrackX1 - BwTrackX0), 0, 1);
+            int hz = (int)Math.Round((rg.Min + p * (rg.Max - rg.Min)) / BwStep) * BwStep;
+            long now = Environment.TickCount64;
+            // Heard while the finger moves (at most four times a second), and once more where it lifts.
+            if (hz != _bwPosted && (commit || now - _bwPostAt >= 250))
+            {
+                _bwPosted = hz; _bwPostAt = now;
+                _bwSent = hz; _bwSentAt = now; _bwSentRadio = r;
+                Post($"/api/bw/{r}/{hz}");
+            }
+            _bwDrag = commit ? -1 : hz;
+            if (commit)
+            {
+                _bwPosted = -1;
+                if (hz != _bwGrab0)
+                    Console.WriteLine($"\n  [skaner] {_radioNames[r]}: szerokosc filtra {(hz / 1000.0).ToString("0.0", CultureInfo.InvariantCulture)} kHz (z panelu)");
+            }
+            _version++;
+            return;
+        }
+        if (k != 0) return;
+        double db = DbAtY(y), floor = _barFloor0, topDb = _barTop0;
+        if (_barMode == 0) floor = Math.Clamp(db, BarMinDb, topDb - OxideLook.RangeMin);
+        else if (_barMode == 1) topDb = Math.Clamp(db, floor + OxideLook.RangeMin, BarMaxDb);
+        else
+        {
+            double span = topDb - floor;
+            floor = Math.Clamp(_barFloor0 + db - _barDb0, BarMinDb, BarMaxDb - span);
+            topDb = floor + span;
+        }
+        OxideLook.SetLevel(r, floor, topDb - floor, commit);
+        // A panel with coded waterfalls takes only the new colours (DeviceSession sends the table, the
+        // panel redraws from its memory); an older one the lupa's whole waterfall again (at most every
+        // ImageEveryMs while sliding).
+        if (!PanelCodes) _imagePending = true;
+        _version++;
+        if (commit)
+        {
+            var (fl, rg2) = OxideLook.Levels(r);
+            Console.WriteLine($"\n  [skaner] {_radioNames[r]}: wodospad - podloga {fl:0} dB, zakres {rg2:0} dB (z panelu)");
+        }
+    }
+
+    /// <summary>
+    /// For checking the layout without touching the panel (7804 GET /api/diag/lupa0, lupa1): radio r's
+    /// lupa as it would look now, its waterfall drawn from the history the way TakeImage does it.
+    /// </summary>
+    public static byte[] PreviewPng(int r)
+    {
+        r = Math.Clamp(r, 0, Radios - 1);
+        using var bmp = new Bitmap(Proto.W, Proto.H, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            DrawZoom(g, r);
+        }
+        var zrect = ZoomRect;   // empty: the spectrum only, all drawn above
+        if (!zrect.IsEmpty)
+        {
+            var rows = new int[zrect.Height][];
+            lock (Lock)
+            {
+                var d = _r[r];
+                double lo = _zc[r] - 0.5 / _zf[r], hi = _zc[r] + 0.5 / _zf[r];
+                var flat = Array.Empty<float>();
+                var la = OxideLook.LutArgb(r);
+                for (int age = Math.Min(d.HistCount, zrect.Height) - 1; age >= 0; age--)
+                {
+                    var h = d.Hist[(d.HistNext - 1 - age + 2 * ZoomH) % ZoomH];
+                    var (rlo, rhi) = RowWindow(d, h.Center, h.Span, lo, hi);
+                    var hcols = Columns(h.Bins, zrect.Width, rlo, rhi);
+                    FillGap(hcols, d, h.Center, h.Span, rlo, rhi, false);
+                    var codes = OxideLook.Codes(r, hcols, ref flat);
+                    MarkEdges(codes, h.Center, h.Vfo, h.Span, h.Bw, h.Mode, rlo, rhi, h.Seq);
+                    var row = new int[zrect.Width];
+                    for (int x = 0; x < zrect.Width; x++) row[x] = la[codes[x]];
+                    rows[age] = row;
+                }
+            }
+            var data = bmp.LockBits(zrect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                for (int y = 0; y < zrect.Height; y++)
+                    if (rows[y] is { } row) Marshal.Copy(row, 0, data.Scan0 + y * data.Stride, zrect.Width);
+            }
+            finally { bmp.UnlockBits(data); }
+        }
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+
+    // "jak Oxide": radio r's floor and ceiling as Oxide has them now; the palette: the next one (3.12, user).
+    private static void LevelsFromOxide()
+    {
+        int r = _zoomRadio;
+        OxideLook.SyncFromOxide(r);
+        if (!PanelCodes) _imagePending = true;
+        _version++;
+        var (fl, rg) = OxideLook.Levels(r);
+        Console.WriteLine($"\n  [skaner] {_radioNames[r]}: poziomy jak w Oxide (podloga {fl - OxideLook.OxideOffsetDb:0}, gora {fl + rg - OxideLook.OxideOffsetDb:0} w liczbach Oxide)");
+    }
+
+    private static void NextPalette()
+    {
+        OxideLook.NextPalette();
+        if (!PanelCodes) _imagePending = true;
+        _version++;
+        Console.WriteLine($"\n  [skaner] paleta wodospadow: {OxideLook.PaletteLabel}");
+    }
+
+    /// <summary>The levels bar of radio r: its colours along the dB scale (the legend), the floor and top handles.</summary>
+    private static void DrawLevelBar(Graphics g, int r, Font f)
+    {
+        var col = RightCol;
+        using (var bg = new SolidBrush(Color.FromArgb(20, 23, 28))) g.FillRectangle(bg, col);
+        using (var sep = new Pen(Color.FromArgb(44, 48, 56))) g.DrawLine(sep, col.X, col.Y, col.X, col.Bottom - 1);
+        var (fl, rg) = OxideLook.Levels(r);
+        double top = fl + rg;
+        // The bar painted with the very colours the waterfall's codes get: it is the waterfall's legend.
+        var la = OxideLook.LutArgb(r);
+        int h = BarBottom - BarTop + 1;
+        using (var bmp = new Bitmap(BarW, h, PixelFormat.Format32bppArgb))
+        {
+            var px = new int[BarW * h];
+            for (int y = 0; y < h; y++)
+            {
+                int c = (int)Math.Clamp(Math.Round((DbAtY(BarTop + y) - OxideLook.CodeDb0) / OxideLook.CodeStep), 0, 254);
+                for (int x = 0; x < BarW; x++) px[y * BarW + x] = la[c];
+            }
+            var data = bmp.LockBits(new Rectangle(0, 0, BarW, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try { for (int y = 0; y < h; y++) Marshal.Copy(px, y * BarW, data.Scan0 + y * data.Stride, BarW); }
+            finally { bmp.UnlockBits(data); }
+            g.DrawImageUnscaled(bmp, BarX, BarTop);
+        }
+        // The scale in Oxide's numbers (this side's dB less OxideOffsetDb, 3.12): a tick every 10, a figure every 20.
+        var right = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+        using (var tick = new Pen(Color.FromArgb(90, 95, 105)))
+            for (int ox = -160; ox <= 0; ox += 10)
+            {
+                double db = ox + OxideLook.OxideOffsetDb;
+                if (db < BarMinDb || db > BarMaxDb) continue;
+                int y = YAtDb(db);
+                g.DrawLine(tick, BarX - 4, y, BarX - 1, y);
+                if (ox % 20 == 0)
+                    g.DrawString(ox.ToString(CultureInfo.InvariantCulture), f, Brushes.Gray, new RectangleF(col.X, y - 7, BarX - 5 - col.X, 14), right);
+            }
+        DrawHandle(g, YAtDb(fl));
+        DrawHandle(g, YAtDb(top));
+    }
+
+    private static void DrawHandle(Graphics g, int y)
+    {
+        using (var line = new Pen(Color.FromArgb(235, 238, 242), 2)) g.DrawLine(line, BarX - 2, y, BarX + BarW + 1, y);
+        using (var knob = new SolidBrush(Color.FromArgb(225, 228, 232))) g.FillRectangle(knob, BarX + BarW + 2, y - 7, 19, 14);
+        using (var edge = new Pen(Color.FromArgb(70, 74, 82))) g.DrawRectangle(edge, BarX + BarW + 2, y - 7, 19, 14);
+    }
+
+    // ---- rows to the panel at an even pace ----
+    // Oxide's I/Q comes in uneven lumps, so the rows did (2.12: 100 to 480 ms apart) and the panel's
+    // waterfall scrolled in jerks ("lekko przycina"). Each waterfall's rows now wait in a short queue
+    // and go out one per its average interval, a little faster while the queue is long, a little
+    // slower while it is short - about two rows (some 300 ms) of delay for an even scroll.
+    private sealed class RowStream
+    {
+        public readonly Queue<(byte[] Row, bool Clear)> Q = new();
+        public double Iv = 150;
+        public long LastIn, LastOut;
+    }
+    private static readonly RowStream[] _streams = { new(), new(), new(), new() };   // the cards of radio 1, 2; the lupa of radio 1, 2
+
+    private static void Enqueue(int stream, byte[] row, bool clear)
+    {
+        long now = Environment.TickCount64;
+        lock (_streams)
+        {
+            var s = _streams[stream];
+            if (s.LastIn > 0) s.Iv = Math.Clamp(s.Iv * 0.85 + (now - s.LastIn) * 0.15, 60, 600);
+            s.LastIn = now;
+            if (s.Q.Count >= 12) s.Q.Dequeue();
+            s.Q.Enqueue((row, clear));
+        }
     }
 
     /// <summary>
@@ -56,6 +898,7 @@ internal static class ScannerScreen
     private static readonly Radio[] _r = { new(), new() };
     private static readonly object Lock = new();
     private static readonly Dictionary<int, string> _names = new();
+    private static readonly Dictionary<int, long> _chanHz = new();   // each channel's frequency (Hz)
     private static readonly string[] _radioNames = { "Radio 1", "Radio 2" };
     private static bool _oxide;
     private static bool? _card;
@@ -66,19 +909,45 @@ internal static class ScannerScreen
     private static volatile int _version;
     private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
     private static readonly HttpClient Quick = new() { Timeout = TimeSpan.FromSeconds(4) };
-    private static readonly int[] Palette = MakePalette();
-    // New waterfall rows for the panel (it scrolls the waterfall itself): radio, RGB565 big-endian.
-    private static readonly System.Collections.Concurrent.ConcurrentQueue<(int Radio, byte[] Row)> _rows = new();
-
     /// <summary>The waterfall of radio n on the canvas: the panel draws there, the canvas stays black.</summary>
     public static Rectangle WaterRect(int n) => new(LeftW, n * PanelH + WaterTop, WaterW, WaterH);
 
-    /// <summary>The next waterfall row to send, if any (none on the buffer page).</summary>
-    public static bool TakeRow(out int radio, out byte[] row)
+    /// <summary>
+    /// The next waterfall row due (see "rows to the panel at an even pace"), its rectangle, and whether
+    /// the panel is to clear the rectangle first. None on the buffer page.
+    /// </summary>
+    public static bool TakeRow(out Rectangle rect, out byte[] row, out bool clear, out int radio, out bool storeOnly)
     {
-        if (!_bufMode && PanelWaterfall && _rows.TryDequeue(out var r)) { radio = r.Radio; row = r.Row; return true; }
-        if (_bufMode || !PanelWaterfall) _rows.Clear();
-        radio = 0; row = Array.Empty<byte>();
+        rect = Rectangle.Empty; row = Array.Empty<byte>(); clear = false; radio = 0; storeOnly = false;
+        lock (_streams)
+        {
+            if (_bufMode || !PanelWaterfall)
+            {
+                foreach (var st in _streams) st.Q.Clear();
+                return false;
+            }
+            long now = Environment.TickCount64;
+            for (int k = 0; k < _streams.Length; k++)
+            {
+                var s = _streams[k];
+                bool lupa = k >= 2;
+                int rad = lupa ? k - 2 : k;
+                bool shown = lupa ? _zoom && rad == _zoomRadio : !_zoom;
+                if (lupa && ZoomRect.IsEmpty) { s.Q.Clear(); continue; }
+                // What is not on show goes only to a panel that keeps it (stores), "store only".
+                if (!shown && !PanelStores) { s.Q.Clear(); continue; }
+                if (s.Q.Count == 0) continue;
+                double wait = s.Iv * (s.Q.Count >= 3 ? 0.8 : s.Q.Count <= 1 ? 1.15 : 1.0);
+                if (s.LastOut != 0 && s.Q.Count < 5 && now - s.LastOut < wait) continue;
+                (row, clear) = s.Q.Dequeue();
+                s.LastOut = now;
+                rect = lupa ? StoreRect(rad) : WaterRect(k);
+                radio = rad;
+                storeOnly = !shown;
+                if (lupa) _storeRows[rad] = Math.Min(_storeRows[rad] + 1, ZoomH);
+                return true;
+            }
+        }
         return false;
     }
 
@@ -93,8 +962,59 @@ internal static class ScannerScreen
         {
             _wantTick = Environment.TickCount64;
             EnsureThread();
+            VfoTick();
             // A feed opened without the spectrum: closed, so the next one asks for it.
             if (!_feedWidmo) try { _feed?.Dispose(); } catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+        }
+        DsdDue();
+    }
+
+    // ---- digital voice as Oxide reads it (3.12, user: "jak lecą cyfrowe, ma pojawiać się informacja na panelu
+    // szczegółowym i podstawowym - DMR TG10 czy nazwa korespondenta, w Oxide się wyświetlają"): its decoder writes
+    // one line per radio, dsd-status.txt in the radio's settings folder (the first radio: the folder itself, the
+    // others radio-N), e.g. "DMR 2601234 > TG 260" or "D-Star SR9US /TIME > CQCQCQ"; empty when nothing digital is
+    // on air. On the card after the state, in the lupa on the bubbles' line, left. ----
+    private static readonly string OxideConfig = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "sdroxide", "sdroxide", "config");
+    private static readonly string[] _dsd = { "", "" };
+    // The decoder's line as last read and the frequency the radio stood on when it came: shown only there (3.12, test:
+    // "DMR" stayed in the file for 12 minutes while the radio had moved on to an FM channel).
+    private static readonly string[] _dsdRaw = { "", "" };
+    private static readonly long[] _dsdHz = new long[2];
+    private static long _dsdAt;
+    private static readonly Color DsdColor = Color.FromArgb(90, 200, 255);
+
+    private static void DsdDue()
+    {
+        long now = Environment.TickCount64;
+        if (now - _dsdAt < 300) return;
+        _dsdAt = now;
+        for (int r = 0; r < Radios; r++)
+        {
+            string path = Path.Combine(r == 0 ? OxideConfig : Path.Combine(OxideConfig, $"radio-{r}"), "dsd-status.txt");
+            string text = "";
+            try
+            {
+                using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var rd = new StreamReader(f);
+                text = rd.ReadToEnd().Trim();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            // "?": digital, the system not read yet - nothing worth showing.
+            if (text == "?") text = "";
+            bool changed;
+            lock (Lock)
+            {
+                if (_dsdRaw[r] != text) { _dsdRaw[r] = text; _dsdHz[r] = _r[r].Hz; }
+                if (text.Length > 0 && Math.Abs(_r[r].Hz - _dsdHz[r]) > 100) text = "";
+                changed = _dsd[r] != text;
+                _dsd[r] = text;
+            }
+            if (changed)
+            {
+                _version++;
+                if (text.Length > 0) Console.WriteLine($"\n  [skaner] {_radioNames[r]}: cyfrowe {text}");
+            }
         }
     }
 
@@ -116,7 +1036,11 @@ internal static class ScannerScreen
         new Thread(BufferLoop) { IsBackground = true, Name = "scanner-buffer" }.Start();
     }
 
-    private static bool WantedWidmo() { lock (Lock) return Environment.TickCount64 - _wantTick < 5000; }
+    // The spectrum stays on 3 minutes after the scanner screen was left (3.12, user: switching to it lagged):
+    // Oxide's I/Q streams start only for a viewer, and starting them took a second or two before the first
+    // row. The buffer's sound still stops 5 s after leaving (Shown).
+    private static bool WantedWidmo() { lock (Lock) return Environment.TickCount64 - _wantTick < 180_000; }
+    private static bool Shown() { lock (Lock) return Environment.TickCount64 - _wantTick < 5000; }
     private static bool WantedAny() { lock (Lock) return Environment.TickCount64 - _stateTick < 5000 || Environment.TickCount64 - _wantTick < 5000; }
 
     private static void Run()
@@ -129,7 +1053,7 @@ internal static class ScannerScreen
                 LoadNames();
                 bool widmo = WantedWidmo();
                 using var cts = new CancellationTokenSource();
-                using var resp = Http.GetAsync($"{Web}/api/zdarzenia{(widmo ? "?widmo=1" : "")}", HttpCompletionOption.ResponseHeadersRead, cts.Token).Result;
+                using var resp = Http.GetAsync($"{Web}/api/zdarzenia{(widmo ? "?widmo=1&biny=1024" : "")}", HttpCompletionOption.ResponseHeadersRead, cts.Token).Result;
                 using var stream = resp.Content.ReadAsStream();
                 lock (Lock) { _feed = stream; _feedWidmo = widmo; }
                 using var reader = new StreamReader(stream);
@@ -138,8 +1062,9 @@ internal static class ScannerScreen
                 {
                     string? line = reader.ReadLine();
                     if (line is null) break;
+                    NamesDue();
                     if (line.StartsWith("event: ", StringComparison.Ordinal)) ev = line[7..];
-                    else if (line.StartsWith("data: ", StringComparison.Ordinal)) Handle(ev, line[6..]);
+                    else if (line.StartsWith("data: ", StringComparison.Ordinal)) HandleSafe(ev, line[6..]);
                 }
                 cts.Cancel();
             }
@@ -158,28 +1083,94 @@ internal static class ScannerScreen
         }
     }
 
+    // The radios' and channels' names. Fetched before every connection to the events and, while one
+    // lasts, again every 5 minutes (new channels in Oxide show up without a restart) - and every 30 s
+    // while there are none. 2.12.2026: a server restart fetched them while port 7793 was still the old
+    // server's, got nothing (silently), and the events then ran for 8 hours with no names in them:
+    // every bubble said "Radio 1 / VFO" instead of "SDR 2M / SX 145.500".
+    private const long NamesEveryMs = 5 * 60_000, NamesRetryMs = 30_000;
+    private static long _namesAt = -NamesEveryMs, _namesTriedAt = -NamesRetryMs;
+    private static bool _namesOk;
+
+    /// <summary>Fetches the names again when they are missing or old (called from the events loop).</summary>
+    private static void NamesDue()
+    {
+        long now = Environment.TickCount64;
+        if (_namesOk ? now - _namesAt >= NamesEveryMs : now - _namesTriedAt >= NamesRetryMs) LoadNames();
+    }
+
     private static void LoadNames()
     {
+        _namesTriedAt = Environment.TickCount64;
         try
         {
             using var doc = JsonDocument.Parse(Quick.GetStringAsync($"{Web}/api/kanaly").Result);
+            var names = new Dictionary<int, string>();
+            var hzs = new Dictionary<int, long>();
+            foreach (var k in doc.RootElement.GetProperty("kanaly").EnumerateArray())
+            {
+                int id = k.GetProperty("id").GetInt32();
+                names[id] = k.GetProperty("nazwa").GetString() ?? "";
+                if (k.TryGetProperty("hz", out var khz) && khz.ValueKind == JsonValueKind.Number) hzs[id] = khz.GetInt64();
+            }
+            var radios = new List<(int Id, string Name)>();
+            foreach (var r in doc.RootElement.GetProperty("radia").EnumerateArray())
+            {
+                int id = r.GetProperty("id").GetInt32();
+                if (id >= 0 && id < Radios && r.GetProperty("nazwa").GetString() is { Length: > 0 } nm) radios.Add((id, nm));
+            }
+            // Only a full answer replaces what is known: an empty one (Oxide's files half written) does not.
+            if (radios.Count == 0) return;
+            bool wasOk = _namesOk;
             lock (Lock)
             {
                 _names.Clear();
-                foreach (var k in doc.RootElement.GetProperty("kanaly").EnumerateArray())
-                    _names[k.GetProperty("id").GetInt32()] = k.GetProperty("nazwa").GetString() ?? "";
-                foreach (var r in doc.RootElement.GetProperty("radia").EnumerateArray())
-                {
-                    int id = r.GetProperty("id").GetInt32();
-                    if (id >= 0 && id < Radios) _radioNames[id] = r.GetProperty("nazwa").GetString() ?? _radioNames[id];
-                }
+                foreach (var (id, nm) in names) _names[id] = nm;
+                _chanHz.Clear();
+                foreach (var (id, hz) in hzs) _chanHz[id] = hz;
+                foreach (var (id, nm) in radios) _radioNames[id] = nm;
             }
+            _namesOk = true;
+            _namesAt = Environment.TickCount64;
+            if (!wasOk) Console.WriteLine($"\n  [skaner] nazwy radiow i kanalow: {radios.Count} radia, {names.Count} kanalow");
         }
         catch (Exception e) when (e is HttpRequestException or AggregateException or JsonException or KeyNotFoundException or InvalidOperationException or TaskCanceledException) { }
     }
 
-    private static string ChannelName(Radio d) =>
-        !_oxide ? "OXIDE WYŁ." : d.Mem >= 0 && _names.TryGetValue(d.Mem, out var nm) && nm.Length > 0 ? nm : "VFO";
+    /// <summary>The name of the channel the radio is on, or null. Oxide keeps its last channel after a hand has
+    /// tuned away (the red line, the dial) and the arrows step on from there, but its name counts only on that
+    /// channel's own frequency (3.12, user: "w pamięci ma mieć tylko skąd skończył skan, nie wyświetlaj mi tego").</summary>
+    private static string? OnChannel(Radio d) =>
+        d.Mem >= 0 && _names.TryGetValue(d.Mem, out var nm) && nm.Length > 0 &&
+        (!_chanHz.TryGetValue(d.Mem, out long chz) || Math.Abs(chz - d.Hz) <= 100) ? nm : null;
+
+    private static string ChannelName(Radio d) => !_oxide ? "OXIDE WYŁ." : OnChannel(d) ?? "VFO";
+
+    /// <summary>The name already says the frequency (the simplex channels' "SX 144.0125"): written beside it
+    /// again, the lupa's strip showed two (3.12, user: "pomiędzy previous i next tylko jedna częstotliwość").</summary>
+    private static bool NameHasHz(string name, long hz)
+    {
+        foreach (Match m in Regex.Matches(name, @"\d{2,4}[.,]\d{1,5}"))
+            if (double.TryParse(m.Value.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double mhz) &&
+                Math.Abs(mhz * 1e6 - hz) <= 100)
+                return true;
+        return false;
+    }
+
+    // Whether the radio's scanner runs: Oxide's own word on it, else the frequency moving. A scan waiting on a
+    // busy channel runs (its START stays lit).
+    private static bool ScanRuns(Radio d) => d.Scanning ?? (d.State == "skan" || (d.State == "tx" && !d.Held));
+
+    // The state as the cards and the lupa write it (3.12, user: "start zielony, stop czerwony, tak samo ma być
+    // na nagłówkach"): SKAN green while the scanner runs, STOP red while it stands, ODBIÓR red on a transmission.
+    private static readonly Color RunGreen = Color.FromArgb(60, 200, 90), StopRed = Color.FromArgb(230, 60, 50);
+    private static (string Text, Color Color) StateLabel(Radio d) => d.State switch
+    {
+        "off" => ("WYŁ.", Color.Gray),
+        "" => ("–", Color.Gray),
+        "tx" => ("ODBIÓR", StopRed),
+        _ => ScanRuns(d) ? ("SKAN", RunGreen) : ("STOP", StopRed),
+    };
 
     private static void Handle(string ev, string json)
     {
@@ -202,13 +1193,16 @@ internal static class ScannerScreen
                         var d = _r[i++];
                         string was = d.State;
                         d.State = r.TryGetProperty("stan", out var s) ? s.GetString() ?? "" : "";
-                        d.Hz = r.TryGetProperty("hz", out var hz) ? hz.GetInt64() : 0;
-                        d.Mode = r.TryGetProperty("tryb", out var m) ? m.GetString() ?? "" : "";
-                        d.Dbm = r.TryGetProperty("dbm", out var db) ? db.GetInt32() : -140;
-                        d.Mem = r.TryGetProperty("mem", out var mem) && mem.ValueKind == JsonValueKind.Number ? mem.GetInt32() : -1;
+                        d.Hz = JLong(r, "hz", 0);
+                        d.Mode = r.TryGetProperty("tryb", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() ?? "" : "";
+                        d.Dbm = JInt(r, "dbm", -140);
+                        d.Mem = JInt(r, "mem", -1);
                         d.Muted = r.TryGetProperty("cisza", out var c) && c.ValueKind == JsonValueKind.True;
-                        d.Bw = r.TryGetProperty("bw", out var bw) ? bw.GetInt32() : 0;
-                        d.Sql = r.TryGetProperty("sql", out var sql) ? sql.GetInt32() : 0;
+                        d.Bw = JInt(r, "bw", 0);
+                        d.Sql = JInt(r, "sql", 0);
+                        d.Held = r.TryGetProperty("trzymaj", out var held) && held.ValueKind == JsonValueKind.True;
+                        d.Scanning = r.TryGetProperty("skanuje", out var sc) && sc.ValueKind is JsonValueKind.True or JsonValueKind.False
+                            ? sc.ValueKind == JsonValueKind.True : null;
                         // A channel found: the scanner stopped on a transmission.
                         if (d.Seen && was != "tx" && d.State == "tx")
                         {
@@ -224,35 +1218,69 @@ internal static class ScannerScreen
         }
         else if (ev == "widmo")
         {
-            int r = root.GetProperty("r").GetInt32();
+            int r = JInt(root, "r", -1);
             if (r < 0 || r >= Radios) return;
             var bins = Convert.FromBase64String(root.GetProperty("d").GetString() ?? "");
             if (bins.Length == 0) return;
+            bool moved;
             lock (Lock)
             {
                 var d = _r[r];
+                var was = (d.SpecCenter, d.SpecVfo, d.SpecSpan);
                 d.Spectrum = bins;
-                d.SpecCenter = root.GetProperty("c").GetInt64();
-                d.SpecVfo = root.GetProperty("v").GetInt64();
-                d.SpecSpan = root.GetProperty("s").GetInt64();
-                // The filter's pass band, lighter down the waterfall, its edges as thin lines.
-                var (f0, f1) = PassBand(d, WaterW);
-                var rgb565 = new byte[WaterW * 2];
+                d.SpecCenter = JLong(root, "c", d.SpecCenter);
+                // The line from the row's mean ("a": eight overlapping transforms, 3.12) - the waterfall's held peaks
+                // made it a comb -, averaged on like Oxide's (spectrum_speed): a row is ~0.066 s of signal; a new
+                // centre (a scan hop) starts it again.
+                var line = root.TryGetProperty("a", out var avg) ? Convert.FromBase64String(avg.GetString() ?? "") : bins;
+                if (line.Length != bins.Length) line = bins;
+                double tc = OxideLook.SpectrumTc;
+                double alpha = tc <= 0 || d.SpecPow.Length != line.Length || d.SpecPowCenter != d.SpecCenter ? 1.0 : 1.0 - Math.Exp(-0.066 / tc);
+                if (d.SpecPow.Length != line.Length) d.SpecPow = new double[line.Length];
+                for (int i = 0; i < line.Length; i++)
+                    d.SpecPow[i] += (Math.Pow(10, (-150 + line[i] * 150 / 255.0) / 10) - d.SpecPow[i]) * alpha;
+                d.SpecPowCenter = d.SpecCenter;
+                d.SpecVfo = JLong(root, "v", d.SpecVfo);
+                d.SpecSpan = JLong(root, "s", d.SpecSpan);
+                moved = was != (d.SpecCenter, d.SpecVfo, d.SpecSpan);
+                // The lupa's window on its frequencies (RehomeZoom). Gone round another channel it draws no whole
+                // picture (~1.5 s over the panel's TCP, the waterfall stood still meanwhile): the rows go on in the
+                // new place, as with the scan's channels.
+                if (moved) RehomeZoom(r, d);
+                Remember(d);
+                _specDue[r] = true;   // its spectrum line to the panel (TakeSpecLines)
+                // As codes (OxideLook: dB, the filter's edges as thin lines); the colours - Oxide's
+                // palette over this radio's floor and contrast - are a table of their own.
+                var codes = OxideLook.Codes(r, Columns(bins, WaterW, 0, 1), ref d.Flat);
+                long seq = ++d.RowSeq;
+                MarkEdges(codes, d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, d.Mode, 0, 1, seq);
                 d.WaterTop = (d.WaterTop + WaterH - 1) % WaterH;
-                int ring = d.WaterTop * WaterW;
-                for (int x = 0; x < WaterW; x++)
+                var la = OxideLook.LutArgb(r);
+                for (int x = 0; x < WaterW; x++) d.Water[d.WaterTop * WaterW + x] = la[codes[x]];
+                // The card: on show, or kept current on a panel that keeps it while the lupa is open.
+                if (!_zoom || PanelStores) Enqueue(r, codes, false);
+                d.Hist[d.HistNext] = (bins, d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, seq, d.Mode);
+                d.HistNext = (d.HistNext + 1) % ZoomH;
+                d.HistCount = Math.Min(ZoomH, d.HistCount + 1);
+                // The lupa: this radio's row again, over the lupa's width and its own zoom window - on show,
+                // or for the panel's store of it; not while a whole picture of it is about to come (the row
+                // is in it).
+                bool lupaShown = _zoom && r == _zoomRadio;
+                if (!ZoomRect.IsEmpty && (lupaShown || PanelStores) && !(lupaShown && _imagePending))
                 {
-                    int c = Palette[bins[x * bins.Length / WaterW]];
-                    if (x == f0 || x == f1) c = Blend(c, 0xC8C8C8, 150);
-                    else if (x > f0 && x < f1) c = Blend(c, 0xFFFFFF, 60);
-                    d.Water[ring + x] = c;
-                    int v = ((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c >> 3) & 0x001F);
-                    rgb565[2 * x] = (byte)(v >> 8);
-                    rgb565[2 * x + 1] = (byte)v;
+                    double lo = _zc[r] - 0.5 / _zf[r], hi = _zc[r] + 0.5 / _zf[r];
+                    // Two fingers zooming: rows in the window the panel keeps (it stretches them with the rest).
+                    if (lupaShown && _gActive) { lo = _gLo0; hi = _gHi0; }
+                    var zcols = Columns(bins, ZoomRect.Width, lo, hi);
+                    FillGap(zcols, d, d.SpecCenter, d.SpecSpan, lo, hi, false);
+                    var zc = OxideLook.Codes(r, zcols, ref d.FlatZoom);
+                    MarkEdges(zc, d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, d.Mode, lo, hi, seq);
+                    Enqueue(ZoomStreamOf(r), zc, false);
                 }
-                if (_rows.Count < 64) _rows.Enqueue((r, rgb565));
             }
-            if (!_bufMode) _version++;
+            // The screen is drawn again only where a row changes it: with the lines on the panel (3.12) that is a
+            // new frequency (the strip's scale, the red tick); every row used to redraw it - 30 times a second.
+            if (!_bufMode && (moved || !PanelSpec || !PanelWaterfall)) _version++;
         }
     }
 
@@ -286,55 +1314,225 @@ internal static class ScannerScreen
         return list;
     }
 
+    // A number of the feed's JSON as it comes - an integer or not, or null (a radio not read yet) -, never an exception
+    // (3.12, review: "sql" null made every event throw and the feed reconnect each second; a fractional one threw an
+    // exception nothing caught, and the whole server went down).
+    private static long JLong(JsonElement o, string name, long none) =>
+        o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number
+            ? v.TryGetInt64(out long l) ? l : (long)Math.Round(Math.Clamp(v.GetDouble(), long.MinValue / 2, long.MaxValue / 2))
+            : none;
+
+    private static int JInt(JsonElement o, string name, int none) => (int)Math.Clamp(JLong(o, name, none), int.MinValue, int.MaxValue);
+
+    private static long _badEventAt = long.MinValue / 2;
+
+    // One event the feed sent that could not be read: skipped (and said, at most once a minute), the feed goes on.
+    private static void HandleSafe(string ev, string json)
+    {
+        try { Handle(ev, json); }
+        catch (Exception e)
+        {
+            long now = Environment.TickCount64;
+            if (now - _badEventAt < 60_000) return;
+            _badEventAt = now;
+            Console.WriteLine($"\n  [skaner] zdarzenie '{ev}' nie do odczytania, pominiete: {e.GetType().Name}: {e.Message}");
+        }
+    }
+
+    // The panel's commands one after another, in the order they were made (3.12, review/test: each went on a task of
+    // its own, two in flight could arrive the other way round - the filter's last width lost to an earlier one).
+    private static readonly System.Threading.Channels.Channel<string> _posts = System.Threading.Channels.Channel.CreateUnbounded<string>();
+    private static int _postsStarted;
+
     private static void Post(string path)
     {
-        _ = Task.Run(async () =>
-        {
-            try { using var _ = await Quick.PostAsync(Web + path, null); }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
-        });
+        if (Interlocked.Exchange(ref _postsStarted, 1) == 0)
+            _ = Task.Run(async () =>
+            {
+                await foreach (var next in _posts.Reader.ReadAllAsync())
+                {
+                    try { using var _ = await Quick.PostAsync(Web + next, null); }
+                    catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException) { }
+                }
+            });
+        _posts.Writer.TryWrite(path);
     }
 
-    /// <summary>The radio's filter (its bandwidth around the tuned frequency) in pixels of a w-wide spectrum, or (-1, -1).</summary>
-    private static (int X0, int X1) PassBand(Radio d, int w)
+    /// <summary>The radio's filter (its bandwidth around the tuned frequency) in pixels of a w-wide
+    /// spectrum showing lo..hi (fractions) of its span, or (-1, -1).</summary>
+    private static (int X0, int X1) PassBand(Radio d, int w, double lo = 0, double hi = 1) =>
+        PassBand(d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, d.Mode, w, lo, hi);
+
+    /// <summary>The filter's edges relative to the tuned frequency (Hz), as Oxide puts them for a width (rigctld
+    /// filter_for): USB from 150 Hz above it, LSB down from 150 Hz below it (3.12, user: "jak jest SSB, dostosuj
+    /// pasek BW do SSB, jak w Oxide"), the digital sidebands from 200 Hz; everything else round the frequency.</summary>
+    private static (double Lo, double Hi) FilterEdges(string? mode, int bw) => (mode ?? "").ToUpperInvariant() switch
     {
-        if (d.SpecSpan <= 0 || d.Bw <= 0) return (-1, -1);
-        double left = d.SpecCenter - d.SpecSpan / 2.0;
-        int x0 = (int)Math.Round((d.SpecVfo - d.Bw / 2.0 - left) / d.SpecSpan * w);
-        int x1 = (int)Math.Round((d.SpecVfo + d.Bw / 2.0 - left) / d.SpecSpan * w);
-        if (x1 < 0 || x0 >= w) return (-1, -1);
+        "USB" => (150, 150 + bw),
+        "LSB" => (-150 - bw, -150),
+        "PKTUSB" => (200, 200 + bw),
+        "PKTLSB" => (-200 - bw, -200),
+        _ => (-bw / 2.0, bw / 2.0),
+    };
+
+    private static (int X0, int X1) PassBand(long center, long vfo, long spanHz, int bw, string? mode, int w, double lo, double hi)
+    {
+        if (spanHz <= 0 || bw <= 0) return (-1, -1);
+        double span = spanHz * (hi - lo);
+        double left = center - spanHz / 2.0 + lo * spanHz;
+        var (elo, ehi) = FilterEdges(mode, bw);
+        int x0 = (int)Math.Round((vfo + elo - left) / span * w);
+        int x1 = (int)Math.Round((vfo + ehi - left) / span * w);
         if (x1 - x0 < 2) { x0--; x1++; }
-        return (Math.Max(0, x0), Math.Min(w - 1, x1));
+        // Each edge only where it is in the window: one past it is not drawn at its border (3.12, review).
+        return (x0 >= 0 && x0 < w ? x0 : -1, x1 >= 0 && x1 < w ? x1 : -1);
     }
 
-    private static int Blend(int argb, int rgb, int a)
+    /// <summary>
+    /// The part lo..hi (fractions of the span) of a spectrum row (ScannerWeb's bytes: 0..255 for
+    /// -150..0 dBFS) as w columns in dBFS, the way Oxide builds its rows: fewer columns than bins = the
+    /// strongest bin of each column's slice, more = read between two bins in power (no hard blocks).
+    /// </summary>
+    private static double[] Columns(byte[] bins, int w, double lo, double hi)
     {
-        int r = (((argb >> 16) & 0xFF) * (255 - a) + ((rgb >> 16) & 0xFF) * a) / 255;
-        int g = (((argb >> 8) & 0xFF) * (255 - a) + ((rgb >> 8) & 0xFF) * a) / 255;
-        int b = ((argb & 0xFF) * (255 - a) + (rgb & 0xFF) * a) / 255;
-        return unchecked((int)0xFF000000) | (r << 16) | (g << 8) | b;
+        var p = new double[bins.Length];
+        for (int i = 0; i < bins.Length; i++) p[i] = Math.Pow(10, (-150 + bins[i] * 150 / 255.0) / 10);
+        return ColumnsPow(p, w, lo, hi);
     }
 
-    // Black - blue - cyan - yellow - red - white, as SDR waterfalls go.
-    private static int[] MakePalette()
+    // ---- the gap past the IQ filled in (3.12, user: "wersja 2, żeby tam wypełnić lukę"): after a frequency moved by
+    // hand Oxide centres its IQ on it, and the lupa's window, held on its frequencies, reached past the data - a dark
+    // band till CENTER. Now that band shows the last picture of those frequencies, from before the move: in the
+    // waterfall MemDimDb darker (it is old), the spectrum line as it was. ----
+    private const int MemSpans = 4;         // the memory covers this many IQ spans, centred on the IQ
+    private const double MemDimDb = 8;      // the waterfall's filled-in columns this much darker
+
+    // The row just read into the radio's memory, moved along with its IQ centre (under Lock).
+    private static void Remember(Radio d)
     {
-        var stops = new (int V, Color C)[]
+        int n = d.Spectrum.Length;
+        if (n == 0 || d.SpecSpan <= 0) return;
+        double step = d.SpecSpan / (double)n;
+        int len = n * MemSpans;
+        if (d.MemDb.Length != len || Math.Abs(d.MemStep - step) > 1e-6)
         {
-            (0, Color.FromArgb(0, 0, 0)), (60, Color.FromArgb(0, 0, 90)), (110, Color.FromArgb(0, 60, 200)),
-            (150, Color.FromArgb(0, 200, 220)), (190, Color.FromArgb(240, 230, 0)), (225, Color.FromArgb(255, 60, 0)),
-            (255, Color.FromArgb(255, 255, 255)),
-        };
-        var p = new int[256];
-        for (int v = 0; v < 256; v++)
-        {
-            int k = 0;
-            while (k < stops.Length - 2 && v > stops[k + 1].V) k++;
-            var (v0, c0) = stops[k];
-            var (v1, c1) = stops[k + 1];
-            double t = Math.Clamp((v - v0) / (double)Math.Max(1, v1 - v0), 0, 1);
-            p[v] = Color.FromArgb((int)(c0.R + (c1.R - c0.R) * t), (int)(c0.G + (c1.G - c0.G) * t), (int)(c0.B + (c1.B - c0.B) * t)).ToArgb();
+            d.MemDb = new double[len];
+            d.MemPow = new double[len];
+            Array.Fill(d.MemDb, double.NaN);
+            Array.Fill(d.MemPow, double.NaN);
+            d.MemStep = step;
+            d.MemOrigin = d.SpecCenter - len / 2.0 * step;
         }
-        return p;
+        else
+        {
+            int shift = (int)Math.Round((d.SpecCenter - len / 2.0 * step - d.MemOrigin) / step);
+            if (shift != 0)
+            {
+                ShiftMem(d.MemDb, shift);
+                ShiftMem(d.MemPow, shift);
+                d.MemOrigin += shift * step;
+            }
+        }
+        int first = (int)Math.Round((d.SpecCenter - d.SpecSpan / 2.0 - d.MemOrigin) / step);
+        for (int i = 0; i < n; i++)
+        {
+            int k = first + i;
+            if (k < 0 || k >= len) continue;
+            d.MemDb[k] = -150 + d.Spectrum[i] * 150 / 255.0;
+            if (i < d.SpecPow.Length) d.MemPow[k] = d.SpecPow[i];
+        }
+    }
+
+    private static void ShiftMem(double[] a, int shift)
+    {
+        if (Math.Abs(shift) >= a.Length) { Array.Fill(a, double.NaN); return; }
+        if (shift > 0)
+        {
+            Array.Copy(a, shift, a, 0, a.Length - shift);
+            Array.Fill(a, double.NaN, a.Length - shift, shift);
+        }
+        else
+        {
+            Array.Copy(a, 0, a, -shift, a.Length + shift);
+            Array.Fill(a, double.NaN, 0, -shift);
+        }
+    }
+
+    /// <summary>A lupa row's columns past its IQ (ColumnsPow: -200 dB) from the radio's memory of those frequencies:
+    /// the waterfall's (pow false) MemDimDb darker, the spectrum line's (pow true) as it was.</summary>
+    private static void FillGap(double[] cols, Radio d, long rowCenter, long rowSpan, double lo, double hi, bool pow)
+    {
+        var mem = pow ? d.MemPow : d.MemDb;
+        if (mem.Length == 0 || d.MemStep <= 0 || rowSpan <= 0) return;
+        int w = cols.Length;
+        double left = rowCenter - rowSpan / 2.0 + lo * rowSpan, width = (hi - lo) * rowSpan;
+        for (int x = 0; x < w; x++)
+        {
+            if (cols[x] > -199) continue;
+            double f = left + (x + 0.5) / w * width;
+            int k = (int)Math.Floor((f - d.MemOrigin) / d.MemStep);
+            if (k < 0 || k >= mem.Length || double.IsNaN(mem[k])) continue;
+            cols[x] = pow ? 10 * Math.Log10(mem[k] + 1e-20) : mem[k] - MemDimDb;
+        }
+    }
+
+    /// <summary>The window lo..hi (fractions of the IQ now) as fractions of an older row's own span: by frequency
+    /// while the scan stands (the window holds its frequencies, RehomeZoom), as before while it runs (each channel
+    /// of the scan in the window's place).</summary>
+    private static (double Lo, double Hi) RowWindow(Radio d, long rowCenter, long rowSpan, double lo, double hi)
+    {
+        if (ScanRuns(d) || rowSpan <= 0 || d.SpecSpan <= 0 || (rowCenter == d.SpecCenter && rowSpan == d.SpecSpan)) return (lo, hi);
+        double left = d.SpecCenter - d.SpecSpan / 2.0 + lo * d.SpecSpan, width = (hi - lo) * d.SpecSpan;
+        double rlo = (left - (rowCenter - rowSpan / 2.0)) / rowSpan;
+        return (rlo, rlo + width / rowSpan);
+    }
+
+    /// <summary>As <see cref="Columns(byte[], int, double, double)"/>, from power per bin. Columns past the span (a window
+    /// held on its frequencies after the IQ centre moved, RehomeZoom) have no data: dark.</summary>
+    private static double[] ColumnsPow(double[] p, int w, double lo, double hi)
+    {
+        int n = p.Length;
+        double first = lo * n, range = (hi - lo) * n;
+        var col = new double[w];
+        for (int x = 0; x < w; x++)
+        {
+            double v;
+            double c0 = first + x * range / w, c1 = first + (x + 1) * range / w;
+            if (c1 <= 0 || c0 >= n) { col[x] = -200; continue; }
+            if (range >= w)
+            {
+                int a = Math.Clamp((int)(first + x * range / w), 0, n - 1);
+                int b = Math.Clamp((int)(first + (x + 1) * range / w), a + 1, n);
+                v = 0;
+                for (int k = a; k < b; k++) v = Math.Max(v, p[k]);
+            }
+            else
+            {
+                double at = first + (x + 0.5) * range / w - 0.5;
+                int k = Math.Clamp((int)Math.Floor(at), 0, n - 1);
+                double t = Math.Clamp(at - k, 0, 1);
+                v = p[k] + (p[Math.Min(k + 1, n - 1)] - p[k]) * t;
+            }
+            col[x] = 10 * Math.Log10(v + 1e-20);
+        }
+        return col;
+    }
+
+    /// <summary>
+    /// The filter's width on a row of codes showing lo..hi (fractions) of the spectrum's span: only its
+    /// two edges, as the edge code (OxideLook.EdgeArgb) - the inside stays in Oxide's colours (2.12,
+    /// user: "nie rozświetlaj, pozostaw tylko 2 kreski szerokości"); 3.12 "wyraźniejsze", then "za
+    /// bardzo widoczne, zrób pośrodku": one pixel, a grey between the two.
+    /// </summary>
+    // Dashed (3.12, user: "linie BW przerywane"): DashRows rows with the edges, as many without, by the row's
+    // running number - the dashes go down with the waterfall, a whole picture of it drawn again matches.
+    private const int DashRows = 4;
+    private static void MarkEdges(byte[] codes, long center, long vfo, long spanHz, int bw, string? mode, double lo, double hi, long seq)
+    {
+        if (seq / DashRows % 2 != 0) return;
+        var (f0, f1) = PassBand(center, vfo, spanHz, bw, mode, codes.Length, lo, hi);
+        if (f0 >= 0) codes[f0] = OxideLook.EdgeCode;
+        if (f1 >= 0) codes[f1] = OxideLook.EdgeCode;
     }
 
     // ---------------------------------------------------------------- drawing
@@ -346,6 +1544,7 @@ internal static class ScannerScreen
     public static void Draw(Graphics g)
     {
         if (_bufMode) { DrawBuffer(g); return; }
+        if (_zoom) { DrawZoom(g); return; }
         g.Clear(Color.FromArgb(14, 16, 20));
         using var fName = new Font("Segoe UI", 14, FontStyle.Regular, GraphicsUnit.Pixel);
         using var fFreq = new Font("Segoe UI", 22, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -361,12 +1560,22 @@ internal static class ScannerScreen
                 using var card = new SolidBrush(Color.FromArgb(24, 27, 33));
                 g.FillRectangle(card, 2, y0 + 2, Proto.W - 4, PanelH - 4);
                 g.DrawString(_radioNames[n], fName, Brushes.Gray, 10, y0 + 6);
-                // The state: scanning, stopped on a station, or what the stream says.
-                string st = d.State switch { "skan" => "SKAN", "stop" => "STOP", "off" => "WYŁ.", "tx" => "ODBIÓR", "" => "–", _ => d.State.ToUpperInvariant() };
-                var stColor = d.State switch { "skan" => Color.FromArgb(0, 170, 255), "stop" => Color.FromArgb(60, 200, 90), "tx" => Color.FromArgb(230, 60, 50), _ => Color.Gray };
-                using (var sb = new SolidBrush(stColor)) g.DrawString(st + (d.Muted ? " · MUTE" : ""), fName, sb, 110, y0 + 6);
-                // The channel's name large (up to two lines), the frequency under it smaller.
-                DrawFitted(g, ChannelName(d), new RectangleF(8, y0 + 26, LeftW - 14, 66), 34, 20, Color.FromArgb(235, 238, 242));
+                // The state: scanning (green), stopped (red), a transmission, or what the stream says.
+                var (st, stColor) = StateLabel(d);
+                string stLine = st + (d.Muted ? " · MUTE" : "");
+                using (var sb = new SolidBrush(stColor)) g.DrawString(stLine, fName, sb, 110, y0 + 6);
+                // Digital voice as Oxide reads it, after the state - up to the waterfall's column (the panel's).
+                if (_dsd[n].Length > 0)
+                {
+                    float sx = 110 + g.MeasureString(stLine + " ", fName).Width;
+                    if (LeftW - 6 - sx > 20) DrawFitted(g, _dsd[n], new RectangleF(sx, y0 + 5, LeftW - 6 - sx, 20), 14, 10, DsdColor);
+                }
+                // The channel's name large (up to two lines), the frequency under it smaller. The name stays above the
+                // frequency's row, clipped there (3.12, test: a long name's second line ran into it - "438.93Z5").
+                var nameBox = new RectangleF(8, y0 + 26, LeftW - 14, 62);
+                g.SetClip(nameBox);
+                DrawFitted(g, ChannelName(d), nameBox, 34, 16, Color.FromArgb(235, 238, 242));
+                g.ResetClip();
                 string freq = d.Hz > 0 ? (d.Hz / 1e6).ToString("0.0000", CultureInfo.InvariantCulture) : "–";
                 g.DrawString(freq, fFreq, Brushes.White, 6, y0 + 94);
                 float fw = g.MeasureString(freq, fFreq).Width;
@@ -381,23 +1590,380 @@ internal static class ScannerScreen
                 using (var fDbm = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel))
                     g.DrawString($"{d.Dbm} dBm", fDbm, dbmBrush, new RectangleF(LeftW - 98, y0 + 122, 92, 22),
                                  new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center });
+                // START green while the scanner runs, STOP red while it stands (3.12, user: "start zielony, stop
+                // czerwony"), as Oxide says it; NEXT blue while a finger holds it.
+                bool online = d.State is not ("off" or ""), runs = online && ScanRuns(d);
                 for (int b = 0; b < BtnText.Length; b++)
                 {
                     var r = Btn(n, b);
                     var col = b == 3 && d.Muted ? Color.FromArgb(200, 40, 40)
-                            : b == 0 && d.State == "skan" ? Color.FromArgb(0, 120, 190)
+                            : b == 0 && runs ? Color.FromArgb(30, 150, 70)
+                            : b == 1 && online && !runs ? Color.FromArgb(190, 45, 40)
+                            : b == 2 && _pressed == (n, 2) ? Color.FromArgb(0, 120, 190)
                             : b == 4 ? Color.FromArgb(90, 70, 140)
                             : Color.FromArgb(70, 74, 82);
                     using var bb = new SolidBrush(col);
                     g.FillRectangle(bb, r);
                     g.DrawString(BtnText[b], fBtn, Brushes.White, r, center);
                 }
-                DrawSpectrum(g, d, LeftW, y0 + SpecTop, WaterW, SpecH);
+                DrawSpectrum(g, d, n, LeftW, y0 + SpecTop, WaterW, SpecH);
                 // The waterfall itself: drawn by the panel from the rows (MSG_WFLINE), here black -
                 // or, in portrait, here.
                 if (!PanelWaterfall) DrawWaterfall(g, d, LeftW, y0 + WaterTop);
             }
         }
+    }
+
+    /// <summary>The lupa: a strip with radio 1's state, channel and frequency over its waterfall (drawn by the panel).</summary>
+    private static void DrawZoom(Graphics g) => DrawZoom(g, _zoomRadio, true);
+
+    // live: the panel's own lupa (it sets the touch areas); not: a picture for the diagnostics page.
+    private static void DrawZoom(Graphics g, int zr, bool live = false)
+    {
+        g.Clear(Color.Black);
+        using var strip = new SolidBrush(Color.FromArgb(24, 27, 33));
+        g.FillRectangle(strip, 0, 0, Proto.W, ZoomTop);
+        using var fName = new Font("Segoe UI", 13, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var fChan = new Font("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var fScale = new Font("Segoe UI", 11, FontStyle.Regular, GraphicsUnit.Pixel);
+        lock (Lock)
+        {
+            var d = _r[zr];
+            var (st, stColor) = StateLabel(d);
+            // The radio, its state and (3.12, user) the signal in green right of it, as on its card. Each in a place
+            // of its own as wide as its widest text, the same for both radios (3.12, user: "strzałki niech mają jedną
+            // pozycję, niech nie skaczą" - they moved with the width of the state and of the level).
+            // The radio without the "SDR " every one starts with: the room goes to the channel.
+            static string Short(string n) => n.StartsWith("SDR ", StringComparison.OrdinalIgnoreCase) ? n[4..] : n;
+            float tx = 8;
+            g.DrawString(Short(_radioNames[zr]), fName, Brushes.Gray, tx, 4);
+            tx += Math.Max(g.MeasureString(Short(_radioNames[0]) + " ", fName).Width, g.MeasureString(Short(_radioNames[1]) + " ", fName).Width);
+            // The state is a button (3.12, user: "klikając tam chcę rozpoczynać i kończyć skanowanie").
+            using (var fState = new Font("Segoe UI", 14, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var sb = new SolidBrush(stColor))
+            using (var btn = new SolidBrush(live && _lupaPress == 3 ? Color.FromArgb(0, 120, 190) : Color.FromArgb(44, 48, 56)))
+            {
+                float sw = new[] { "SKAN", "STOP", "ODBIÓR", "WYŁ." }.Max(t => g.MeasureString(t, fState).Width);
+                var box = new RectangleF(tx, 2, sw + 6, 23);
+                g.FillRectangle(btn, box);
+                g.DrawString(st, fState, sb, box, new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
+                if (live) _stateBtn = Rectangle.Round(new RectangleF(box.X - 6, 0, box.Width + 12, 30));
+                tx += sw + 12;
+            }
+            using (var fDbm = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var dbmBrush = new SolidBrush(Color.FromArgb(70, 215, 100)))
+            {
+                g.DrawString($"{d.Dbm} dBm", fDbm, dbmBrush, tx, 2);
+                tx += g.MeasureString("-140 dBm ", fDbm).Width;
+            }
+            // Without "MHz" (the scale under it says it): with it the frequency got cut ("145.5000…").
+            // While the red line is under a finger: the frequency it points at, in gold.
+            bool vfoMoving = zr == _zoomRadio && (_vfoGrab || (_vfoSent > 0 && _vfoSentRadio == zr && Environment.TickCount64 - _vfoSentAt < 3000 && d.SpecVfo != _vfoSent));
+            long shownHz = vfoMoving ? VfoShownHz(d, zr) : d.Hz;
+            string freq = shownHz > 0 ? (shownHz / 1e6).ToString("0.0000", CultureInfo.InvariantCulture) : "–";
+            // The scan stopped: arrows either side of the channel step through the scan list's channels (3.12,
+            // user: "jak daję stop, to na ekranie solo strzałki zmiany kanałów, najlepiej na belce"). Their places
+            // are kept while the scan runs too, so the channel between them never moves either.
+            var prev = new Rectangle((int)tx, 1, ChArrowW, 25);
+            var next = new Rectangle(BwBox.X - 4 - ChArrowW, 1, ChArrowW, 25);
+            float chanX = prev.Right + 6, chanEnd = next.X - 6;
+            if (d.State is not ("off" or "") && !ScanRuns(d))
+            {
+                if (live) { _chPrev = prev; _chNext = next; }
+                DrawArrow(g, prev, -1, live && _lupaPress == 1);
+                DrawArrow(g, next, +1, live && _lupaPress == 2);
+            }
+            else if (live) _chPrev = _chNext = Rectangle.Empty;
+            // Between the arrows one frequency only (3.12, user): the radio off its channel (tuned by hand) shows
+            // the frequency alone, a channel whose name says its frequency the name alone.
+            // With a name beside it the frequency keeps its place at the right and the name gives way (a long one
+            // used to push the frequency out of the strip).
+            string? chan = !_oxide ? "OXIDE WYŁ." : OnChannel(d);
+            if (vfoMoving || chan is null || NameHasHz(chan, d.Hz))
+                DrawFitted(g, vfoMoving || chan is null ? freq : chan, new RectangleF(chanX, 0, chanEnd - chanX, 24), 18, 12,
+                           vfoMoving ? Color.Gold : Color.White);
+            else
+                using (var fFreq = new Font("Segoe UI", 17, FontStyle.Bold, GraphicsUnit.Pixel))
+                {
+                    float fw = g.MeasureString(freq, fFreq).Width, room = chanEnd - fw - 4 - chanX;
+                    // Too little room for a name worth reading (a letter or two): the frequency alone.
+                    if (room < 40) g.DrawString(freq, fFreq, Brushes.White, chanX, 1);
+                    else
+                    {
+                        g.DrawString(freq, fFreq, Brushes.White, chanEnd - fw, 1);
+                        DrawFitted(g, chan, new RectangleF(chanX, 0, room, 24), 17, 12, Color.White);
+                    }
+                }
+            var right = new StringFormat { Alignment = StringAlignment.Far };
+            var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            // The filter's width: its value, then its slider (only in the modes it changes).
+            var bwRange = BwRange(d.Mode);
+            int bwHz = BwShown(d, zr);
+            // "BW" in front (3.12, user: "masz dodać BW do tekstu").
+            string bwTxt = bwHz > 0 ? $"BW {(bwHz / 1000.0).ToString("0.0", CultureInfo.InvariantCulture)} kHz" : "BW –";
+            using (var fBw = new Font("Segoe UI", 14, FontStyle.Bold, GraphicsUnit.Pixel))
+                g.DrawString(bwTxt, fBw, bwRange is null ? Brushes.Gray : Brushes.White,
+                             new RectangleF(BwBox.X, 4, BwTrackX0 - BwBox.X - 12, 20), right);
+            if (bwRange is { } br)
+            {
+                const int ty = 14;
+                double p = Math.Clamp((bwHz - br.Min) / (double)(br.Max - br.Min), 0, 1);
+                int kx = (int)Math.Round(BwTrackX0 + p * (BwTrackX1 - BwTrackX0));
+                using (var track = new SolidBrush(Color.FromArgb(58, 62, 70))) g.FillRectangle(track, BwTrackX0, ty - 3, BwTrackX1 - BwTrackX0, 6);
+                using (var fill = new SolidBrush(Color.FromArgb(0, 120, 190))) g.FillRectangle(fill, BwTrackX0, ty - 3, kx - BwTrackX0, 6);
+                using (var knob = new SolidBrush(Color.FromArgb(225, 228, 232))) g.FillRectangle(knob, kx - 7, ty - 10, 14, 20);
+            }
+            // The zoom, in the strip's corner above the sliders.
+            string zoomTxt = _zf[zr] > 1.01 ? $"×{_zf[zr].ToString("0.0", CultureInfo.InvariantCulture)}" : "";
+            g.DrawString(zoomTxt, fName, Brushes.Gold, new RectangleF(ZoomW, 28, Proto.W - ZoomW - 6, 18), right);
+            // The spectrum (WIDMO / OBA), drawn here; the waterfall is the panel's.
+            var sr = SpecZoomRect;
+            if (!sr.IsEmpty) DrawZoomSpectrum(g, d, zr, sr);
+            // The waterfall's own floor and contrast, and under them the view switch.
+            using (var fSl = new Font("Segoe UI", 10, FontStyle.Regular, GraphicsUnit.Pixel))
+                DrawLevelBar(g, zr, fSl);
+            using (var vb = new SolidBrush(Color.FromArgb(58, 62, 70)))
+            using (var lit = new SolidBrush(Color.FromArgb(0, 120, 190)))
+            {
+                g.FillRectangle(_lupaPress == 6 ? lit : vb, ViewBtn);
+                g.FillRectangle(_lupaPress == 7 ? lit : vb, PalBtn);
+                g.FillRectangle(_lupaPress == 5 ? lit : vb, OxideBtn);
+            }
+            using (var fView = new Font("Segoe UI", 11, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fSmall = new Font("Segoe UI", 10, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                g.DrawString(ViewText[_view], fView, Brushes.White, ViewBtn, center);
+                g.DrawString("jak Oxide", fView, Brushes.White, OxideBtn, center);
+                // The palette: its name under a small heading (Oxide's own when the panel follows it).
+                g.DrawString(OxideLook.FollowsOxide ? "PALETA: Oxide" : "PALETA", fSmall, Brushes.Gray, new RectangleF(PalBtn.X, PalBtn.Y + 1, PalBtn.Width, 14),
+                             new StringFormat { Alignment = StringAlignment.Center });
+                DrawFitted(g, OxideLook.PaletteLabel, new RectangleF(PalBtn.X + 2, PalBtn.Y + 14, PalBtn.Width - 4, 20), 12, 9, Color.White);
+            }
+            using (var on = new SolidBrush(Color.FromArgb(0, 120, 190)))
+            using (var off = new SolidBrush(Color.FromArgb(58, 62, 70)))
+            {
+                for (int k = 0; k < Radios; k++)
+                {
+                    var b = RadioBtn(k);
+                    g.FillRectangle(k == zr ? on : off, b);
+                    g.DrawString(k == 0 ? "2 m" : "70 cm", fName, Brushes.White, b, center);
+                }
+                g.FillRectangle(_lupaPress == 4 ? on : off, CenterBtn);
+                using var fCtr = new Font("Segoe UI", 12, FontStyle.Bold, GraphicsUnit.Pixel);
+                g.DrawString("CENTER", fCtr, Brushes.White, CenterBtn, center);
+            }
+            // The frequency scale along the strip's foot: the zoom window's edges, its middle, the quarters.
+            if (d.SpecSpan > 0)
+            {
+                double lo = _zc[zr] - 0.5 / _zf[zr], span = d.SpecSpan / _zf[zr];
+                double left = d.SpecCenter - d.SpecSpan / 2.0 + lo * d.SpecSpan;
+                var mid = new StringFormat { Alignment = StringAlignment.Center };
+                for (int q = 0; q <= 4; q++)
+                {
+                    int x = q * (ZoomW - 1) / 4;
+                    g.DrawLine(Pens.DimGray, x, ZoomTop - 6, x, ZoomTop - 1);
+                    string mhz = ((left + q * span / 4.0) / 1e6).ToString(span < 20_000 ? "0.0000" : "0.000", CultureInfo.InvariantCulture);
+                    var fmt = q == 0 ? new StringFormat() : q == 4 ? right : mid;
+                    var box = q == 0 ? new RectangleF(2, 28, 120, 16) : q == 4 ? new RectangleF(ZoomW - 122, 28, 120, 16) : new RectangleF(x - 60, 28, 120, 16);
+                    g.DrawString(mhz, fScale, Brushes.Gray, box, fmt);
+                }
+                // Digital voice as Oxide reads it: on the bubbles' line (they start under the BW slider), left.
+                if (_dsd[zr].Length > 0)
+                    using (var fDsd = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel))
+                    using (var ground = new SolidBrush(Color.FromArgb(24, 27, 33)))
+                    {
+                        float room = ScanBubble.StripX - 8 - 4;
+                        float tw = Math.Min(room, g.MeasureString(_dsd[zr], fDsd).Width + 8);
+                        g.FillRectangle(ground, 4, ScanBubble.StripY, tw, ScanBubble.StripH);
+                        DrawFitted(g, _dsd[zr], new RectangleF(6, ScanBubble.StripY + 1, tw - 4, ScanBubble.StripH), 13, 10, DsdColor);
+                    }
+                // Where the radio is tuned (gold and thick while a finger moves it), down the spectrum too.
+                // The same column as the panel's mark on its spectrum (VfoMarkCol), as whole pixels: drawn with a pen
+                // (anti-aliased, half pixels) the tick above stood beside the line below (3.12, user: "nad widmem nie
+                // licuje się z tym co pod").
+                int col = VfoMarkCol((VfoShownHz(d, zr) - left) / span * ZoomW);
+                bool gold = zr == _zoomRadio && _vfoGrab;
+                if (col >= 0 && col < ZoomW)
+                {
+                    int cx = gold ? Math.Max(0, col - 1) : col, cw = gold ? 3 : 1;
+                    using var vb = new SolidBrush(gold ? Color.Gold : Color.OrangeRed);
+                    // Whole pixels: the screen is drawn anti-aliased with pixel centres on whole numbers, and there a
+                    // rectangle from column 250 covers half of 249..250 and half of 250..251 - the 3 px tick came out
+                    // as 249 dim, 250-251 bright, 252 dim, beside the panel's 249..251 (3.12, measured on the panel).
+                    var (smooth, offset) = (g.SmoothingMode, g.PixelOffsetMode);
+                    g.SmoothingMode = SmoothingMode.None;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.FillRectangle(vb, cx, ZoomTop - 10, cw, 10);
+                    if (!sr.IsEmpty) g.FillRectangle(vb, cx, sr.Top, cw, sr.Height);
+                    (g.SmoothingMode, g.PixelOffsetMode) = (smooth, offset);
+                    if (live) _tickRect = new Rectangle(cx, ZoomTop - 10, cw, 10);
+                }
+                else if (live) _tickRect = Rectangle.Empty;
+                if (live) { _tickCol = col >= 0 && col < ZoomW ? col : -1; _tickGold = gold; _tickRadio = zr; }
+            }
+            else if (live) { _tickRect = Rectangle.Empty; _tickCol = -1; _tickRadio = zr; }
+        }
+    }
+
+    /// <summary>
+    /// The lupa's spectrum of radio r in sr: its line over the zoom window, the floor at the bottom and the
+    /// top colour's level at the top (the levels bar), a line every 10 dB, the filter's edges.
+    /// </summary>
+    private static void DrawZoomSpectrum(Graphics g, Radio d, int r, Rectangle sr)
+    {
+        if (PanelSpec && PanelWaterfall) { g.FillRectangle(Brushes.Black, sr); return; }   // the panel draws it (MSG_SPECLINE)
+        SpectrumBack(g, sr);
+        var (fl, rg) = OxideLook.Levels(r);
+        double lo = _zc[r] - 0.5 / _zf[r], hi = _zc[r] + 0.5 / _zf[r];
+        float Y(double db) => (float)(sr.Bottom - 1 - Math.Clamp((db - fl) / rg, 0, 1) * (sr.Height - 2));
+        using (var grid = new Pen(Color.FromArgb(40, 44, 52)))
+            for (double db = Math.Ceiling(fl / 10) * 10; db < fl + rg; db += 10)
+            {
+                float y = Y(db);
+                g.DrawLine(grid, sr.Left, y, sr.Right - 1, y);
+            }
+        var (f0, f1) = PassBand(d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, d.Mode, sr.Width, lo, hi);
+        if (f0 >= 0 || f1 >= 0)
+            using (var edge = new Pen(Color.FromArgb(OxideLook.EdgeArgb)) { DashPattern = new float[] { 4, 4 } })
+            {
+                if (f0 >= 0) g.DrawLine(edge, sr.Left + f0, sr.Top, sr.Left + f0, sr.Bottom - 1);
+                if (f1 >= 0) g.DrawLine(edge, sr.Left + f1, sr.Top, sr.Left + f1, sr.Bottom - 1);
+            }
+        if (d.SpecPow.Length < 2 || d.SpecSpan <= 0) return;
+        var cols = ColumnsPow(d.SpecPow, sr.Width, lo, hi);
+        FillGap(cols, d, d.SpecCenter, d.SpecSpan, lo, hi, true);
+        var pts = new PointF[sr.Width];
+        for (int x = 0; x < sr.Width; x++) pts[x] = new PointF(sr.Left + x, Y(cols[x]));
+        if (OxideLook.SpectrumFill is { } fc)
+        {
+            var poly = new PointF[sr.Width + 2];
+            Array.Copy(pts, poly, sr.Width);
+            poly[sr.Width] = new PointF(sr.Right - 1, sr.Bottom - 1);
+            poly[sr.Width + 1] = new PointF(sr.Left, sr.Bottom - 1);
+            using var fill = new SolidBrush(Color.FromArgb(90, fc));
+            g.FillPolygon(fill, poly);
+        }
+        using (var pen = new Pen(Color.FromArgb(120, 220, 255), 1.4f)) g.DrawLines(pen, pts);
+    }
+
+    // ---- spectrum lines the panel draws itself (OPT_WFCODES 4, 3.12, user: "widmo zacina"): as tiles the line
+    // was ~500 KB/s at 15 frames, drawn in pieces as datagrams came, and this server drew its whole screen again
+    // for every row. Now each line goes as its row per column plus its background (gradient, grid, the filter's
+    // edges, the tuned frequency) - about a kilobyte - at most every SpecEveryMs, and the panel moves it itself. ----
+    /// <summary>The panel draws the spectrum lines (MSG_SPECLINE).</summary>
+    public static volatile bool PanelSpec;
+    /// <summary>The panel dashes a spectrum line's mark whose width has bit 7 set (OPT_WFCODES 5): the filter's edges.</summary>
+    public static volatile bool PanelDash;
+    private static byte EdgeMarkW => (byte)(PanelDash ? 0x81 : 1);
+    private const long SpecEveryMs = 40;
+    private static readonly bool[] _specDue = new bool[Radios];
+    private static readonly long[] _specAt = new long[Radios + 1];
+
+    /// <summary>One spectrum line for the panel: rectangle, row per column, colours, grid rows, upright marks.</summary>
+    public sealed record SpecMsg(Rectangle Rect, ushort[] Rows, Color Line, Color Top, Color Bottom, Color Grid,
+                                 ushort[] GridRows, (ushort X, Color Col, byte W)[] Marks);
+
+    private static readonly Color LineColor = Color.FromArgb(120, 220, 255), GridColor = Color.FromArgb(40, 44, 52);
+
+    /// <summary>The spectrum rectangle of the card of radio n.</summary>
+    private static Rectangle CardSpecRect(int n) => new(LeftW, n * PanelH + SpecTop, WaterW, SpecH);
+
+    /// <summary>The lines due now (a new row came for their radio, and not sooner than SpecEveryMs after the last).</summary>
+    public static List<SpecMsg> TakeSpecLines()
+    {
+        var list = new List<SpecMsg>(2);
+        if (!PanelSpec || _bufMode || !PanelWaterfall) return list;
+        long now = Environment.TickCount64;
+        lock (Lock)
+        {
+            if (_zoom)
+            {
+                int r = _zoomRadio;
+                var sr = SpecZoomRect;
+                if (sr.IsEmpty) return list;
+                var d = _r[r];
+                // The tuned frequency's mark where the picture just drawn has its tick on the scale (DrawZoom; this is
+                // called right after it), not where the finger is a moment later: they moved apart under a finger -
+                // the line twice a frame, the tick once (3.12, user: "nad widmem nie licuje się z tym co pod").
+                int col;
+                bool gold;
+                if (_tickRadio == r) { col = _tickCol; gold = _tickGold; }
+                else
+                {
+                    var (left, span) = ZoomHz(d, r);
+                    col = span > 0 ? VfoMarkCol((VfoShownHz(d, r) - left) / span * ZoomW) : -1;
+                    if (col >= ZoomW) col = -1;
+                    gold = _vfoGrab;
+                }
+                // A mark that moved goes now, whatever the spacing of the rows (else the tick went ahead of it).
+                bool markMoved = col != _specMarkCol || gold != _specMarkGold || r != _specMarkRadio;
+                if (!markMoved && (!_specDue[r] || now - _specAt[Radios] < SpecEveryMs)) return list;
+                _specDue[r] = false;
+                _specAt[Radios] = now;
+                (_specMarkCol, _specMarkGold, _specMarkRadio) = (col, gold, r);
+                double lo = _zc[r] - 0.5 / _zf[r], hi = _zc[r] + 0.5 / _zf[r];
+                var (fl, rg) = OxideLook.Levels(r);
+                var grid = new List<ushort>();
+                for (double db = Math.Ceiling(fl / 10) * 10; db < fl + rg && grid.Count < 16; db += 10)
+                    grid.Add((ushort)Math.Round(sr.Height - 1 - (db - fl) / rg * (sr.Height - 1)));
+                var marks = new List<(ushort, Color, byte)>();
+                var (f0, f1) = PassBand(d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, d.Mode, sr.Width, lo, hi);
+                if (f0 >= 0) marks.Add(((ushort)f0, Color.FromArgb(OxideLook.EdgeArgb), EdgeMarkW));
+                if (f1 >= 0) marks.Add(((ushort)f1, Color.FromArgb(OxideLook.EdgeArgb), EdgeMarkW));
+                if (col >= 0)
+                    marks.Add(gold ? ((ushort)Math.Max(0, col - 1), Color.Gold, (byte)3) : ((ushort)col, Color.OrangeRed, (byte)1));
+                list.Add(LineFor(d, r, sr, lo, hi, grid.ToArray(), marks.ToArray()));
+            }
+            else
+                for (int n = 0; n < Radios; n++)
+                {
+                    if (!_specDue[n] || now - _specAt[n] < SpecEveryMs) continue;
+                    _specDue[n] = false;
+                    _specAt[n] = now;
+                    var d = _r[n];
+                    var rc = CardSpecRect(n);
+                    var marks = new List<(ushort, Color, byte)>();
+                    var (f0, f1) = PassBand(d, rc.Width);
+                    if (f0 >= 0) marks.Add(((ushort)f0, Color.FromArgb(OxideLook.EdgeArgb), EdgeMarkW));
+                    if (f1 >= 0) marks.Add(((ushort)f1, Color.FromArgb(OxideLook.EdgeArgb), EdgeMarkW));
+                    if (d.SpecSpan > 0)
+                    {
+                        double vx = (d.SpecVfo - (d.SpecCenter - d.SpecSpan / 2.0)) / d.SpecSpan * rc.Width;
+                        if (vx >= 0 && vx < rc.Width) marks.Add(((ushort)vx, Color.OrangeRed, 1));
+                    }
+                    list.Add(LineFor(d, n, rc, 0, 1, Array.Empty<ushort>(), marks.ToArray()));
+                }
+        }
+        return list;
+    }
+
+    // Radio r's averaged spectrum (SpecPow) over lo..hi of its span in rect's columns, as rows of the rect.
+    private static SpecMsg LineFor(Radio d, int r, Rectangle rect, double lo, double hi, ushort[] grid, (ushort, Color, byte)[] marks)
+    {
+        var rows = new ushort[rect.Width];
+        if (d.SpecPow.Length < 2) Array.Fill(rows, (ushort)0xFFFF);
+        else
+        {
+            var (fl, rg) = OxideLook.Levels(r);
+            var cols = ColumnsPow(d.SpecPow, rect.Width, lo, hi);
+            FillGap(cols, d, d.SpecCenter, d.SpecSpan, lo, hi, true);
+            for (int x = 0; x < rect.Width; x++)
+                rows[x] = (ushort)Math.Round((1 - Math.Clamp((cols[x] - fl) / rg, 0, 1)) * (rect.Height - 1));
+        }
+        var (top, bottom) = OxideLook.SpectrumGradient ?? (Color.Black, Color.Black);
+        return new SpecMsg(rect, rows, LineColor, top, bottom, GridColor, grid, marks);
+    }
+
+    /// <summary>A spectrum's background as Oxide paints it: its gradient (config.toml), or black.</summary>
+    private static void SpectrumBack(Graphics g, Rectangle rc)
+    {
+        if (OxideLook.SpectrumGradient is { } gr)
+        {
+            // One pixel larger each way: GDI+ wraps a gradient's last colour onto its first row.
+            using var br = new LinearGradientBrush(new Rectangle(rc.X, rc.Y - 1, rc.Width, rc.Height + 2), gr.Top, gr.Bottom, LinearGradientMode.Vertical);
+            g.FillRectangle(br, rc);
+        }
+        else g.FillRectangle(Brushes.Black, rc);
     }
 
     /// <summary>Text in a box, as large as fits between max and min px (two lines allowed), cut with … if even min does not.</summary>
@@ -417,20 +1983,25 @@ internal static class ScannerScreen
         }
     }
 
-    private static void DrawSpectrum(Graphics g, Radio d, int x, int y, int w, int h)
+    private static void DrawSpectrum(Graphics g, Radio d, int r, int x, int y, int w, int h)
     {
-        g.FillRectangle(Brushes.Black, x, y, w, h);
-        // The filter's pass band, as on the waterfall under it.
+        if (PanelSpec && PanelWaterfall) { g.FillRectangle(Brushes.Black, x, y, w, h); return; }   // the panel draws it
+        SpectrumBack(g, new Rectangle(x, y, w, h));
+        // The filter's width, as on the waterfall under it: two thin edges, nothing lit between
+        // (3.12: brighter than the dim grey of 2.12, not as bright as the white tried first).
         var (f0, f1) = PassBand(d, w);
-        if (f0 >= 0)
+        if (f0 >= 0 || f1 >= 0)
         {
-            using var band = new SolidBrush(Color.FromArgb(70, 255, 255, 255));
-            g.FillRectangle(band, x + f0, y, f1 - f0 + 1, h);
+            using var edge = new Pen(Color.FromArgb(OxideLook.EdgeArgb)) { DashPattern = new float[] { 4, 4 } };   // dashed (3.12)
+            if (f0 >= 0) g.DrawLine(edge, x + f0, y, x + f0, y + h - 1);
+            if (f1 >= 0) g.DrawLine(edge, x + f1, y, x + f1, y + h - 1);
         }
-        var s = d.Spectrum;
-        if (s.Length < 2) return;
+        // The line over the radio's floor..top like Oxide's (3.12; it was the feed's fixed -150..0 dB, flat).
+        if (d.SpecPow.Length < 2) return;
+        var (fl, rg) = OxideLook.Levels(r);
+        var cols = ColumnsPow(d.SpecPow, w, 0, 1);
         var pts = new PointF[w];
-        for (int i = 0; i < w; i++) pts[i] = new PointF(x + i, y + h - 1 - s[i * s.Length / w] * (h - 2) / 255f);
+        for (int i = 0; i < w; i++) pts[i] = new PointF(x + i, y + h - 1 - (float)(Math.Clamp((cols[i] - fl) / rg, 0, 1) * (h - 2)));
         using var pen = new Pen(Color.FromArgb(120, 220, 255), 1.4f);
         g.DrawLines(pen, pts);
         // Where the radio is tuned.
@@ -454,20 +2025,102 @@ internal static class ScannerScreen
         g.DrawImageUnscaled(bmp, x, y);
     }
 
+    // The card button under a finger now (NEXT is lit only while held); the lupa's CENTER likewise (3.12, user:
+    // "naciśnięcie ma być niebieskie, jak w NEXT").
+    private static (int N, int B) _pressed = (-1, -1);
+    // The lupa's button under a finger: 1 the previous channel, 2 the next, 3 the state, 4 CENTER, 5 "jak Oxide",
+    // 6 the view (OBA / WODOSPAD / WIDMO), 7 the palette (0: none) - lit blue while held, as NEXT (3.12, user).
+    private static volatile int _lupaPress;
+
+    /// <summary>A finger down on the scanner screen: which button it holds, for the lit NEXT / CENTER.</summary>
+    public static void PressDown(int x, int y)
+    {
+        if (_bufMode) return;
+        if (_zoom)
+        {
+            int k = CenterBtn.Contains(x, y) ? 4 : _stateBtn.Contains(x, y) ? 3 : _chNext.Contains(x, y) ? 2 : _chPrev.Contains(x, y) ? 1
+                  : OxideBtn.Contains(x, y) ? 5 : ViewBtn.Contains(x, y) ? 6 : PalBtn.Contains(x, y) ? 7 : 0;
+            if (k != 0) { _lupaPress = k; _version++; }
+            return;
+        }
+        for (int n = 0; n < Radios; n++)
+            for (int b = 0; b < BtnText.Length; b++)
+                if (Btn(n, b).Contains(x, y)) { _pressed = (n, b); _version++; return; }
+    }
+
+    /// <summary>
+    /// No finger is down any more, whatever the last one left behind (a new session, another screen; 3.12, review: a lift
+    /// lost with a dropped link left the red line held - the scan then stopped by itself, the line gold - or "two fingers
+    /// zooming" on for good, the lupa's waterfall black and still).
+    /// </summary>
+    public static void ResetTouch()
+    {
+        _vfoHold = _vfoGrab = false;
+        if (_gActive) { _gActive = false; if (_zoom) Restart(); }
+        _bwDrag = -1; _bwPosted = -1;
+        _lupaPress = 0;
+        _pressed = (-1, -1);
+        _version++;
+    }
+
+    /// <summary>The finger lifted.</summary>
+    public static void PressUp()
+    {
+        if (_lupaPress != 0) { _lupaPress = 0; _version++; }
+        if (_pressed.N < 0) return;
+        _pressed = (-1, -1);
+        _version++;
+    }
+
     /// <summary>A tap on the scanner screen: a button of one of the radios, or the buffer page's.</summary>
     public static void Tap(int x, int y)
     {
         if (_bufMode) { BufferTap(x, y); return; }
+        if (_zoom)
+        {
+            // The lupa: its 2 m / 70 cm switch, its view and state buttons take a tap; the magnifier goes back,
+            // and so does a double tap on its waterfall or spectrum (3.12, user: "2x tap na ekran solo ma też
+            // wracać na ekran podstawowy") - only there, so two quick taps on a button stay two presses.
+            for (int k = 0; k < Radios; k++)
+                if (RadioBtn(k).Contains(x, y) && k != _zoomRadio) { OpenZoom(k); return; }
+            if (ViewBtn.Contains(x, y)) CycleView();
+            else if (CenterBtn.Contains(x, y)) CenterZoom();
+            else if (OxideBtn.Contains(x, y)) LevelsFromOxide();
+            else if (PalBtn.Contains(x, y)) NextPalette();
+            else if (_stateBtn.Contains(x, y)) ToggleScan();
+            else if (_chPrev.Contains(x, y)) StepChannel(-1);
+            else if (_chNext.Contains(x, y)) StepChannel(+1);
+            else if (x < ZoomW && y >= ZoomTop - 20)
+            {
+                long now = Environment.TickCount64;
+                if (_lastTapRadio == LupaTap && now - _lastTapAt < 500) { _lastTapAt = 0; _lastTapRadio = -1; ZoomOff(); }
+                else { _lastTapAt = now; _lastTapRadio = LupaTap; }
+            }
+            return;
+        }
+        // A double tap on a radio's spectrum or waterfall opens the lupa on that radio.
+        for (int n = 0; n < Radios; n++)
+        {
+            if (!new Rectangle(LeftW, n * PanelH + SpecTop, Proto.W - LeftW, PanelH - SpecTop).Contains(x, y)) continue;
+            long now = Environment.TickCount64;
+            if (_lastTapRadio == n && now - _lastTapAt < 500) { _lastTapAt = 0; OpenZoom(n); }
+            else { _lastTapAt = now; _lastTapRadio = n; }
+            return;
+        }
         for (int n = 0; n < Radios; n++)
             for (int b = 0; b < BtnText.Length; b++)
             {
                 if (!Btn(n, b).Contains(x, y)) continue;
                 if (b == 4) { OpenBuffer(n); return; }
+                // NEXT (3.12, user): the scan running - the next channel and it scans on (Oxide's NEXT); stopped - the
+                // next channel of the scan list and it stays stopped (Oxide's NEXT started a stopped scan). The scanner
+                // page asks Oxide which it is at the press.
+                if (b == 2) Console.WriteLine($"\n  [skaner] {_radioNames[n]}: NEXT (karta)");
                 Post(b switch
                 {
                     0 => $"/api/skan/{n}/start",
                     1 => $"/api/skan/{n}/stop",
-                    2 => $"/api/skan/{n}/next",
+                    2 => $"/api/skan/{n}/kolejny",
                     _ => $"/api/wycisz/{n}",
                 });
                 return;
@@ -490,7 +2143,7 @@ internal static class ScannerScreen
     public static bool BufferMode => _bufMode;
 
     /// <summary>What stays dark in the panel's light mode: each radio's spectrum and waterfall (none on the buffer page).</summary>
-    public static Rectangle[] DarkAreas => _bufMode ? Array.Empty<Rectangle>() :
+    public static Rectangle[] DarkAreas => _bufMode ? Array.Empty<Rectangle>() : _zoom ? new[] { ZoomRect, SpecZoomRect, ExactAreas.FirstOrDefault() }.Where(z => !z.IsEmpty).ToArray() :
         Enumerable.Range(0, Radios).Select(n => new Rectangle(LeftW, n * PanelH + SpecTop, Proto.W - LeftW, PanelH - SpecTop)).ToArray();
     /// <summary>When the page last changed between the radios and the buffer (TickCount64).</summary>
     public static long ModeChangedAt => Interlocked.Read(ref _modeAt);
@@ -520,8 +2173,8 @@ internal static class ScannerScreen
         while (true)
         {
             Thread.Sleep(1000);
-            if (_listen is not null && (!_bufMode || !WantedWidmo())) StopListening();
-            if (!_bufMode || !WantedWidmo()) continue;
+            if (_listen is not null && (!_bufMode || !Shown())) StopListening();
+            if (!_bufMode || !Shown()) continue;
             int b = _buf;
             try
             {

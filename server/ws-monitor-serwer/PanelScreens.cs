@@ -32,7 +32,7 @@ internal sealed class PanelScreens
             Scanner => $"k{ScannerScreen.Version}",
             Power => $"p{PowerScreen.Key}",
             Camera => $"c{CameraScreen.Version}",
-            Settings => $"u{_scroll}:{string.Join(',', Enumerable.Range(0, SettingRows.Length).Select(r => SettingValue?.Invoke(r) ?? 0))}",
+            Settings => $"u{_scroll}:{OpenList}:{_listScroll}:{string.Join(',', Enumerable.Range(0, SettingRows.Length).Select(r => SettingValue?.Invoke(r) ?? 0))}",
             Weather => $"w{_opt.WeatherIndex}{_opt.WeatherDark}{WeatherPages.Stamp(_opt.WeatherIndex)}{WeatherPages.Busy}{WeatherBar}",
             _ => $"s{screen}",
         };
@@ -100,11 +100,12 @@ internal sealed class PanelScreens
     }
 
     // ---------------------------------------------------------------- settings
-    /// <summary>A row of the settings screen: buttons (Options), or a slider from Min to Max shown by Fmt.</summary>
-    public sealed record SettingRow(string Label, string[]? Options, int Min = 0, int Max = 0, Func<int, string>? Fmt = null)
+    /// <summary>A row of the settings screen: buttons (Options), or a value from Min to Max shown by Fmt -
+    /// a slider, or with List a drop-down list of the values (a plug's place, 2.12.2026: "suwaki nie pasują").</summary>
+    public sealed record SettingRow(string Label, string[]? Options, int Min = 0, int Max = 0, Func<int, string>? Fmt = null, bool List = false)
     {
-        public bool Slider => Options is null;
-        public string Show(int v) => Slider ? Fmt?.Invoke(v) ?? v.ToString() : Options![Math.Clamp(v, 0, Options.Length - 1)];
+        public bool Slider => Options is null && !List;
+        public string Show(int v) => Options is null ? Fmt?.Invoke(v) ?? v.ToString() : Options[Math.Clamp(v, 0, Options.Length - 1)];
     }
 
     /// <summary>The settings screen's rows (DeviceSession applies them): sliders for the values, buttons for on / off.</summary>
@@ -130,9 +131,9 @@ internal sealed class PanelScreens
     /// <summary>The first plug row: after it one row per Tuya plug, its place on the power screen.</summary>
     public static int PlugRow0 => BaseRows.Length;
 
-    /// <summary>The rows: the fixed ones, then one per plug of the power screen - a slider from
+    /// <summary>The rows: the fixed ones, then one per plug of the power screen - a drop-down list from
     /// "ukryte" (0) to its place 1..N, 1 the top left tile, 5 the first of the second row (27.11,
-    /// user: add / remove devices, then their order).</summary>
+    /// user: add / remove devices, then their order; a slider until 2.12).</summary>
     public static SettingRow[] SettingRows
     {
         get
@@ -142,7 +143,7 @@ internal sealed class PanelScreens
             var rows = new SettingRow[BaseRows.Length + plugs.Count];
             BaseRows.CopyTo(rows, 0);
             for (int i = 0; i < plugs.Count; i++)
-                rows[BaseRows.Length + i] = new SettingRow("Prąd: " + plugs[i].Name, null, 0, plugs.Count, PlugPlace);
+                rows[BaseRows.Length + i] = new SettingRow("Prąd: " + plugs[i].Name, null, 0, plugs.Count, PlugPlace, List: true);
             return rows;
         }
     }
@@ -190,6 +191,78 @@ internal sealed class PanelScreens
         return r.Min + (int)Math.Round(f * (r.Max - r.Min));
     }
 
+    // ---- drop-down lists (List rows: a plug's place) ----
+    // The row's field shows the value; a tap opens the list over the screen, under the field (or above
+    // it, when it does not fit there); the current value lit; it scrolls when longer than the screen.
+    private const int FieldX0 = OptX, FieldX1 = Proto.W - 30;
+    private const int ListW = 230, ItemH = 40;
+    private static int _openList = -1, _listScroll;
+
+    private static Rectangle FieldRect(int row) => new(FieldX0, RowTop + row * RowH + 4, FieldX1 - FieldX0, RowH - 8);
+
+    /// <summary>The row whose list is open, or -1.</summary>
+    public static int OpenList => _openList < SettingRows.Length ? _openList : -1;
+
+    /// <summary>Opens the list of a row, scrolled so its current value shows; -1 closes it.</summary>
+    public static void OpenListAt(int row, int current)
+    {
+        _openList = row;
+        _listScroll = 0;
+        if (row < 0 || row >= SettingRows.Length) { _openList = -1; return; }
+        var r = SettingRows[row];
+        var box = ListRect();
+        ListScroll = (current - r.Min) * ItemH - (box.Height - ItemH) / 2;
+    }
+
+    private static int ListItems => OpenList >= 0 ? SettingRows[OpenList].Max - SettingRows[OpenList].Min + 1 : 0;
+
+    /// <summary>The open list's box, on the screen.</summary>
+    private static Rectangle ListRect()
+    {
+        int row = OpenList;
+        if (row < 0) return Rectangle.Empty;
+        int h = Math.Min(ListItems * ItemH, ViewH - 12);
+        var f = FieldRect(row);
+        f.Offset(0, -_scroll);
+        int x = FieldX1 - ListW;
+        int y = f.Bottom + 2;
+        if (y + h > ViewH - 4) y = f.Top - 2 - h;   // above the field instead
+        if (y < 4) y = Math.Max(4, (ViewH - h) / 2);
+        return new Rectangle(x, y, ListW, h);
+    }
+
+    /// <summary>How far the open list is scrolled (px).</summary>
+    public static int ListScroll
+    {
+        get => _listScroll;
+        set => _listScroll = Math.Clamp(value, 0, Math.Max(0, ListItems * ItemH - ListRect().Height));
+    }
+
+    /// <summary>Whether the open list is longer than its box.</summary>
+    public static bool ListScrolls => OpenList >= 0 && ListItems * ItemH > ListRect().Height;
+
+    /// <summary>A point inside the open list's box.</summary>
+    public static bool InList(int x, int y) => OpenList >= 0 && ListRect().Contains(x, y);
+
+    /// <summary>The value of the open list's item under a finger, if any.</summary>
+    public static int? ListValueAt(int x, int y)
+    {
+        var box = ListRect();
+        if (OpenList < 0 || !box.Contains(x, y)) return null;
+        int i = (y - box.Y + _listScroll) / ItemH;
+        return i >= 0 && i < ListItems ? SettingRows[OpenList].Min + i : null;
+    }
+
+    /// <summary>The List row whose field a finger tapped, if any.</summary>
+    public static int? ListFieldAt(int x, int y)
+    {
+        if (y >= ViewH) return null;
+        int yy = y + _scroll;
+        for (int r = 0; r < SettingRows.Length; r++)
+            if (SettingRows[r].List && FieldRect(r).Contains(x, yy)) return r;
+        return null;
+    }
+
     private void DrawSettings(Graphics g)
     {
         g.Clear(Color.FromArgb(14, 16, 20));
@@ -208,6 +281,17 @@ internal sealed class PanelScreens
             int val = SettingValue?.Invoke(r) ?? 0;
             int y0 = RowTop + r * RowH;
             g.DrawString(row.Label, fl, Brushes.White, 14, y0 + 11);
+            if (row.List)
+            {
+                // The field: the value and a down arrow; lit while its list is open.
+                var fr = FieldRect(r);
+                g.FillRectangle(r == OpenList ? on : off, fr);
+                g.DrawString(row.Show(val), fo, Brushes.White, new RectangleF(fr.X + 14, fr.Y, fr.Width - 50, fr.Height),
+                             new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center });
+                int ax = fr.Right - 26, ay = fr.Y + fr.Height / 2 - 3;
+                g.FillPolygon(Brushes.White, new[] { new Point(ax, ay), new Point(ax + 14, ay), new Point(ax + 7, ay + 8) });
+                continue;
+            }
             if (row.Slider)
             {
                 // The track, filled up to the thumb, and the value right of it.
@@ -243,6 +327,43 @@ internal sealed class PanelScreens
             g.FillRectangle(thumb, BarX, ty, BarW, th);
         }
         g.DrawString(SettingInfo?.Invoke() ?? "", fi, Brushes.Gray, 14, Proto.H - 21);
+        DrawOpenList(g, fo, on);
+    }
+
+    /// <summary>The open drop-down list over the settings, the rest dimmed.</summary>
+    private void DrawOpenList(Graphics g, Font fo, Brush on)
+    {
+        int row = OpenList;
+        if (row < 0) return;
+        var r = SettingRows[row];
+        int cur = SettingValue?.Invoke(row) ?? 0;
+        var box = ListRect();
+        using (var dim = new SolidBrush(Color.FromArgb(150, 0, 0, 0))) g.FillRectangle(dim, 0, 0, Proto.W, ViewH);
+        using (var bg = new SolidBrush(Color.FromArgb(34, 38, 46))) g.FillRectangle(bg, box);
+        using var sep = new Pen(Color.FromArgb(52, 56, 64));
+        var left = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+        g.SetClip(box);
+        for (int i = 0; i < ListItems; i++)
+        {
+            int y = box.Y + i * ItemH - _listScroll;
+            if (y + ItemH < box.Y || y > box.Bottom) continue;
+            int v = r.Min + i;
+            if (v == cur) g.FillRectangle(on, box.X, y, box.Width, ItemH);
+            else if (i > 0) g.DrawLine(sep, box.X + 10, y, box.Right - 10, y);
+            g.DrawString(r.Show(v), fo, Brushes.White, new RectangleF(box.X + 16, y, box.Width - 30, ItemH), left);
+        }
+        g.ResetClip();
+        if (ListScrolls)
+        {
+            // A thin bar inside the right edge: what of the list shows.
+            int total = ListItems * ItemH;
+            int th = Math.Max(24, box.Height * box.Height / total);
+            int ty = box.Y + (int)Math.Round((box.Height - th) * (_listScroll / (double)(total - box.Height)));
+            using var thumb = new SolidBrush(Color.FromArgb(150, 156, 166));
+            g.FillRectangle(thumb, box.Right - 6, ty, 4, th);
+        }
+        using var edge = new Pen(Color.FromArgb(0, 120, 190), 2f);
+        g.DrawRectangle(edge, box);
     }
 
     /// <summary>A tap on the settings screen: the row and option it hit, if any.</summary>
@@ -269,6 +390,11 @@ internal sealed class PanelScreens
         g.DrawString(line2, mid, Brushes.Gray, new RectangleF(30, 230, Proto.W - 60, 120));
     }
 
+    /// <summary>How much of the empty height above and below a weather template it is stretched into:
+    /// 0 = its own proportions, 1 = the full screen height. 0 since 3.12 (user: "zrób je bez rozciągania";
+    /// 0.5 from 2.12, "rozciągnąć na wysokości przynajmniej o połowę").</summary>
+    private const double WeatherStretch = 0;
+
     private void DrawWeather(Graphics g)
     {
         int i = Math.Clamp(_opt.WeatherIndex, 0, WeatherPages.Count - 1);
@@ -287,6 +413,10 @@ internal sealed class PanelScreens
         var src = ContentBox((Bitmap)img);
         double s = Math.Min(Proto.W / (double)src.Width, Proto.H / (double)src.Height);
         int w = (int)(src.Width * s), h = (int)(src.Height * s);
+        // The template is wider than the screen's shape, so in its own proportions it leaves empty bands
+        // above and below. From 2.12 it took half of them, stretched in height only; since 3.12 it keeps its
+        // own proportions (WeatherStretch 0, user: "zrób je bez rozciągania").
+        h = Math.Min(Proto.H, h + (int)Math.Round((Proto.H - h) * WeatherStretch));
         var dst = new Rectangle((Proto.W - w) / 2, (Proto.H - h) / 2, w, h);
         using var pic = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         using (var gp = Graphics.FromImage(pic))
@@ -300,6 +430,15 @@ internal sealed class PanelScreens
         // Which template, and a hint that the edges switch it.
         using var small = new Font("Segoe UI", 13, FontStyle.Regular, GraphicsUnit.Pixel);
         string tag = $"{i + 1}/{WeatherPages.Count} · {(dark ? "ciemny" : "jasny")}{(WeatherPages.Busy ? " · odświeżam" : "")}";
+        // An old picture says so where it is seen, with when it was taken (3.12, test: a 6-day-old one looked current).
+        if (WeatherPages.Old(i) && WeatherPages.TakenAt(i) is { } taken)
+        {
+            using var warn = new Font("Segoe UI", 16, FontStyle.Bold, GraphicsUnit.Pixel);
+            string old = $"obraz z {taken:dd.MM HH:mm} · odświeżam…";
+            var ws = g.MeasureString(old, warn);
+            using (var wb = new SolidBrush(Color.FromArgb(220, 120, 60, 0))) g.FillRectangle(wb, 8, 8, ws.Width + 12, ws.Height + 6);
+            g.DrawString(old, warn, Brushes.White, 14, 11);
+        }
         var size = g.MeasureString(tag, small);
         using var back = new SolidBrush(dark ? Color.FromArgb(200, 0, 0, 0) : Color.FromArgb(200, 255, 255, 255));
         g.FillRectangle(back, Proto.W - size.Width - 10, Proto.H - size.Height - 4, size.Width + 8, size.Height + 2);
@@ -436,6 +575,19 @@ internal static class WeatherPages
 
     public static string PathOf(int i) => Path.Combine(Dir, $"pogoda{i + 1}.png");
 
+    private static bool Stale(int i) =>
+        !File.Exists(PathOf(i)) || (DateTime.UtcNow - File.GetLastWriteTimeUtc(PathOf(i))).TotalMilliseconds > RefreshMs;
+
+    /// <summary>When the template's picture was taken (local time), or null without one.</summary>
+    public static DateTime? TakenAt(int i)
+    {
+        try { return File.Exists(PathOf(i)) ? File.GetLastWriteTime(PathOf(i)) : null; }
+        catch (IOException) { return null; }
+    }
+
+    /// <summary>The picture is older than a refresh (it is being taken again while the screen shows it).</summary>
+    public static bool Old(int i) => TakenAt(i) is { } t && (DateTime.Now - t).TotalMilliseconds > RefreshMs + 60_000;
+
     /// <summary>The photo's time, to tell when it changed.</summary>
     public static long Stamp(int i)
     {
@@ -482,9 +634,15 @@ internal static class WeatherPages
             lock (Lock) { i = _want; shown = Environment.TickCount64 - _wantTick < 10_000; }
             if (i >= 0 && shown)
             {
-                var path = PathOf(i);
-                bool stale = !File.Exists(path) || (DateTime.UtcNow - File.GetLastWriteTimeUtc(path)).TotalMilliseconds > RefreshMs;
-                if (stale) Shoot(i);
+                // The one on show first, then the others (3.12, test: switching showed a picture up to 6 days old for
+                // 9-21 s until its refresh): while the weather screen is open every template is kept fresh.
+                if (Stale(i)) Shoot(i);
+                else
+                    for (int k = 1; k < Count; k++)
+                    {
+                        int o = (i + k) % Count;
+                        if (Stale(o)) { Shoot(o); break; }
+                    }
             }
             Thread.Sleep(1000);
         }

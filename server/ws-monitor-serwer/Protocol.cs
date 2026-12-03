@@ -76,6 +76,36 @@ internal static class Proto
     /// </summary>
     public const byte MsgWfLine = 0x8A;
 
+    /// <summary>
+    /// u16 x, u16 y, u16 w, u16 h, then h rows of w pixels RGB565 big-endian, the top row first: a whole
+    /// waterfall the panel scrolls itself, drawn at once (2.12: the scanner's lupa redrawn from its
+    /// history when it opens, changes radio or zooms, instead of starting empty).
+    /// </summary>
+    public const byte MsgWfImage = 0x8B;
+
+    /// <summary>
+    /// Coded waterfalls (3.12, after <see cref="OptWfCodes"/>): the panel keeps one byte per pixel (the
+    /// signal in dB, <see cref="OxideLook"/>'s code) and draws them through a colour table, so a new
+    /// floor or contrast is 512 bytes instead of the whole picture again.
+    /// MSG_WFLUT: u16 x, u16 y, 256 x u16 RGB565 BE - the colours of the waterfall at (x, y), redrawn at once.
+    /// </summary>
+    public const byte MsgWfLut = 0x8C;
+    /// <summary>u16 x, u16 y, u16 w, u16 h (top bit: clear first), w codes: a coded waterfall's new top row.</summary>
+    public const byte MsgWfLine8 = 0x8D;
+    /// <summary>u16 x, u16 y, u16 w, u16 h, h rows of w codes, the top row first: a whole coded waterfall, shown once all in.</summary>
+    public const byte MsgWfImage8 = 0x8E;
+    /// <summary>u16 x, u16 y, i32 a, i32 b (16.16): the coded waterfall at (x, y) shown stretched while two fingers zoom -
+    /// screen column i takes kept column (a + i * b) >> 16; the next MSG_WFIMAGE8 ends it (OPT_WFCODES 2).</summary>
+    public const byte MsgWfView = 0x8F;
+    /// <summary>(no body): the scanner's layout changed - the old waterfall rectangles take tiles again at once (OPT_WFCODES 2).</summary>
+    public const byte MsgWfReset = 0x90;
+    /// <summary>
+    /// A spectrum line the panel draws itself (OPT_WFCODES 4, 3.12): u16 x, y, w, h; u8 rgb line, gradient top,
+    /// gradient bottom, grid; u8 nGrid, nGrid x u16 row; u8 nMarks, nMarks x { u16 x, u8 rgb[3], u8 width };
+    /// w x u16 the line's row per column (0xFFFF none). Little-endian.
+    /// </summary>
+    public const byte MsgSpecLine = 0x91;
+
     /// <summary>CONFIG flag bit 0: this server can carry pixels over UDP (protocol v5 data plane).</summary>
     public const byte ConfigFlagUdp = 0x01;
     /// <summary>CONFIG flag bit 1: this server injects <see cref="MsgTouches"/> into Windows and takes <see cref="MsgView"/>.</summary>
@@ -151,6 +181,8 @@ internal static class Proto
     public const byte OptMuteAll    = 19;
     /// <summary>Server -> device (OPTACK): the panel stands upside down (1) - the server turns the picture, the panel its bar and touch.</summary>
     public const byte OptRotate     = 20;
+    /// <summary>Device -> server, in the hello: 1 = it keeps coded waterfalls (MSG_WFLUT / WFLINE8 / WFIMAGE8, 3.12).</summary>
+    public const byte OptWfCodes    = 21;
 
     // FILM datagram: one fragment of a film band (standalone 4:2:0 JPEG scan of tw x th tiles,
     // tables from MSG_FILMTABLES). Same seq space and acknowledgement as DATA, never resent.

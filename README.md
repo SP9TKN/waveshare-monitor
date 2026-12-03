@@ -25,8 +25,9 @@ scanner with its I/Q buffer, weather, the power use of Tuya smart plugs, a Tuya 
   <img src="docs/images/scanner.png" width="49%" alt="The panel's scanner screen: 2 m and 70 cm radios scanning, with spectrum and waterfall">
 </p>
 <p align="center"><sub>Left: the mirror — SDR Oxide on the PC's monitor, as the panel shows it under its own top bar.
-Right: the panel's scanner screen — both radios scanning, with spectrum, waterfall and the controls. Every picture of
-the panel in this README is its own screenshot (<code>/api/screen.bmp</code>).</sub></p>
+Right: the panel's scanner screen — both radios with spectrum, waterfall and the controls, here stopped on amateur
+channels (STOP in red; while a scan runs START is green). Every picture of the panel in this README is its own
+screenshot (<code>/api/screen.bmp</code>).</sub></p>
 
 ## What it does
 
@@ -35,7 +36,7 @@ the panel in this README is its own screenshot (<code>/api/screen.bmp</code>).</
 | **Mirror** | the Windows desktop on the panel over Wi-Fi: 1920×1080 averaged down to 800×448 on the GPU; two-finger zoom reads the full-resolution desktop, so text gets sharper, not blurrier; a 1:1 magnifier around the cursor |
 | **Real touch** | one finger is a Windows touch (tap = click, hold = right click, drag); or **touchpad mode**, like a laptop's |
 | **FILM mode** | finds a window with a video by itself and sends it as JPEG bands that the panel decodes on both cores: ~30 fps on half the screen, no tearing (three frame buffers) |
-| **Scanner** | SDR Oxide: both radios with spectrum and waterfall, START / STOP / NEXT / MUTE, the I/Q buffer with a coloured timeline and the list of transmissions; a bubble with the channel on every transmission, on every screen but settings |
+| **Scanner** | SDR Oxide: both radios with spectrum and waterfall in SDR Oxide's own palette, START / STOP / NEXT / MUTE by SDR Oxide's real scanner state, the digital-voice line (DMR talk group, D-Star) from SDR Oxide's decoder; a double tap opens the **lupa** — one radio over the whole screen (waterfall, spectrum or both), a levels bar, a BW slider, CENTER and the frequency set by finger; the I/Q buffer with a coloured timeline and the list of transmissions; a bubble with the channel on every transmission, on every screen but settings |
 | **Power** | Tuya smart plugs read on the home network every 5 s (the Tuya cloud only as a fallback): W, A, V, kWh and cost today and this month, 24 h and 30-day charts, switching on and off |
 | **Camera** | a Tuya camera over RTSP without a login; pan / tilt, night vision, privacy and the other switches |
 | **Weather** | the weather pages of a [BresserWX](https://github.com/SP9TKN/bresser-weather-receiver) station on the home network |
@@ -46,6 +47,15 @@ the panel in this README is its own screenshot (<code>/api/screen.bmp</code>).</
 
 The icons in the top bar switch the screens: mirror, scanner, weather, power, camera and settings; then mute all,
 magnifier, light / dark theme and screen off.
+
+<p align="center"><img src="docs/images/lupa.png" width="80%" alt="The lupa: the 70 cm radio over the whole screen, spectrum above the waterfall, the levels bar on the right"></p>
+<p align="center"><sub><b>The lupa</b> — one radio over the whole screen, here 70 cm receiving on 438.3625 MHz. The strip:
+state (tap = start / stop the scan), level, frequency between the channel arrows, the BW slider, CENTER and the
+2 m / 70 cm switch. The red line is the tuned frequency: hold it for half a second and it turns gold and follows the
+finger (or hold anywhere and it comes there); the radio retunes when the finger lifts. The dashed lines are the
+filter's edges (one-sided for SSB). Right: the waterfall's floor and top colour, as in SDR# — the panel redraws the
+waterfall it keeps, so a change shows at once; under it the palette and WODOSPAD / WIDMO / OBA (waterfall, spectrum,
+both). Two fingers zoom up to 10×.</sub></p>
 
 | | |
 |---|---|
@@ -129,6 +139,16 @@ used to show a dividing line. The panel now has **three frame buffers** (3 × 76
 into a buffer the screen is not showing, and the panel switches to it at the next refresh once every band is in.
 Measured: film in a window 24 whole frames per second, mirror 31, 0 torn frames.
 
+### Waterfalls and spectrum drawn by the panel
+
+The scanner's waterfalls used to travel as tiles like everything else. Now the panel keeps every waterfall itself as
+dB codes, one byte per pixel, with a colour table from the server: a new row is one byte per column, and moving the
+floor or the top colour sends only a new table — the panel recolours the whole waterfall it holds at once. A spectrum
+line is about a kilobyte (its row in every column, the grid rows, the filter's edges and the tuned frequency as marks)
+instead of ~500 KB/s of tiles, and the panel redraws only what moved: a moved mark gets its old and new columns
+redrawn whole in one go, so the line never shows half in the old place. While two fingers zoom the lupa the panel
+stretches what it keeps, and it keeps the lupa of both radios current, so the lupa opens from its own memory.
+
 ### arduino-esp32 3.3.8, not newer
 
 Built with core **3.3.11** the picture **jumps** now and then; with **3.3.8** it does not. `scripts\build-firmware.ps1`
@@ -166,6 +186,16 @@ off, so nothing is missed.
 The first finger reaches Windows only after 90 ms or when it moves, so the first finger of a two-finger gesture
 clicks nothing. When zoomed, the view **glides** after the cursor (time constant 0.25 s, at most 600 panel px/s)
 instead of jumping with it.
+
+| On the scanner | |
+|---|---|
+| double tap on a radio's waterfall | the lupa of that radio (the magnifier in the top bar: the lupa of 2 m); a double tap in the lupa goes back |
+| in the lupa: hold the red line for 0.5 s | it turns gold and follows the finger; the radio retunes when the finger lifts (lifted where it came down: nothing changes) |
+| in the lupa: hold anywhere for 0.5 s | the line comes under the finger, then as above |
+| in the lupa: two fingers | zoom up to 10× and move along the band |
+| the arrows in the lupa's strip | previous / next channel, past the channels taken out of the scan |
+| the state in the lupa's strip | starts or stops the scan |
+| CENTER | the window round the tuned frequency — after a finger moved the line nothing moves by itself |
 
 ## Running from source
 
@@ -270,6 +300,7 @@ backlight, scaling, two-finger mode and Wi-Fi to the panel.
 | `http://<panel IP>/api/state` | the panel's state in JSON: connection, touch, zoom, UDP, film decoders, LCD jumps, RAM |
 | `http://<panel IP>/api/screen.bmp` | what is on the panel right now (800×480 BMP) — all screenshots in this README come from it |
 | `%LOCALAPPDATA%\ws-monitor-serwer\log.txt` | the server's log; `gauge.txt` is the live line (fps, kB/s, UDP losses, film) |
+| `http://<server IP>:7804/api/diag/lupa0` (`lupa1`) | one radio's lupa as the server would draw it now (PNG) |
 | `ws-monitor-serwer --selftest 30` | the codec on your own desktop, checked by an independent decoder |
 | `ws-monitor-serwer --udpsim 8` | the UDP channel with losses, on a virtual clock |
 | `py -3 tools\fake_panel.py --save test.png` | connects like a panel (when the real one is off) and saves what it would show |

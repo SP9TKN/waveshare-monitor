@@ -95,7 +95,7 @@ canvas{display:block;width:100%;height:220px;background:#000;border-radius:6px}
 </style></head><body>
 <header>
   <h1>Skaner SDR</h1>
-  <div class="grupa"><span>Ekran CYD</span><button id="ekran-lustro">Lustro</button><button id="ekran-skaner">Skaner</button></div>
+  <div class="grupa"><span>Ekran panelu</span><button id="ekran-lustro">Lustro</button><button id="ekran-skaner">Skaner</button></div>
   <div class="grupa"><span>Oxide</span><button id="pokaz-0">Pokaż 2 m</button><button id="pokaz-1">Pokaż 70 cm</button><button id="schowaj">Schowaj</button><button id="program">Uruchom</button></div>
   <div class="grupa"><span>Dźwięk</span><button id="cichy" title="Wycisza tylko Oxide w mikserze głośności Windows: skanera nie słychać w domu, inne dźwięki komputera i dźwięk tutaj bez zmian">Cichy dom</button><button id="sluchaj" title="Gra w tej przeglądarce, także w tle i przy zgaszonym ekranie telefonu. Głośniki w domu bez zmian">Słuchaj tutaj</button><button id="karta" title="Wycisza w Windows całą kartę, na której gra Oxide. Dźwięk w przeglądarce bez zmian">MUTE karta</button></div>
   <div class="grupa"><button id="okienko" title="Po zminimalizowaniu przeglądarki pokazuje oba radia w pływającym okienku nad innymi aplikacjami. Strona przechodzi wtedy na pełny ekran; drugie dotknięcie wyłącza">Okienko</button><button id="widmo">Widmo</button></div>
@@ -316,10 +316,11 @@ class Radio {
     return k && Math.abs(k.hz - s.hz) <= 100 ? k : this.poHz.get(s.hz) ?? null;
   }
 
+  // The server steps the radio's scan list, as the panel's lupa arrows do (3.12): one after another, so a double click
+  // is two steps (the page's own list used the channel it last heard of - twice the same one), and off a channel from
+  // the one Oxide remembers.
   obok(o) {
-    if (!this.lista.length) return;
-    const i = this.teraz ? this.lista.indexOf(this.teraz) : (o > 0 ? -1 : 0);
-    post(`/api/kanal/${this.nr}/${this.lista[(i + o + this.lista.length) % this.lista.length].id}`);
+    post(`/api/kanal/${this.nr}/${o > 0 ? 'nastepny' : 'poprzedni'}`);
   }
 
   stan(s) {

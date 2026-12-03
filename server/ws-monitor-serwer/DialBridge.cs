@@ -221,8 +221,13 @@ internal static partial class DialBridge
             // The mirror must outlive anything that goes wrong here, and the next tick may work.
             try
             {
-                if (tune != 0) rig.Tune(tune, StepsHz[Volatile.Read(ref _step)]);
-                if (memory != 0 && Channels.MemoryFrom(radio, rig.ReadMemory(), rig.ReadHz(), memory) is > 0 and var id) rig.Recall(id);
+                // A hand's tune for the scanner page too (3.12, test: it read "skan" 400 ms after every step).
+                if (tune != 0) { ScannerWeb.ByHand(radio); rig.Tune(tune, StepsHz[Volatile.Read(ref _step)]); }
+                if (memory != 0 && Channels.MemoryFrom(radio, rig.ReadMemory(), rig.ReadHz(), memory) is > 0 and var id)
+                {
+                    ScannerWeb.ByHand(radio);
+                    rig.Recall(id);
+                }
                 if (zoom != 0) OxideUi.Zoom(rig.ReadHz(), zoom);
                 if (filter != 0) Widen(rig.ReadHz(), filter);
             }

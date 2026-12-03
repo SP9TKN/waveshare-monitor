@@ -26,11 +26,13 @@
 #include <DNSServer.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>
+#include <esp_sleep.h>
 #include <lwip/sockets.h>
 #include <JPEGDEC.h>
 #include <new>
 #include "esp_jpeg_dec.h"   // esp_new_jpeg (Espressif, prebuilt): film bands and /api/jpegbench
 #include "film.h"
+#include "wfcodes.h"
 
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
@@ -128,16 +130,35 @@ struct StripJob {
 // Waterfalls the panel scrolls itself (MSG_WFLINE): while their rows keep coming, the tiles do not
 // paint over them - the server's own picture is black there.
 struct WfRect { uint16_t x, y, w, h; uint32_t lastMs; };
-static WfRect g_wf[2] = {};
+#define WF_SLOTS 6   // the waterfalls and (3.12) spectrum lines the panel draws itself: cards 2 + 2, lupa 1 + 1
+static WfRect g_wf[WF_SLOTS] = {};
+// Coded waterfalls (3.12, see wcSlot): one byte per pixel, drawn through the server's colour table.
+static WfCodes g_wc[4] = {};   // (the type: wfcodes.h): the two cards and the lupa of each radio
+// Scratch rows of the network task for the coded waterfalls (one task: shared, internal RAM is short).
+static uint16_t g_wcRgb[WS_W];
+static uint8_t  g_wcCodes[WS_W];   // the two cards and the lupa
+static uint8_t g_wcNext = 0;
 static void wfNote(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
-  int k = (g_wf[0].lastMs && g_wf[0].y == y && g_wf[0].x == x) ? 0 : (g_wf[1].lastMs && g_wf[1].y == y && g_wf[1].x == x) ? 1
-        : (millis() - g_wf[0].lastMs > millis() - g_wf[1].lastMs ? 0 : 1);
-  g_wf[k] = { x, y, w, h, millis() };
+  // Its own slot when it has one, else the one left longest.
+  uint32_t now = millis();
+  int k = -1;
+  for (int i = 0; i < WF_SLOTS && k < 0; i++) if (g_wf[i].lastMs && g_wf[i].x == x && g_wf[i].y == y) k = i;
+  if (k < 0) {
+    k = 0;
+    for (int i = 1; i < WF_SLOTS; i++) if (now - g_wf[i].lastMs > now - g_wf[k].lastMs || !g_wf[i].lastMs) { k = i; if (!g_wf[i].lastMs) break; }
+  }
+  g_wf[k] = { x, y, w, h, now };
+}
+static void specInvalidate();
+// Every panel-drawn rectangle forgotten: the tiles paint there again (a new layout, screen or session).
+static void wfForget() {
+  for (int i = 0; i < WF_SLOTS; i++) g_wf[i].lastMs = 0;
+  specInvalidate();
 }
 // A waterfall at (x, y) is being drawn (a row came less than 3 s ago).
 static bool wfLive(uint16_t x, uint16_t y) {
   uint32_t now = millis();
-  for (int k = 0; k < 2; k++)
+  for (int k = 0; k < WF_SLOTS; k++)
     if (g_wf[k].lastMs && g_wf[k].x == x && g_wf[k].y == y && now - g_wf[k].lastMs < 3000) return true;
   return false;
 }
@@ -145,7 +166,7 @@ static bool wfLive(uint16_t x, uint16_t y) {
 static bool wfTile(int tx, int ty) {
   int px = tx * 16 + 8, py = ty * 16 + 8;
   uint32_t now = millis();
-  for (int k = 0; k < 2; k++) {
+  for (int k = 0; k < WF_SLOTS; k++) {
     const WfRect& r = g_wf[k];
     if (r.lastMs && now - r.lastMs < 3000 && px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return true;
   }
@@ -199,6 +220,43 @@ static RTC_NOINIT_ATTR uint32_t s_rtcSelfRestartMs;
 static RTC_NOINIT_ATTR uint32_t s_rtcRejoins;
 static const uint32_t RTC_MAGIC = 0x57534D31;   // "WSM1"
 static uint32_t g_prevSelfRestartMs = 0, g_prevRejoins = 0;
+
+// Power dips (1.12.2026). On its battery (1000 mAh, boosted to 5 V by the CS8501) the panel hung with a
+// black screen when USB was unplugged and came back only on USB, reporting a brownout: the cell could
+// not carry the moment of the switch plus the start's peaks (backlight, WiFi calibration). Now:
+//  * a start after a brownout first sleeps with everything off - 3, 6, 12, 24 s, then 30 s for every
+//    further dip in a row - so the cell and the converter recover instead of being pulled down again
+//    straight away (the black-screen loop), then starts gently: pauses between the panel, the backlight
+//    and WiFi, WiFi at 13 dBm until the first server session;
+//  * WiFi never transmits above 17 dBm (the default was ~20), which trims the biggest current peaks;
+//  * the number of dips in a row and the start stage each one cut are kept in RTC memory, reported to
+//    the server (diag 254) and in /api/state.
+static const uint8_t REASON_BROWNOUTS = 254;   // value: streak | stage << 8 | waited s << 16
+enum : uint8_t { BOOT_START = 1, BOOT_LCD = 2, BOOT_LIGHT = 3, BOOT_WIFI = 4, BOOT_WIFI_UP = 5, BOOT_SERVER = 6 };
+static RTC_NOINIT_ATTR uint32_t s_rtcPwrMagic;
+static RTC_NOINIT_ATTR uint32_t s_rtcBrownStreak;   // brownout starts in a row, cleared at the first server session
+static RTC_NOINIT_ATTR uint32_t s_rtcStage;         // how far the current start has got (BOOT_*)
+static RTC_NOINIT_ATTR uint32_t s_rtcBrownStage;    // the stage the last brownout cut
+static RTC_NOINIT_ATTR uint32_t s_rtcBrownWaitS;    // seconds slept before the current start
+static const uint32_t PWR_MAGIC = 0x50575231;       // "PWR1"
+static uint32_t g_brownStreak = 0, g_brownStage = 0, g_brownWaitS = 0;   // as found at this start
+static bool g_gentle = false;                       // this start follows a brownout
+static const wifi_power_t WIFI_TX_NORMAL = WIFI_POWER_20dBm;   // 17 dBm 01.12-03.12 (battery hang); back to full for the link
+static const wifi_power_t WIFI_TX_GENTLE = WIFI_POWER_13dBm;
+static wifi_power_t g_txPower = WIFI_TX_NORMAL;     // GENTLE after a dip, until the first server session
+
+static void bootStage(uint8_t s) { s_rtcPwrMagic = PWR_MAGIC; s_rtcStage = s; }
+static const char* bootStageText(uint32_t s) {
+  switch (s) {
+    case BOOT_START:   return "start";
+    case BOOT_LCD:     return "ekran";
+    case BOOT_LIGHT:   return "podswietlenie";
+    case BOOT_WIFI:    return "start WiFi";
+    case BOOT_WIFI_UP: return "WiFi polaczone";
+    case BOOT_SERVER:  return "praca z serwerem";
+    default:           return "nieznany";
+  }
+}
 static char          g_serverTextL1[129] = {0};
 static char          g_serverTextL2[129] = {0};
 
@@ -311,6 +369,8 @@ static void sendHello() {
   linkSendOpt(OPT_STATS, g_set.stats);
   // The server sends FILM datagrams only to a panel that keeps their own tables.
   if (g_filmReady) linkSendOpt(OPT_FILM, 1);
+  // Coded waterfalls (3.12): a new floor or contrast is a colour table, not the picture again.
+  linkSendOpt(OPT_WFCODES, 5);   // 2: also MSG_WFVIEW / MSG_WFRESET; 3: also stores (tag in x, store-only rows); 4: MSG_SPECLINE; 5: dashed marks
   if (g_scanMode && g_scanAuto) g_scanToggle = true;
   else if (g_scanMode) linkSendOpt(OPT_SCANNER, 1);
 }
@@ -537,6 +597,269 @@ static void fbHome() {
   g_fbHomeHold = false;
 }
 
+// ---------------------------------------------------------------- coded waterfalls (3.12)
+//
+// The scanner's waterfalls kept here as one byte per pixel (a code: the signal in dB, from the server)
+// and drawn through a colour table the server sends (MSG_WFLUT). A new floor or contrast is then 512
+// bytes and a redraw from memory in a few tens of ms - before, the lupa's whole picture came again
+// over the link, ~560 KB drawn row by row ("rysuje się jak jpg z 1990 roku od góry do dołu").
+// (WfCodes: wfcodes.h; g_wc next to WfRect.)
+
+// The slot of the waterfall at (x, y), taken (and its table set to grey) if new; with w and h, its
+// buffer made to hold w x h codes (kept when it already does).
+static WfCodes* wcSlot(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  WfCodes* c = nullptr;
+  // A store (a tag in x's top bits) is that radio's lupa wherever the view puts it (another view moves
+  // it, it starts again in its own slot); the cards by their place.
+  const uint16_t tag = x & (uint16_t)~WF_X_MASK;
+  for (auto& s : g_wc)
+    if (s.used && (tag ? (s.x & (uint16_t)~WF_X_MASK) == tag : (s.x == x && s.y == y))) { c = &s; break; }
+  if (!c) for (auto& s : g_wc) if (!s.used) { c = &s; break; }
+  if (!c) { c = &g_wc[g_wcNext]; g_wcNext = (g_wcNext + 1) % 4; }
+  if (!c->used || c->x != x || c->y != y) {
+    c->used = true; c->x = x; c->y = y; c->w = 0; c->h = 0; c->top = 0; c->tview = false;
+    for (int i = 0; i < 256; i++) {   // grey until the server's colours come
+      uint16_t v = ((i >> 3) << 11) | ((i >> 2) << 5) | (i >> 3);
+      c->lut[i] = (uint16_t)((v >> 8) | (v << 8));
+    }
+  }
+  if (w && h && (c->w != w || c->h != h || !c->buf)) {
+    uint32_t need = (uint32_t)w * h;
+    if (!c->buf || c->cap < need) {
+      if (c->buf) heap_caps_free(c->buf);
+      c->buf = (uint8_t*)heap_caps_malloc(need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      c->cap = c->buf ? need : 0;
+    }
+    if (!c->buf) { c->w = c->h = 0; return nullptr; }
+    memset(c->buf, 0, need);
+    c->w = w; c->h = h; c->top = 0; c->tview = false;
+  }
+  return c;
+}
+
+// Codes to frame-buffer pixels (stretched while two fingers zoom), backwards when upside down.
+static void wcRow(const WfCodes& c, const uint8_t* src, uint16_t* dst, bool up) {
+  if (c.tview && c.tidx) {
+    for (uint16_t i = 0; i < c.w; i++) {
+      uint16_t s = c.tidx[i];
+      dst[up ? c.w - 1 - i : i] = s == 0xFFFF ? c.lut[0] : c.lut[src[s]];
+    }
+  } else if (!up) for (uint16_t i = 0; i < c.w; i++) dst[i] = c.lut[src[i]];
+  else            for (uint16_t i = 0; i < c.w; i++) dst[c.w - 1 - i] = c.lut[src[i]];
+}
+
+// The whole rectangle from the codes, into the buffer on show and the one asked for. Under no lock.
+static void wcRedraw(const WfCodes& c) {
+  if (!c.buf || !c.w || !c.h) return;
+  const bool up = g_rot180;
+  const uint16_t cx = c.x & WF_X_MASK;   // the store tag off: where it is drawn
+  const uint16_t rx = up ? WS_W - cx - c.w : cx, ry = up ? WS_H - c.y - c.h : c.y;
+  uint16_t* rgb = g_wcRgb;
+  // The buffers' lock 16 rows at a time: a whole stretched redraw takes tens of ms, and the draw task
+  // (the strip, the bar) must not wait that long for it.
+  for (uint16_t r0 = 0; r0 < c.h; r0 += 16) {
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    uint8_t bs[2] = { s_fbShown, s_fbAsked };
+    for (uint16_t r = r0; r < c.h && r < r0 + 16; r++) {
+      wcRow(c, c.buf + (uint32_t)((c.top + r) % c.h) * c.w, rgb, up);
+      const uint16_t dy = up ? c.h - 1 - r : r;
+      for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++)
+        memcpy(s_fbs[bs[k]] + (uint32_t)(ry + dy + g_mirrorPhys) * LCD_W + rx, rgb, (size_t)c.w * 2);
+    }
+    fbUntracked();
+    xSemaphoreGive(g_fbLock);
+  }
+}
+
+#define WF_SCROLL_CHUNK  8     // rows moved between two pauses (wfScrollIn)
+#define WF_SCROLL_GAP_US 100   // the pause, PSRAM left to the LCD
+
+// A new top row of the waterfall (x, y, w, h) in frame-buffer pixels: the rectangle one row down (up,
+// upside down), the row in; cleared first when asked or when it was not being drawn (MSG_WFLINE's rules).
+static void wfScrollIn(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool clearFirst, uint16_t* row) {
+  // The panel upside down: the rectangle at the other corner, the row backwards, and the
+  // waterfall running up (its newest row is the user's top = the screen's bottom).
+  const bool up = g_rot180;
+  if (up) {
+    x = WS_W - x - w;
+    y = WS_H - y - h;
+    for (int i = 0, j = w - 1; i < j; i++, j--) { uint16_t t = row[i]; row[i] = row[j]; row[j] = t; }
+  }
+  xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  uint8_t bs[2] = { s_fbShown, s_fbAsked };
+  // The first row after a pause: from now on the tiles stay out of the rectangle, so whatever
+  // the screen had there before (27.11: the desktop) is cleared first.
+  bool fresh = clearFirst || !wfLive(x, y);
+  for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) {
+    uint16_t* top = s_fbs[bs[k]] + (uint32_t)(y + g_mirrorPhys) * LCD_W + x;
+    if (fresh)
+      for (int r = 0; r < h; r++) memset(top + (uint32_t)r * LCD_W, 0, (size_t)w * 2);
+    // The move pauses for a moment every WF_SCROLL_CHUNK rows, leaving PSRAM to the LCD's bounce-buffer refills
+    // (3.12, measured: the lupa's 720x272..400 waterfall moved 0.4-0.6 MB in one burst per row and ~280 refills a
+    // minute came late - lcdJumps - against ~15 with the cards). The lock stays: the buffers must not change under it.
+    if (!up) {
+      for (int r = h - 1; r > 0; r--) {
+        memcpy(top + (uint32_t)r * LCD_W, top + (uint32_t)(r - 1) * LCD_W, (size_t)w * 2);
+        if ((r % WF_SCROLL_CHUNK) == 0) delayMicroseconds(WF_SCROLL_GAP_US);
+      }
+      memcpy(top, row, (size_t)w * 2);
+    } else {
+      for (int r = 0; r < h - 1; r++) {
+        memcpy(top + (uint32_t)r * LCD_W, top + (uint32_t)(r + 1) * LCD_W, (size_t)w * 2);
+        if ((r % WF_SCROLL_CHUNK) == WF_SCROLL_CHUNK - 1) delayMicroseconds(WF_SCROLL_GAP_US);
+      }
+      memcpy(top + (uint32_t)(h - 1) * LCD_W, row, (size_t)w * 2);
+    }
+  }
+  fbUntracked();
+  xSemaphoreGive(g_fbLock);
+  wfNote(x, y, w, h);
+}
+
+// ---------------------------------------------------------------- spectrum lines (3.12)
+//
+// The scanner's spectrum lines drawn here from about a kilobyte (MSG_SPECLINE): sent as tiles they took
+// ~500 KB/s at 15 frames, came in pieces as datagrams arrived, and the server drew its whole screen again
+// for every row (user: "widmo zacina"). The background (gradient, grid rows, upright marks: the filter's
+// edges, the tuned frequency) is drawn once; then the line moves by erasing its old rows and drawing its
+// new ones, column by column.
+static SpecLine g_spec[3] = {};      // (the type: wfcodes.h) the cards' two and the lupa's
+static uint16_t g_specRowBg[WS_H];   // the background per row of the line being drawn
+
+static void specInvalidate() { for (auto& s : g_spec) s.valid = false; }
+
+static inline uint16_t specPx(const uint8_t* rgb) {
+  uint16_t v = ((rgb[0] >> 3) << 11) | ((rgb[1] >> 2) << 5) | (rgb[2] >> 3);
+  return (uint16_t)((v >> 8) | (v << 8));   // as the frame buffer holds it
+}
+
+static SpecLine* specSlot(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  SpecLine* s = nullptr;
+  for (auto& t : g_spec) if (t.used && t.x == x && t.y == y) { s = &t; break; }
+  if (!s) for (auto& t : g_spec) if (!t.used) { s = &t; break; }
+  if (!s) s = &g_spec[0];
+  if (!s->used || s->x != x || s->y != y || s->w != w || s->h != h) {
+    s->used = true; s->x = x; s->y = y; s->w = w; s->h = h; s->valid = false;
+  }
+  if (!s->cap) {
+    s->lo = (int16_t*)heap_caps_malloc(WS_W * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s->hi = (int16_t*)heap_caps_malloc(WS_W * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s->lo || !s->hi) { s->used = false; return nullptr; }
+    s->cap = WS_W;
+    s->valid = false;
+  }
+  return s;
+}
+
+// Frame-buffer pixel of canvas point (cx, cy) in buffer k (upside down: the other corner).
+static inline uint16_t* specFb(int k, int cx, int cy) {
+  if (g_rot180) { cx = WS_W - 1 - cx; cy = WS_H - 1 - cy; }
+  return s_fbs[k] + (uint32_t)(cy + g_mirrorPhys) * LCD_W + cx;
+}
+
+// The upright mark over column i at row r, if any (it is drawn over the line). A mark whose width has bit 7
+// set is dashed (3.12, user: "linie BW przerywane", OPT_WFCODES 5): SPEC_DASH rows drawn, as many left out.
+#define SPEC_DASH 4
+static inline bool specMark(const SpecLine& s, uint16_t i, uint16_t r, const uint16_t* markPx, uint16_t& px) {
+  for (uint8_t m = 0; m < s.nMarks; m++) {
+    if (i < s.mx[m] || i >= s.mx[m] + (s.mw[m] & 0x7F)) continue;
+    if ((s.mw[m] & 0x80) && ((r / SPEC_DASH) & 1)) continue;
+    px = markPx[m];
+    return true;
+  }
+  return false;
+}
+
+// The line's rows in column i: from the previous column's height to this one's (a connected line).
+static inline void specSpan(const SpecLine& s, const uint16_t* ly, uint16_t i, int16_t& a, int16_t& b) {
+  uint16_t v = ly[i], u = i ? ly[i - 1] : ly[i];
+  if (v == 0xFFFF || v >= s.h) { a = 1; b = 0; return; }
+  if (u == 0xFFFF || u >= s.h) u = v;
+  a = (int16_t)(v < u ? v : u);
+  b = (int16_t)(v < u ? u : v);
+}
+
+static void specDraw(SpecLine& s, const uint16_t* ly, bool full) {
+  const uint16_t linePx = specPx(s.rgb[0]);
+  uint16_t markPx[SPEC_MAX_MARKS];
+  for (uint8_t m = 0; m < s.nMarks; m++) markPx[m] = specPx(s.mrgb[m]);
+  // The background per row: the gradient from top to bottom, the grid rows in their colour.
+  for (uint16_t r = 0; r < s.h; r++) {
+    uint8_t c[3];
+    for (int j = 0; j < 3; j++) c[j] = (uint8_t)(s.rgb[1][j] + ((int)s.rgb[2][j] - (int)s.rgb[1][j]) * r / (s.h > 1 ? s.h - 1 : 1));
+    g_specRowBg[r] = specPx(c);
+  }
+  const uint16_t gridPx = specPx(s.rgb[3]);
+  for (uint8_t g = 0; g < s.nGrid; g++) if (s.gy[g] < s.h) g_specRowBg[s.gy[g]] = gridPx;
+  uint16_t px;
+  if (full) {
+    for (uint16_t i = 0; i < s.w; i++) specSpan(s, ly, i, s.lo[i], s.hi[i]);
+    for (uint16_t r0 = 0; r0 < s.h; r0 += 16) {
+      xSemaphoreTake(g_fbLock, portMAX_DELAY);
+      uint8_t bs[2] = { s_fbShown, s_fbAsked };
+      for (uint16_t r = r0; r < s.h && r < r0 + 16; r++)
+        for (uint16_t i = 0; i < s.w; i++) {
+          if (!specMark(s, i, r, markPx, px)) px = (r >= s.lo[i] && r <= s.hi[i]) ? linePx : g_specRowBg[r];
+          for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+        }
+      fbUntracked();
+      xSemaphoreGive(g_fbLock);
+    }
+    return;
+  }
+  // Only what moved: the old rows the line left back to their background, the new ones in its colour.
+  xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  uint8_t bs[2] = { s_fbShown, s_fbAsked };
+  for (uint16_t i = 0; i < s.w; i++) {
+    int16_t a, b;
+    specSpan(s, ly, i, a, b);
+    const int16_t oa = s.lo[i], ob = s.hi[i];
+    if (a == oa && b == ob) continue;
+    uint16_t mark;
+    for (int16_t r = oa; r <= ob; r++)
+      if (r < a || r > b) {
+        px = specMark(s, i, (uint16_t)r, markPx, mark) ? mark : g_specRowBg[r];
+        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+      }
+    for (int16_t r = a; r <= b; r++)
+      if (r < oa || r > ob) {
+        px = specMark(s, i, (uint16_t)r, markPx, mark) ? mark : linePx;
+        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+      }
+    s.lo[i] = a;
+    s.hi[i] = b;
+  }
+  fbUntracked();
+  xSemaphoreGive(g_fbLock);
+}
+
+// The columns of the marks that moved - where they were and where they are - whole and at once, under one lock
+// (3.12, user: the gold line "załamuje się zgodnie z poziomymi kreskami": a moved mark used to redraw the whole
+// spectrum 16 rows at a time, into the buffer on show too, and the LCD showed it half in the old place, half in the
+// new). A few columns of the spectrum's height: well under a millisecond.
+static void specMarkCols(SpecLine& s, const uint16_t* oldX, const uint8_t* oldW, uint8_t oldN) {
+  const uint16_t linePx = specPx(s.rgb[0]);
+  uint16_t markPx[SPEC_MAX_MARKS];
+  for (uint8_t m = 0; m < s.nMarks; m++) markPx[m] = specPx(s.mrgb[m]);
+  xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  uint8_t bs[2] = { s_fbShown, s_fbAsked };
+  for (int pass = 0; pass < 2; pass++) {
+    const uint8_t n = pass == 0 ? oldN : s.nMarks;
+    for (uint8_t m = 0; m < n; m++) {
+      const uint16_t x0 = pass == 0 ? oldX[m] : s.mx[m];
+      const uint8_t w = (pass == 0 ? oldW[m] : s.mw[m]) & 0x7F;
+      for (uint16_t i = x0; i < x0 + w && i < s.w; i++)
+        for (uint16_t r = 0; r < s.h; r++) {
+          uint16_t px;
+          if (!specMark(s, i, r, markPx, px)) px = (r >= s.lo[i] && r <= s.hi[i]) ? linePx : g_specRowBg[r];
+          for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+        }
+    }
+  }
+  fbUntracked();
+  xSemaphoreGive(g_fbLock);
+}
+
 // ---------------------------------------------------------------- network task
 
 static bool readExact(uint8_t* dst, size_t n) {
@@ -744,6 +1067,10 @@ static bool handleServerMessage() {
       uint8_t b[8];
       if (!readExact(b, sizeof(b))) return false;
       uint16_t x = rdU16(b), y = rdU16(b + 2), w = rdU16(b + 4), h = rdU16(b + 6);
+      // The height's top bit (2.12): clear the rectangle first - the scanner's lupa now shows
+      // another radio, zoom or place, and the old rows would stand there in another scale.
+      const bool clearFirst = (h & 0x8000) != 0;
+      h &= 0x7FFF;
       static uint16_t row[WS_W];
       if (w == 0 || w > WS_W || h == 0 || (uint32_t)x + w > WS_W || (uint32_t)y + h > WS_H) {
         g_dropReason = DROP_BAD_STRIP;
@@ -751,34 +1078,204 @@ static bool handleServerMessage() {
       }
       if (!readExact((uint8_t*)row, (size_t)w * 2)) return false;
       if (g_scanMode || g_screen != 1 || g_rot90) return true;   // only on the scanner screen, not in portrait
-      // The panel upside down: the rectangle at the other corner, the row backwards, and the
-      // waterfall running up (its newest row is the user's top = the screen's bottom).
+      wfScrollIn(x, y, w, h, clearFirst, row);
+      return true;
+    }
+
+    case MSG_WFLUT: {
+      // A coded waterfall's colours (3.12): kept, and the waterfall drawn again with them at once.
+      uint8_t b[4];
+      if (!readExact(b, sizeof(b))) return false;
+      if (!readExact((uint8_t*)g_wcRgb, 512)) return false;
+      // y's top bit (3.12): a store not on show - its table only kept, nothing drawn.
+      const bool keepOnly = (rdU16(b + 2) & 0x8000) != 0;
+      WfCodes* c = wcSlot(rdU16(b), rdU16(b + 2) & 0x7FFF, 0, 0);
+      if (!c) return true;
+      memcpy(c->lut, g_wcRgb, 512);
+      if (keepOnly || g_scanMode || g_screen != 1 || g_rot90 || !c->buf) return true;
+      const uint16_t cx = c->x & WF_X_MASK;
+      const uint16_t rx = g_rot180 ? WS_W - cx - c->w : cx, ry = g_rot180 ? WS_H - c->y - c->h : c->y;
+      if (wfLive(rx, ry)) wcRedraw(*c);   // only while it is on show: elsewhere the tiles own those pixels
+      return true;
+    }
+
+    case MSG_WFLINE8: {
+      // A coded waterfall's new top row (3.12): kept, and scrolled in through its colours.
+      uint8_t b[8];
+      if (!readExact(b, sizeof(b))) return false;
+      uint16_t x = rdU16(b), y = rdU16(b + 2), w = rdU16(b + 4), h = rdU16(b + 6);
+      const bool clearFirst = (h & 0x8000) != 0;
+      const bool storeOnly = (h & 0x4000) != 0;   // a waterfall not on show, kept current (3.12)
+      h &= 0x3FFF;
+      const uint16_t dx = x & WF_X_MASK;           // x carries the store's tag; drawn here
+      uint8_t* codes = g_wcCodes;
+      uint16_t* rgb = g_wcRgb;
+      if (w == 0 || w > WS_W || h == 0 || (uint32_t)dx + w > WS_W || (uint32_t)y + h > WS_H) {
+        g_dropReason = DROP_BAD_STRIP;
+        return false;
+      }
+      if (!readExact(codes, w)) return false;
+      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      WfCodes* c = wcSlot(x, y, w, h);
+      if (!c) return true;
+      if (clearFirst) memset(c->buf, 0, (size_t)w * h);
+      c->top = (uint16_t)((c->top + h - 1) % h);
+      memcpy(c->buf + (uint32_t)c->top * w, codes, w);
+      if (storeOnly) return true;
+      const uint16_t rx = g_rot180 ? WS_W - dx - w : dx, ry = g_rot180 ? WS_H - y - h : y;
+      if (!clearFirst && !wfLive(rx, ry)) {
+        // Back on show after a pause: its history as it was (with this row on top), not a black start.
+        wcRedraw(*c);
+        wfNote(rx, ry, w, h);
+      } else {
+        wcRow(*c, codes, rgb, false);   // wfScrollIn turns it itself when upside down
+        wfScrollIn(dx, y, w, h, clearFirst, rgb);
+      }
+      return true;
+    }
+
+    case MSG_WFIMAGE8: {
+      // A whole coded waterfall (3.12): read in full first, then drawn at once - no crawl down the screen.
+      uint8_t b[8];
+      if (!readExact(b, sizeof(b))) return false;
+      uint16_t x = rdU16(b), y = rdU16(b + 2), w = rdU16(b + 4), h = rdU16(b + 6);
+      const bool storeOnly = (h & 0x4000) != 0;
+      h &= 0x3FFF;
+      const uint16_t dx = x & WF_X_MASK;
+      if (w == 0 || w > WS_W || h == 0 || (uint32_t)dx + w > WS_W || (uint32_t)y + h > WS_H) {
+        g_dropReason = DROP_BAD_STRIP;
+        return false;
+      }
+      WfCodes* c = wcSlot(x, y, w, h);
+      if (!c) {   // no memory: read it past
+        for (uint16_t r = 0; r < h; r++) if (!readExact(g_wcCodes, w)) return false;
+        return true;
+      }
+      // Row by row: readExact gives each read 4 s, and the whole picture is up to 288 KB.
+      for (uint16_t r = 0; r < h; r++)
+        if (!readExact(c->buf + (uint32_t)r * w, w)) return false;
+      c->top = 0;
+      c->tview = false;
+      if (storeOnly || g_scanMode || g_screen != 1 || g_rot90) return true;
+      wcRedraw(*c);
+      wfNote(g_rot180 ? WS_W - dx - w : dx, g_rot180 ? WS_H - y - h : y, w, h);
+      return true;
+    }
+
+    case MSG_WFIMAGE: {
+      // A whole waterfall at once (2.12): the scanner's lupa drawn again from the server's history
+      // when it opens, changes radio or zooms, instead of starting empty. Its rows then scroll on as
+      // MSG_WFLINE. Same rules as a row: only on the scanner screen, not in portrait; upside down
+      // the rectangle at the other corner, each row backwards, the newest at the screen's bottom.
+      uint8_t b[8];
+      if (!readExact(b, sizeof(b))) return false;
+      uint16_t x = rdU16(b), y = rdU16(b + 2), w = rdU16(b + 4), h = rdU16(b + 6);
+      static uint16_t irow[WS_W];
+      if (w == 0 || w > WS_W || h == 0 || (uint32_t)x + w > WS_W || (uint32_t)y + h > WS_H) {
+        g_dropReason = DROP_BAD_STRIP;
+        return false;
+      }
+      const bool show = !(g_scanMode || g_screen != 1 || g_rot90);
       const bool up = g_rot180;
-      if (up) {
-        x = WS_W - x - w;
-        y = WS_H - y - h;
-        for (int i = 0, j = w - 1; i < j; i++, j--) { uint16_t t = row[i]; row[i] = row[j]; row[j] = t; }
+      const uint16_t rx = up ? WS_W - x - w : x, ry = up ? WS_H - y - h : y;
+      for (uint16_t r = 0; r < h; r++) {
+        if (!readExact((uint8_t*)irow, (size_t)w * 2)) return false;
+        if (!show) continue;
+        if (up)
+          for (int i = 0, j = w - 1; i < j; i++, j--) { uint16_t t = irow[i]; irow[i] = irow[j]; irow[j] = t; }
+        const uint16_t dy = up ? h - 1 - r : r;
+        xSemaphoreTake(g_fbLock, portMAX_DELAY);
+        uint8_t bs[2] = { s_fbShown, s_fbAsked };
+        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++)
+          memcpy(s_fbs[bs[k]] + (uint32_t)(ry + dy + g_mirrorPhys) * LCD_W + rx, irow, (size_t)w * 2);
+        xSemaphoreGive(g_fbLock);
       }
-      xSemaphoreTake(g_fbLock, portMAX_DELAY);
-      uint8_t bs[2] = { s_fbShown, s_fbAsked };
-      // The first row after a pause: from now on the tiles stay out of the rectangle, so whatever
-      // the screen had there before (27.11: the desktop) is cleared first.
-      bool fresh = !wfLive(x, y);
-      for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) {
-        uint16_t* top = s_fbs[bs[k]] + (uint32_t)(y + g_mirrorPhys) * LCD_W + x;
-        if (fresh)
-          for (int r = 0; r < h; r++) memset(top + (uint32_t)r * LCD_W, 0, (size_t)w * 2);
-        if (!up) {
-          for (int r = h - 1; r > 0; r--) memcpy(top + (uint32_t)r * LCD_W, top + (uint32_t)(r - 1) * LCD_W, (size_t)w * 2);
-          memcpy(top, row, (size_t)w * 2);
-        } else {
-          for (int r = 0; r < h - 1; r++) memcpy(top + (uint32_t)r * LCD_W, top + (uint32_t)(r + 1) * LCD_W, (size_t)w * 2);
-          memcpy(top + (uint32_t)(h - 1) * LCD_W, row, (size_t)w * 2);
-        }
+      if (show) {
+        xSemaphoreTake(g_fbLock, portMAX_DELAY);
+        fbUntracked();
+        xSemaphoreGive(g_fbLock);
+        wfNote(rx, ry, w, h);
       }
-      fbUntracked();
-      xSemaphoreGive(g_fbLock);
-      wfNote(x, y, w, h);
+      return true;
+    }
+
+    case MSG_SPECLINE: {
+      // A spectrum line drawn here (3.12): rectangle, colours (line, gradient top / bottom, grid), grid rows,
+      // upright marks, then the line's row per column (u16, 0xFFFF none). Only what moved is drawn again.
+      uint8_t b[21];
+      if (!readExact(b, sizeof(b))) return false;
+      const uint16_t x = rdU16(b), y = rdU16(b + 2), w = rdU16(b + 4), h = rdU16(b + 6);
+      const uint8_t nGrid = b[20];
+      if (w == 0 || w > WS_W || h == 0 || (uint32_t)x + w > WS_W || (uint32_t)y + h > WS_H || nGrid > SPEC_MAX_GRID) {
+        g_dropReason = DROP_BAD_STRIP;
+        return false;
+      }
+      uint8_t gbuf[2 * SPEC_MAX_GRID], nMarks;
+      if (nGrid && !readExact(gbuf, 2 * nGrid)) return false;
+      if (!readExact(&nMarks, 1)) return false;
+      if (nMarks > SPEC_MAX_MARKS) { g_dropReason = DROP_BAD_STRIP; return false; }
+      uint8_t mbuf[6 * SPEC_MAX_MARKS];
+      if (nMarks && !readExact(mbuf, 6 * nMarks)) return false;
+      uint16_t* ly = g_wcRgb;   // the network task's scratch row, little-endian as sent
+      if (!readExact((uint8_t*)ly, (size_t)w * 2)) return false;
+      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      SpecLine* s = specSlot(x, y, w, h);
+      if (!s) return true;
+      // The same background as on the glass: only the line moves, and the marks that moved get their columns
+      // redrawn whole (specMarkCols); a new background (levels, grid, colours): all of it again.
+      bool same = s->valid && memcmp(s->rgb, b + 8, 12) == 0 && s->nGrid == nGrid && s->nMarks == nMarks;
+      for (uint8_t g = 0; same && g < nGrid; g++) same = s->gy[g] == rdU16(gbuf + 2 * g);
+      bool marksSame = same;
+      for (uint8_t m = 0; marksSame && m < nMarks; m++)
+        marksSame = s->mx[m] == rdU16(mbuf + 6 * m) && memcmp(s->mrgb[m], mbuf + 6 * m + 2, 3) == 0 && s->mw[m] == mbuf[6 * m + 5];
+      uint16_t oldX[SPEC_MAX_MARKS];
+      uint8_t oldW[SPEC_MAX_MARKS];
+      const uint8_t oldN = s->valid ? s->nMarks : 0;
+      for (uint8_t m = 0; m < oldN; m++) { oldX[m] = s->mx[m]; oldW[m] = s->mw[m]; }
+      memcpy(s->rgb, b + 8, 12);
+      s->nGrid = nGrid;
+      for (uint8_t g = 0; g < nGrid; g++) s->gy[g] = rdU16(gbuf + 2 * g);
+      s->nMarks = nMarks;
+      for (uint8_t m = 0; m < nMarks; m++) {
+        s->mx[m] = rdU16(mbuf + 6 * m);
+        memcpy(s->mrgb[m], mbuf + 6 * m + 2, 3);
+        s->mw[m] = mbuf[6 * m + 5];
+      }
+      const uint16_t rx = g_rot180 ? WS_W - x - w : x, ry = g_rot180 ? WS_H - y - h : y;
+      if (!wfLive(rx, ry)) same = false;   // the tiles may have painted there meanwhile
+      specDraw(*s, ly, !same);
+      if (same && !marksSame) specMarkCols(*s, oldX, oldW, oldN);
+      s->valid = true;
+      wfNote(rx, ry, w, h);
+      return true;
+    }
+
+    case MSG_WFRESET:
+      // The server changed the scanner's layout (lupa on / off, its view): the waterfall rectangles of the
+      // old layout stop keeping the tiles out now, not 3 s from now (3.12: the levels bar and the spectrum
+      // beside / above the lupa stayed wrong until then, and a second whole picture was sent for it).
+      wfForget();
+      return true;
+
+    case MSG_WFVIEW: {
+      // Two fingers zooming the lupa (3.12): its kept codes shown stretched at once, many times a second,
+      // instead of waiting for a whole new picture from the server; that comes when the fingers lift.
+      uint8_t b[12];
+      if (!readExact(b, sizeof(b))) return false;
+      WfCodes* c = wcSlot(rdU16(b), rdU16(b + 2), 0, 0);
+      if (!c || !c->buf || !c->w) return true;
+      const int32_t a = (int32_t)rdU32(b + 4), t = (int32_t)rdU32(b + 8);
+      if (!c->tidx) c->tidx = (uint16_t*)heap_caps_malloc(WS_W * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!c->tidx) return true;
+      for (uint16_t i = 0; i < c->w; i++) {
+        int32_t s = (a + (int32_t)i * t) >> 16;
+        c->tidx[i] = (s >= 0 && s < (int32_t)c->w) ? (uint16_t)s : 0xFFFF;
+      }
+      c->tview = true;
+      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      wcRedraw(*c);
+      const uint16_t vx = c->x & WF_X_MASK;
+      wfNote(g_rot180 ? WS_W - vx - c->w : vx, g_rot180 ? WS_H - c->y - c->h : c->y, c->w, c->h);
       return true;
     }
 
@@ -906,6 +1403,7 @@ static void netTask(void*) {
   uint32_t lastRejoin = 0;          // the last self-healing WiFi rejoin (millis)
   uint32_t episodeRejoins = 0;      // rejoins since the last session
   bool     selfRestartReported = false;
+  bool     brownReported = false;
   g_noServerSince = millis();
 
   for (;;) {
@@ -939,6 +1437,7 @@ static void netTask(void*) {
       pendingDiagMs = millis() - wifiDownSince;
       Serial.printf("WiFi odzyskane po %lu ms\n", pendingDiagMs);
       wifiDownSince = 0;
+      WiFi.setTxPower(g_txPower);   // a new association resets the limit
     }
 
     // WiFi says "connected" but the server has not been reachable for 30 s: leave the AP and join
@@ -951,6 +1450,7 @@ static void netTask(void*) {
       WiFi.disconnect();
       vTaskDelay(pdMS_TO_TICKS(300));
       WiFi.begin(g_set.ssid, g_set.pass);
+      WiFi.setTxPower(g_txPower);
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
@@ -977,7 +1477,7 @@ static void netTask(void*) {
     client.setNoDelay(true);
     xQueueReset(upQ);
     g_serverTouch = false;   // until this session's CONFIG says otherwise
-    g_wf[0].lastMs = g_wf[1].lastMs = 0;   // a new session paints everything again
+    wfForget();   // a new session paints everything again
     g_stats.connected = true;
     g_barDirty = true;
     sessionStartMs = millis();
@@ -999,6 +1499,17 @@ static void netTask(void*) {
       sendDiag(REASON_SELF_RESTART, g_prevSelfRestartMs);
       selfRestartReported = true;
     }
+    if (!brownReported) {
+      brownReported = true;
+      if (g_brownStreak > 0)
+        sendDiag(REASON_BROWNOUTS, (g_brownStreak & 0xFF) | ((g_brownStage & 0xFF) << 8) | ((g_brownWaitS & 0xFFFF) << 16));
+      // A start that got this far ends a streak of power dips; a gentle start gets its full WiFi back.
+      s_rtcBrownStreak = 0;
+      g_txPower = WIFI_TX_NORMAL;
+    }
+    // Every session: cheap, and it catches an association that reset the limit unnoticed.
+    if (WiFi.getTxPower() != g_txPower) WiFi.setTxPower(g_txPower);
+    bootStage(BOOT_SERVER);
     g_noServerSince = 0;
     episodeRejoins = 0;
     lastRejoin = 0;
@@ -1575,7 +2086,7 @@ static void screenSet(uint8_t s) {
   uint8_t old = g_screen;
   g_screen = s;
   // The scanner's waterfalls are no longer there: the next picture paints over them everywhere.
-  g_wf[0].lastMs = g_wf[1].lastMs = 0;
+  wfForget();
   linkSendOpt(OPT_SCREEN, s);
   barDrawButton(screenIcon(old), false);
   barDrawButton(screenIcon(s), false);
@@ -2486,6 +2997,13 @@ static void handleUi(const UiEvt& e) {
       screenSet(b == BAR_CAM ? 5 : (uint8_t)b);
     } else if (b == 5) {
       if (g_screen == 0) sendView(VIEW_RESET, 0, 0, 0);   // LUPA on / off
+      else if (g_screen == 1) {
+        // The scanner screen (2.12): the server swaps the cards for the 2 m waterfall over the whole
+        // screen, and back. The old waterfall rectangles are forgotten here so the new layout's
+        // tiles are not kept out of them for the next 3 s.
+        wfForget();
+        sendView(VIEW_RESET, 0, 0, 0);
+      }
     } else if (b == 6) {
       linkSendOpt(OPT_DARK, 1);                            // dark mode on / off (the server confirms)
     } else if (b == 8) {
@@ -2546,7 +3064,7 @@ static void drawTask(void*) {
       g_mirrorPhys = g_rot180 ? 0 : MIRROR_Y;
       g_barPhys = g_rot180 ? WS_H : 0;
       for (int k = 0; k < s_nfbs; k++) memset(s_fbs[k], 0, (size_t)LCD_W * LCD_H * 2);
-      g_wf[0].lastMs = g_wf[1].lastMs = 0;
+      wfForget();
       if (g_tver[0]) {
         for (int k = 0; k < 3; k++) {
           memset(g_tver[k], 0, sizeof(uint32_t) * TILES_X * TILES_Y);
@@ -2890,15 +3408,20 @@ static String settingsStateJson() {
     case ESP_RST_TASK_WDT: why = "watchdog zadan"; break;
     case ESP_RST_WDT:      why = "watchdog (tak tez po aktualizacji przez WiFi)"; break;
     case ESP_RST_BROWNOUT: why = "spadek napiecia"; break;
+    case ESP_RST_DEEPSLEEP: why = g_gentle ? "lagodny start po spadku napiecia" : "wybudzenie"; break;
     default:               why = "inny"; break;
   }
   if (g_prevSelfRestartMs) why = "sam: brak serwera";
   uint32_t nss = g_noServerSince;
-  char heal[220];
+  char heal[420];
   snprintf(heal, sizeof(heal),
-           ",\"resetReason\":\"%s\",\"wifiRejoins\":%lu,\"noServerMs\":%lu,\"prevNoServerMs\":%lu,\"prevRejoins\":%lu",
+           ",\"resetReason\":\"%s\",\"wifiRejoins\":%lu,\"noServerMs\":%lu,\"prevNoServerMs\":%lu,\"prevRejoins\":%lu"
+           ",\"brownStreak\":%lu,\"brownStage\":\"%s\",\"brownWaitS\":%lu,\"gentle\":%s,\"bootStage\":\"%s\",\"txPowerDbm\":%.1f",
            why, (unsigned long)g_wifiRejoins, (unsigned long)(nss ? millis() - nss : 0),
-           (unsigned long)g_prevSelfRestartMs, (unsigned long)g_prevRejoins);
+           (unsigned long)g_prevSelfRestartMs, (unsigned long)g_prevRejoins,
+           (unsigned long)g_brownStreak, g_brownStreak ? bootStageText(g_brownStage) : "",
+           (unsigned long)g_brownWaitS, g_gentle ? "true" : "false", bootStageText(s_rtcStage),
+           (int)WiFi.getTxPower() / 4.0);
   static char buf[2600];   // off the stack: only the web server's task (loop) builds this
   snprintf(buf, sizeof(buf),
     "{\"connected\":%s,\"contrast\":%d,\"gamma\":%d,\"sharpen\":%u,\"dither\":%s,\"scale\":%u,"
@@ -3562,6 +4085,52 @@ static void wifiFailedScreen() {
 
 void setup() {
   Serial.begin(WS_SERIAL_BAUD);
+  // Power dips (see "Power dips" at the top). RTC memory holds garbage after a real power-up.
+  esp_reset_reason_t rr = esp_reset_reason();
+  bool pwrValid = s_rtcPwrMagic == PWR_MAGIC && rr != ESP_RST_POWERON;
+  if (!pwrValid) { s_rtcBrownStreak = 0; s_rtcStage = 0; s_rtcBrownStage = 0; s_rtcBrownWaitS = 0; }
+  if (rr == ESP_RST_BROWNOUT) {
+    s_rtcBrownStreak = s_rtcBrownStreak + 1;
+    s_rtcBrownStage = s_rtcStage;
+    uint32_t n = s_rtcBrownStreak - 1;
+    uint32_t waitS = n < 4 ? (3u << n) : 30u;   // 3, 6, 12, 24, then 30 s
+    s_rtcBrownWaitS = waitS;
+    s_rtcStage = 0;
+    s_rtcPwrMagic = PWR_MAGIC;
+    Serial.printf("[zasilanie] spadek napiecia nr %lu pod rzad (przerwal etap: %s) - czekam %lu s\n",
+                  (unsigned long)s_rtcBrownStreak, bootStageText(s_rtcBrownStage), (unsigned long)waitS);
+    // Backlight off for the wait: the expander may have kept its outputs through the dip.
+    Wire.begin(I2C_PIN_SDA, I2C_PIN_SCL, 400000);
+    Wire.beginTransmission(CH422G_CMD_SET);
+    Wire.write(0x01);
+    Wire.endTransmission();
+    ch422gWrite(s_exio);   // its start value: panel and touch out of reset, backlight off
+    Serial.flush();
+    // The streak lives in RTC memory. The ESP32-S3 keeps it through deep sleep anyway (no separate
+    // power switch for it in IDF 5.5: these two are compiled out there); on a chip that has one, keep it on.
+#if SOC_PM_SUPPORT_RTC_SLOW_MEM_PD
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_SLOW_MEM, ESP_PD_OPTION_ON);
+#endif
+#if SOC_PM_SUPPORT_RTC_FAST_MEM_PD
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_FAST_MEM, ESP_PD_OPTION_ON);
+#endif
+    esp_sleep_enable_timer_wakeup((uint64_t)waitS * 1000000ULL);
+    esp_deep_sleep_start();
+  }
+  if (rr == ESP_RST_DEEPSLEEP && pwrValid && s_rtcBrownStreak > 0) {
+    g_gentle = true;   // the start after the wait
+    g_txPower = WIFI_TX_GENTLE;
+  } else {
+    s_rtcBrownStreak = 0;   // any other start ends a streak
+  }
+  g_brownStreak = s_rtcBrownStreak;
+  g_brownStage = s_rtcBrownStage;
+  g_brownWaitS = s_rtcBrownWaitS;
+  bootStage(BOOT_START);
+  if (g_gentle)
+    Serial.printf("[zasilanie] lagodny start po %lu spadkach napiecia (ostatni przerwal etap: %s)\n",
+                  (unsigned long)g_brownStreak, bootStageText(g_brownStage));
+
   // A restart of the panel's own (netTask: no server for 3 minutes) left its reason in RTC memory.
   // Not tied to ESP_RST_SW: on this board a restart after an update over WiFi reports ESP_RST_WDT.
   // The magic is cleared on every start and written only just before the panel's own restart.
@@ -3594,12 +4163,18 @@ void setup() {
   // Before any task draws: every drawing into the frame buffers is under it.
   g_fbLock = xSemaphoreCreateMutex();
   Serial.printf("[lcd] bufory ekranu: %u\n", (unsigned)s_nfbs);
+  bootStage(BOOT_LCD);
+  if (g_gentle) delay(500);      // after a power dip: the panel's start, then a pause, then the backlight
   backlightSet(g_set.backlight);
+  bootStage(BOOT_LIGHT);
 
   if (strlen(g_set.ssid) == 0) runProvisioning();
 
   splash("Waveshare Monitor", "Laczenie z WiFi...", g_set.ssid, 1);
+  if (g_gentle) delay(1500);     // ... and the backlight's inrush settled before WiFi's calibration
+  bootStage(BOOT_WIFI);
   WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(g_txPower);
   WiFi.setSleep(false);
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
     if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
@@ -3611,6 +4186,9 @@ void setup() {
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(200);
   if (WiFi.status() != WL_CONNECTED) wifiFailedScreen();
+  // Again now: joining the AP resets the limit (1.12.2026: set only before begin(), it read 20 dBm).
+  WiFi.setTxPower(g_txPower);
+  bootStage(BOOT_WIFI_UP);
 
   snprintf(g_ipStr, sizeof(g_ipStr), "%s", WiFi.localIP().toString().c_str());
   splash("Waveshare Monitor", g_ipStr, "szukam serwera...", 2);
@@ -3708,6 +4286,7 @@ void loop() {
     wifiOffAt = 0;
     g_dbg = g_dbg & ~16u;
     WiFi.mode(WIFI_STA);
+    WiFi.setTxPower(g_txPower);   // a fresh WiFi start forgets the limit
     WiFi.setSleep(false);
     WiFi.begin(g_set.ssid, g_set.pass);
   }

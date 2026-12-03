@@ -143,6 +143,18 @@ internal sealed class Options
     public bool   Rotate90     { get; set; }
     /// <summary>The price of a kWh in zl, for the power screen's costs.</summary>
     public double PricePln     { get; set; } = 1.20;
+    /// <summary>
+    /// The scanner's waterfalls on the panel, per radio (2 m, 70 cm), from the lupa's sliders and
+    /// independent of Oxide's levels (3.12, user: "niezależnie"): the floor in dB on this server's own
+    /// scale, and the range from the floor to the top colour in dB (smaller = more contrast). Null until
+    /// first needed: then taken once from Oxide's levels as the panel showed them before.
+    /// </summary>
+    public double[]? WaterFloorDb { get; set; }
+    public double[]? WaterRangeDb { get; set; }
+    /// <summary>The scanner's lupa shows 0 the waterfall, 1 the spectrum, 2 both (its view button, 3.12).</summary>
+    public int ScanZoomView { get; set; }
+    /// <summary>The scanner waterfalls' palette on the panel (one of Oxide's 14, OxideLook.PaletteNames), -1 = as in Oxide.</summary>
+    public int WaterPalette { get; set; } = -1;
     /// <summary>Tuya plugs (ids) left off the power screen, chosen in the panel's settings.</summary>
     public List<string> HiddenPlugs { get; set; } = new();
     /// <summary>The power screen's tiles in this order (plug ids; 1 = top left, 5 = bottom left), chosen in the settings.</summary>
@@ -532,7 +544,15 @@ internal static class Program
 
         using var discovery = new Discovery(opt.Port - 1);
         var listener = new TcpListener(IPAddress.Any, opt.Port);
-        listener.Start();
+        try { listener.Start(); }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            // Another copy of the server already listens (the watchdog and a deployment starting one each at the same
+            // moment - 3.12, logs: this copy died here with an unhandled exception and a crash report). It serves the
+            // panel; this one leaves quietly.
+            Console.WriteLine($"port {opt.Port} zajety - dziala juz inna kopia serwera, ta konczy");
+            return 0;
+        }
         Console.WriteLine("czekam na panel...\n");
 
         while (true)

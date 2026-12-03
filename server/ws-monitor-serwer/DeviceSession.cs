@@ -142,6 +142,8 @@ internal sealed class DeviceSession : IDisposable
     {
         _client = client;
         _client.NoDelay = true;
+        // A write that cannot finish in 10 s is a dead link, not a slow one (3.12, logs: writes of 10-46 KB hung 12-15 s).
+        _client.SendTimeout = 10_000;
         _stream = client.GetStream();
         _monitor = monitor;
         _source = opt.Synthetic ? new SyntheticSource() : FrameSourceFactory.Create(monitor.Device, opt.ForceGdi);
@@ -200,6 +202,26 @@ internal sealed class DeviceSession : IDisposable
             _opt.Save();
             Console.WriteLine($"\n  [prad] cena pradu: {price:0.00} zl/kWh");
         };
+        // The scanner waterfalls' own floor and contrast (the lupa's sliders), kept in the settings.
+        OxideLook.SetLevels(_opt.WaterFloorDb, _opt.WaterRangeDb);
+        OxideLook.LevelsChanged = (floor, range) =>
+        {
+            _opt.WaterFloorDb = floor;
+            _opt.WaterRangeDb = range;
+            _opt.Save();
+        };
+        OxideLook.PanelPalette = _opt.WaterPalette;
+        OxideLook.PaletteChanged = palette =>
+        {
+            _opt.WaterPalette = palette;
+            _opt.Save();
+        };
+        ScannerScreen.View = _opt.ScanZoomView;
+        ScannerScreen.ViewChanged = view =>
+        {
+            _opt.ScanZoomView = view;
+            _opt.Save();
+        };
         // The loudspeaker on the bar: the scanner's state feed says whether the card is muted.
         ScannerScreen.WantState();
         _muteShown = ScannerScreen.CardMuted ?? false;
@@ -221,6 +243,8 @@ internal sealed class DeviceSession : IDisposable
             IntPtr h = Native.WindowFromPoint(new Native.POINT { X = (int)x, Y = (int)y });
             return h == IntPtr.Zero ? 0 : Native.GetAncestor(h, Native.GA_ROOT);
         };
+        // SDR Oxide's windows stay lossless, never film (2.12, see TileEncoder.NoFilmWindow).
+        _enc.NoFilmWindow = IsOxideWindow;
         // The touchpad keeps the pointer on what the panel shows, at the panel's own scale.
         TouchInjector.PadView = (x, y) =>
         {
@@ -243,6 +267,7 @@ internal sealed class DeviceSession : IDisposable
         Volatile.Write(ref _loopTick, start);
 
         _scanner = new ScannerBridge(TrySend);
+        ScannerScreen.ResetTouch();   // whatever a finger left behind in the last session (a lift lost with the link)
         ScannerWeb.PanelUp(this, ((IPEndPoint)_client.Client.RemoteEndPoint!).Address);
         SettingsWeb.PanelUp(this);
         var reader = Task.Run(() => ReadLoopAsync(_cts.Token));
@@ -256,6 +281,10 @@ internal sealed class DeviceSession : IDisposable
             Console.WriteLine($"  [diag] wyjatek: {crash.GetType().Name}: {crash.Message}\n{crash.StackTrace}");
         DumpSessionEnd();
         _cts.Cancel();
+        // The other loop stops now: a write blocked on a dead link (FrameLoop) does not wait out TCP's own patience
+        // (3.12, logs: sessions took 17-19 s to end - no picture for over half a minute, then a burst of dead
+        // connections the panel had queued meanwhile).
+        try { _client.Client.Close(0); } catch (Exception e) when (e is SocketException or ObjectDisposedException) { }
         await Task.WhenAll(
             reader.ContinueWith(_ => { }, TaskScheduler.Default),
             frames.ContinueWith(_ => { }, TaskScheduler.Default),
@@ -374,6 +403,7 @@ internal sealed class DeviceSession : IDisposable
     private static string UdpStatText(UdpEngine e) =>
         $"udp: {e.SentBytes / 1024} kB, strat {e.LostDatagrams}/{e.SentDatagrams} ({100 * e.LossShare:F1}% teraz), " +
         $"ponowione kafle {e.ResentTiles}, rtt {e.SrttUs / 1000.0:F0} ms, tempo {e.RateBytesPerSec / 1024:F0} kB/s, okno {e.Cwnd:F0}, " +
+        $"z kolejka {e.BusyKBs:F0} kB/s ({100 * e.BusyShare:F0}% czasu), pakiet sr. {e.AvgDgBytes:F0} B, " +
         $"panel: wolnych {e.PanelFree}, odrzucil {e.PanelDrops}, blit {e.PanelBlitMs} ms";
 
     private string StateText(long now) =>
@@ -436,7 +466,7 @@ internal sealed class DeviceSession : IDisposable
             return false;
         }
 
-        Console.WriteLine($"  panel {w}x{h}, wolny RAM {heap / 1024} kB, protokol v{ver}, start: {ResetReasonText(resetReason)}");
+        Console.WriteLine($"  panel {w}x{h}, wolny RAM {heap / 1024} kB, protokol v{ver}, ostatnie uruchomienie panelu: {ResetReasonText(resetReason)}");
 
         var cfg = new byte[8];
         cfg[0] = Proto.MsgConfig;
@@ -768,7 +798,7 @@ internal sealed class DeviceSession : IDisposable
             // The scanner page went from its radios to the buffer or back: the panel keeps its
             // waterfalls from tiles for 3 s after their last row, so everything again after that.
             long modeAt = ScannerScreen.ModeChangedAt;
-            if (modeAt != _modeSeen && Environment.TickCount64 - modeAt > 3300)
+            if (!_panelWfView && modeAt != _modeSeen && Environment.TickCount64 - modeAt > 3300)
             {
                 _modeSeen = modeAt;
                 if (screen == PanelScreens.Scanner) _forceFull = true;
@@ -781,9 +811,14 @@ internal sealed class DeviceSession : IDisposable
                 if (screen == PanelScreens.Scanner)
                 {
                     ScannerScreen.Want();
+                    CheckScannerLayout(now);   // before the waterfalls: the reset must go ahead of the new layout's picture
                     SendWaterfallRows();
                 }
+                else CheckScannerLayout(now);
                 _screens.Render(screen, out var screenPx);
+                // Right after the picture: the mark on the panel's spectrum in the column of the tick just drawn on the
+                // scale, ahead of that picture's tiles by a few milliseconds instead of a frame (3.12).
+                if (screen == PanelScreens.Scanner) SendSpecLines();
                 ProcessScreen(screenPx);
                 lock (_geomLock)
                 {
@@ -819,11 +854,17 @@ internal sealed class DeviceSession : IDisposable
                 SettleView();
             }
 
-            // The scanner's bubbles: a channel found, for a few seconds, on any screen but settings -
-            // one per radio, one under the other.
+            // The scanner's bubbles: a channel found, for a few seconds, on every screen but settings -
+            // one per radio, one under the other; in the lupa (3.12, user: "na wszystkich planszach")
+            // one line each inside its strip, side by side - the waterfall under it is the panel's own.
             if (_opt.ScanPopS > 0 && screen != PanelScreens.Settings &&
                 ScannerScreen.Pops(_opt.ScanPopS * 1000L) is { Count: > 0 } pops)
-                ScanBubble.Apply(pops, screen == PanelScreens.Scanner && !ScannerScreen.BufferMode, _cur, _proc.SoftRgb, _proc.Lut);
+                ScanBubble.Apply(pops,
+                    screen == PanelScreens.Scanner && ScannerScreen.WaterZoom ? ScanBubble.LupaStrip
+                    : screen == PanelScreens.Scanner && ScannerScreen.BufferMode ? ScanBubble.CornerBelow
+                    : screen == PanelScreens.Scanner ? ScanBubble.ScannerRadios
+                    : screen == PanelScreens.Camera ? ScanBubble.TopLeft : ScanBubble.Corner,
+                    _cur, _proc.SoftRgb, _proc.Lut);
 
             // The panel upside down: the whole picture turned by 180 degrees (the panel turns its bar,
             // its touch and the waterfall rows itself). Standing upright: scaled and turned.
@@ -866,7 +907,11 @@ internal sealed class DeviceSession : IDisposable
                 }
             }
             // FILM datagrams only over UDP: on TCP (or with --no-film) a film goes the old way.
-            _enc.FilmEnabled = udp && _film is not null && _panelFilm;
+            // JPEG (film, video strips) only where something moves like video: the mirror and the camera. The panel's
+            // own screens stay lossless (3.12: the lupa's moving gold tick and the strip's text came out smeared).
+            bool lossyScreen = screen is PanelScreens.Monitor or PanelScreens.Camera;
+            _enc.LossyAllowed = lossyScreen;
+            _enc.FilmEnabled = udp && _film is not null && _panelFilm && lossyScreen;
             // Captured as often as the desktop changes (--fps 60), so a film frame goes out the
             // moment it shows; the tiles still go at most 30 times a second, changes adding up.
             bool tileDue = !udp || full || _enc.RepaintPending || now - _lastTileMs >= 1000.0 / 30 - 2;
@@ -1079,6 +1124,11 @@ internal sealed class DeviceSession : IDisposable
                         {
                             Console.WriteLine($"  panel: zrestartowal sie sam po {diagValue / 1000.0:0} s bez serwera");
                         }
+                        else if (reason == BrownoutsReason)
+                        {
+                            Console.WriteLine($"  panel: {diagValue & 0xFF} restart(y) przez spadek napiecia pod rzad, ostatni przerwal etap: " +
+                                               $"{BootStageText((diagValue >> 8) & 0xFF)}; przed startem odczekal {diagValue >> 16} s (lagodny start)");
+                        }
                         else if (reason == ShortSessionsReason)
                         {
                             Console.WriteLine($"  panel: {diagValue} sesji pod rzad umarlo w kilka sekund, mimo ze WiFi.status() caly czas " +
@@ -1109,32 +1159,228 @@ internal sealed class DeviceSession : IDisposable
     /// A canvas point (what the panel showed there) as a desktop point, through the geometry of
     /// the last captured frame. Points in a letterbox bar land on the nearest edge of the picture.
     /// </summary>
-    /// <summary>The scanner screen's new waterfall rows, over TCP: the panel scrolls and draws them.</summary>
+    /// <summary>
+    /// The scanner screen's waterfalls, over TCP: the panel scrolls and draws them. Rows and the lupa's
+    /// picture come as codes (OxideLook); a panel that keeps coded waterfalls (OPT_WFCODES, 3.12) gets
+    /// them as they are plus each waterfall's colour table (MSG_WFLUT) whenever it changes - a new floor
+    /// or contrast is then 512 bytes and a redraw from the panel's memory -, an older one gets pixels.
+    /// </summary>
+    // ---- the waterfalls' own TCP writer (3.12, user: "artefakty przy wczytywaniu ekranów, teraz na suwakach"):
+    // a whole lupa picture is 288 KB on the panel's slow TCP (~1.5 s) and the frame loop used to wait for
+    // the write - no tiles meanwhile - and the reset of the old layout (MSG_WFRESET) went behind it, so the
+    // levels bar's tiles, sent after 0.2 s over UDP, met a panel still keeping the cards' waterfalls (they
+    // reach under the bar) and were dropped. Now waterfall messages queue for a thread of their own, in
+    // order; the reset is queued before the new layout's picture, and the whole picture goes 150 ms after
+    // the reset has actually been written. ----
+    private readonly System.Collections.Concurrent.BlockingCollection<byte[]> _wfOut = new();
+    private Thread? _wfWriter;
+    private long _wfResetWrittenAt;      // TickCount64 when the writer wrote the last MSG_WFRESET
+    private bool _resetRepaintDue;
+
+    private void WfSend(byte[] m, bool row = false)
+    {
+        // A stalled link: rows can go (the next ones follow), tables, pictures and resets not.
+        if (row && _wfOut.Count > 300) return;
+        if (_wfWriter is null)
+        {
+            _wfWriter = new Thread(WfWriterLoop) { IsBackground = true, Name = "wf-tcp" };
+            _wfWriter.Start();
+        }
+        _wfOut.Add(m);
+    }
+
+    private void WfWriterLoop()
+    {
+        try
+        {
+            foreach (var m in _wfOut.GetConsumingEnumerable(_cts.Token))
+            {
+                lock (_tx) _stream.Write(m);
+                if (m.Length == 1 && m[0] == Proto.MsgWfReset) Interlocked.Exchange(ref _wfResetWrittenAt, Environment.TickCount64);
+            }
+        }
+        catch (Exception e) when (e is OperationCanceledException or IOException or ObjectDisposedException or InvalidOperationException) { }
+    }
+
+    /// <summary>
+    /// The scanner screen's layout changed (lupa on / off, its view, the buffer page): the panel keeps the
+    /// old waterfall rectangles from the tiles 3 s longer - a panel that knows MSG_WFRESET is told to drop
+    /// them (queued ahead of the new layout's waterfalls) and gets the whole picture 150 ms after the reset
+    /// went out; an older one gets it now and 3.3 s later. Off the scanner screen nothing (the panel forgot
+    /// them itself when its screen changed).
+    /// </summary>
+    private void CheckScannerLayout(double now)
+    {
+        int layout = ScannerScreen.LayoutVersion;
+        long modeAt = ScannerScreen.ModeChangedAt;
+        if (layout != _scanLayout || modeAt != _modeSeenReset)
+        {
+            bool first = _scanLayout == -1;
+            _scanLayout = layout;
+            _modeSeenReset = modeAt;
+            if (!first && _screen == PanelScreens.Scanner)
+            {
+                if (_panelWfView) { _resetRepaintDue = true; WfSend(new[] { Proto.MsgWfReset }); }
+                else { _forceFull = true; _layoutRepaintAt = now + 3300; }
+            }
+        }
+        long written = Interlocked.Read(ref _wfResetWrittenAt);
+        if (_resetRepaintDue && written != 0 && Environment.TickCount64 >= written + 150)
+        {
+            _resetRepaintDue = false;
+            Interlocked.Exchange(ref _wfResetWrittenAt, 0);
+            if (_screen == PanelScreens.Scanner) _forceFull = true;
+        }
+        if (_layoutRepaintAt > 0 && now >= _layoutRepaintAt)
+        {
+            _layoutRepaintAt = 0;
+            if (_screen == PanelScreens.Scanner) _forceFull = true;
+        }
+    }
+
     private void SendWaterfallRows()
     {
-        while (ScannerScreen.TakeRow(out int radio, out var row))
+        bool coded = _panelWfCodes;
+        ScannerScreen.PanelCodes = coded;
+        ScannerScreen.PanelView = _panelWfView;
+        ScannerScreen.PanelStores = _panelWfStores;
+        ScannerScreen.PanelSpec = _panelSpec;
+        ScannerScreen.PanelDash = _panelDash;
+        if (coded)
         {
-            var r = ScannerScreen.WaterRect(radio);
-            var m = new byte[9 + row.Length];
-            m[0] = Proto.MsgWfLine;
+            // The lupa opened from the panel's store: its table forced, the panel draws it from memory.
+            bool showStore = ScannerScreen.TakeStoreShow();
+            foreach (var (wr, radio, keepOnly) in ScannerScreen.ActiveWaterfalls())
+                SendWfLut(wr, radio, force: showStore && !keepOnly && (wr.X & 0xF000) != 0, keepOnly);
+        }
+        // Two fingers zooming the lupa: the panel stretches what it keeps (a few bytes, many times a second).
+        if (_panelWfView && ScannerScreen.TakeView(out var vr, out int va, out int vb))
+        {
+            var mv = new byte[13];
+            mv[0] = Proto.MsgWfView;
+            BinaryPrimitives.WriteUInt16LittleEndian(mv.AsSpan(1, 2), (ushort)vr.X);
+            BinaryPrimitives.WriteUInt16LittleEndian(mv.AsSpan(3, 2), (ushort)vr.Y);
+            BinaryPrimitives.WriteInt32LittleEndian(mv.AsSpan(5, 4), va);
+            BinaryPrimitives.WriteInt32LittleEndian(mv.AsSpan(9, 4), vb);
+            WfSend(mv);
+        }
+        // The lupa's whole waterfall first, when it is due.
+        if (ScannerScreen.TakeImage(out var ir, out var img, out int imgRadio))
+        {
+            byte[] mi;
+            if (coded)
+            {
+                SendWfLut(ir, imgRadio, force: true);
+                mi = new byte[9 + img.Length];
+                mi[0] = Proto.MsgWfImage8;
+                img.CopyTo(mi, 9);
+            }
+            else
+            {
+                var lut = WfLut565(imgRadio);
+                mi = new byte[9 + img.Length * 2];
+                mi[0] = Proto.MsgWfImage;
+                for (int i = 0; i < img.Length; i++) { mi[9 + 2 * i] = lut[2 * img[i]]; mi[10 + 2 * i] = lut[2 * img[i] + 1]; }
+            }
+            BinaryPrimitives.WriteUInt16LittleEndian(mi.AsSpan(1, 2), (ushort)ir.X);
+            BinaryPrimitives.WriteUInt16LittleEndian(mi.AsSpan(3, 2), (ushort)ir.Y);
+            BinaryPrimitives.WriteUInt16LittleEndian(mi.AsSpan(5, 2), (ushort)ir.Width);
+            BinaryPrimitives.WriteUInt16LittleEndian(mi.AsSpan(7, 2), (ushort)ir.Height);
+            WfSend(mi);
+        }
+        while (ScannerScreen.TakeRow(out var r, out var row, out bool clear, out int radio, out bool storeOnly))
+        {
+            byte[] m;
+            if (coded)
+            {
+                SendWfLut(r, radio, force: false, keepOnly: storeOnly);
+                m = new byte[9 + row.Length];
+                m[0] = Proto.MsgWfLine8;
+                row.CopyTo(m, 9);
+            }
+            else
+            {
+                var lut = WfLut565(radio);
+                m = new byte[9 + row.Length * 2];
+                m[0] = Proto.MsgWfLine;
+                for (int i = 0; i < row.Length; i++) { m[9 + 2 * i] = lut[2 * row[i]]; m[10 + 2 * i] = lut[2 * row[i] + 1]; }
+            }
             BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(1, 2), (ushort)r.X);
             BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(3, 2), (ushort)r.Y);
             BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(5, 2), (ushort)r.Width);
-            BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(7, 2), (ushort)r.Height);
-            row.CopyTo(m, 9);
-            // Through the picture's contrast / gamma / brightness, like everything else on the screen.
-            var lut = _proc.Lut;
-            for (int i = 9; i + 1 < m.Length; i += 2)
-            {
-                int v = (m[i] << 8) | m[i + 1];
-                int r5 = v >> 11, g6 = (v >> 5) & 63, b5 = v & 31;
-                int r8 = lut[(r5 << 3) | (r5 >> 2)], g8 = lut[(g6 << 2) | (g6 >> 4)], b8 = lut[(b5 << 3) | (b5 >> 2)];
-                int o = ((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3);
-                m[i] = (byte)(o >> 8);
-                m[i + 1] = (byte)o;
-            }
-            lock (_tx) _stream.Write(m);
+            // The height's top bit: clear the rectangle before this row (the lupa showing something
+            // else, 2.12; the panel's firmware from 2.12 on reads it, an older one would reject the row).
+            // Bit 14 (stores, 3.12): kept current on the panel, not drawn (not on show).
+            BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(7, 2), (ushort)(r.Height | (clear ? 0x8000 : 0) | (storeOnly ? 0x4000 : 0)));
+            WfSend(m, row: true);
         }
+        // The spectrum lines go after the screen is drawn (SendSpecLines in the frame loop): the tuned frequency's mark
+        // in them takes its column from the picture's tick.
+    }
+
+    /// <summary>The spectrum lines due, for the panel to draw (MSG_SPECLINE), in the panel's brightness.</summary>
+    private void SendSpecLines()
+    {
+        if (!_panelSpec) return;
+        double k = _proc.Brightness / 100.0;
+        foreach (var m in ScannerScreen.TakeSpecLines())
+        {
+            var b = new List<byte>(40 + m.Rows.Length * 2) { Proto.MsgSpecLine };
+            void U16(int v) { b.Add((byte)v); b.Add((byte)(v >> 8)); }
+            void Rgb(System.Drawing.Color c) { b.Add((byte)Math.Round(c.R * k)); b.Add((byte)Math.Round(c.G * k)); b.Add((byte)Math.Round(c.B * k)); }
+            U16(m.Rect.X); U16(m.Rect.Y); U16(m.Rect.Width); U16(m.Rect.Height);
+            Rgb(m.Line); Rgb(m.Top); Rgb(m.Bottom); Rgb(m.Grid);
+            b.Add((byte)m.GridRows.Length);
+            foreach (var g in m.GridRows) U16(g);
+            b.Add((byte)m.Marks.Length);
+            foreach (var (x, col, w) in m.Marks) { U16(x); Rgb(col); b.Add(w); }
+            foreach (var y in m.Rows) U16(y);
+            WfSend(b.ToArray(), row: true);
+        }
+    }
+
+    private volatile bool _panelWfCodes, _panelWfView, _panelWfStores, _panelSpec, _panelDash;
+    // The colour table last sent for each coded waterfall (by its corner), and when.
+    private readonly Dictionary<(int X, int Y), (byte[] Lut, long At)> _wfLutSent = new();
+
+    /// <summary>Radio r's waterfall colours as RGB565 big-endian, 2 bytes per code, through the picture's curve.</summary>
+    private byte[] WfLut565(int radio)
+    {
+        // The palette's own colours (3.12, user: "nie umiem ustawić takiego samego widoku jak w Oxide",
+        // "bazowy widok niech będzie lepszy"): not through the panel picture's contrast / gamma, which bent
+        // the waterfall away from Oxide's whatever the floor and contrast. Its brightness yes (then: "jest
+        // jaśniejszy niż w Oxide") - the panel's backlight is only on or off, so that % is the one
+        // brightness the whole glass has, the waterfall included.
+        var argb = OxideLook.LutArgb(radio);
+        double k = _proc.Brightness / 100.0;
+        var b = new byte[512];
+        for (int c = 0; c < 256; c++)
+        {
+            int v = argb[c];
+            int r8 = (int)Math.Round(((v >> 16) & 0xFF) * k), g8 = (int)Math.Round(((v >> 8) & 0xFF) * k), b8 = (int)Math.Round((v & 0xFF) * k);
+            int o = ((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3);
+            b[2 * c] = (byte)(o >> 8);
+            b[2 * c + 1] = (byte)o;
+        }
+        return b;
+    }
+
+    /// <summary>The colour table of the coded waterfall in rect, when it changed (a slider, the palette,
+    /// the picture's curve), when forced, or every 2 s anyway (a panel that restarted has grey).</summary>
+    private void SendWfLut(System.Drawing.Rectangle rect, int radio, bool force, bool keepOnly = false)
+    {
+        var lut = WfLut565(radio);
+        long now = Environment.TickCount64;
+        var key = (rect.X, rect.Y);
+        if (!force && _wfLutSent.TryGetValue(key, out var last) && now - last.At < 2000 && last.Lut.AsSpan().SequenceEqual(lut)) return;
+        _wfLutSent[key] = (lut, now);
+        var m = new byte[5 + lut.Length];
+        m[0] = Proto.MsgWfLut;
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(1, 2), (ushort)rect.X);
+        // y's top bit (stores): a waterfall not on show - the panel keeps the table, draws nothing.
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(3, 2), (ushort)(rect.Y | (keepOnly ? 0x8000 : 0)));
+        lut.CopyTo(m, 5);
+        WfSend(m);
     }
 
     // ---------------------------------------------------------------- the settings screen
@@ -1142,7 +1388,13 @@ internal sealed class DeviceSession : IDisposable
     private volatile bool _panelStats = true;
     private int _slideRow = -1, _slideShown = int.MinValue;   // the slider under the finger, where its thumb is
     private bool _scrolling, _scrollBar;                       // the settings list follows the finger
+    private bool _listTouch;                                   // a finger while a drop-down list is open (2.12)
     private bool _priceSlide;                                  // the power screen's price slider under the finger
+    private int _scanSlide = -1;                               // the lupa's slider under the finger (ScannerScreen.SliderAt)
+    private bool _vfoTouch;                                    // a finger by the lupa's red line (ScannerScreen.VfoDown)
+    private int _scanLayout = -1;                              // ScannerScreen.LayoutVersion last seen
+    private double _layoutRepaintAt;                           // when to send the whole picture again after a layout change
+    private long _modeSeenReset = long.MinValue;               // ScannerScreen.ModeChangedAt last seen by CheckScannerLayout
     private int _scroll0;
 
     /// <summary>A row's value: a slider's own value (where the finger holds it), a button row's option.</summary>
@@ -1174,7 +1426,7 @@ internal sealed class DeviceSession : IDisposable
         if (row < 0 || row >= rows.Length) return;
         lock (_webLock)
         {
-            if (rows[row].Slider) SetSlider(row, Math.Clamp(value, rows[row].Min, rows[row].Max), true);
+            if (rows[row].Options is null) SetSlider(row, Math.Clamp(value, rows[row].Min, rows[row].Max), true);
             else if (value >= 0 && value < rows[row].Options!.Length && value != SettingValue(row)) ApplySetting(row, value);
         }
     }
@@ -1358,6 +1610,19 @@ internal sealed class DeviceSession : IDisposable
     private unsafe void ProcessScreen(int[] px)
     {
         fixed (int* p = px) _proc.Process((uint*)p, _cur);
+        // Areas in their exact colours, past the picture's curve (3.12): the scanner's waterfall legend is
+        // the waterfall's own palette, which the panel draws without the curve too.
+        if (_screen != PanelScreens.Scanner) return;
+        double k = _proc.Brightness / 100.0;   // the panel's one brightness, as the waterfall's colours take it
+        foreach (var r in ScannerScreen.ExactAreas)
+            for (int y = Math.Max(0, r.Top); y < Math.Min(Proto.H, r.Bottom); y++)
+                for (int x = Math.Max(0, r.Left); x < Math.Min(Proto.W, r.Right); x++)
+                {
+                    int v = px[y * Proto.W + x];
+                    int r8 = (int)Math.Round(((v >> 16) & 0xFF) * k), g8 = (int)Math.Round(((v >> 8) & 0xFF) * k), b8 = (int)Math.Round((v & 0xFF) * k);
+                    int c = ((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3);
+                    _cur[y * Proto.W + x] = (ushort)((c >> 8) | ((c & 0xFF) << 8));   // byte-swapped, as Process writes it
+                }
     }
 
     /// <summary>
@@ -1378,6 +1643,11 @@ internal sealed class DeviceSession : IDisposable
                 // at the list's own pace).
                 _slideRow = _screen == PanelScreens.Settings ? PanelScreens.SliderAt(x, y) ?? -1 : -1;
                 _priceSlide = _screen == PanelScreens.Power && PowerScreen.SliderAt(x, y);
+                // The lupa's sliders (floor, contrast, the filter's width) follow the finger from the first touch;
+                // near its red line a finger held a second moves the frequency.
+                _scanSlide = _screen == PanelScreens.Scanner ? ScannerScreen.SliderAt(x, y) : -1;
+                _vfoTouch = _scanSlide < 0 && _screen == PanelScreens.Scanner && ScannerScreen.VfoDown(x, y);
+                if (_screen == PanelScreens.Scanner) ScannerScreen.PressDown(x, y);
                 _scrolling = false;
                 if (_screen == PanelScreens.Camera) CameraScreen.Down(x, y);
                 _scrollBar = (_screen == PanelScreens.Settings && PanelScreens.OnScrollBar(x, y))
@@ -1385,8 +1655,31 @@ internal sealed class DeviceSession : IDisposable
                           || (_screen == PanelScreens.Scanner && ScannerScreen.OnBufScrollBar(x, y));
                 _scroll0 = _screen == PanelScreens.Power ? PowerScreen.TileScroll
                          : _screen == PanelScreens.Scanner ? ScannerScreen.BufScroll : PanelScreens.Scroll;
+                // An open drop-down list takes every finger: nothing under it moves or scrolls.
+                _listTouch = _screen == PanelScreens.Settings && PanelScreens.OpenList >= 0;
+                if (_listTouch) { _slideRow = -1; _scrollBar = false; _scroll0 = PanelScreens.ListScroll; }
             }
             _stX = x; _stY = y;
+            if (_scanSlide >= 0)
+            {
+                ScannerScreen.Slide(_scanSlide, x, y, false);
+                return;
+            }
+            if (_vfoTouch)
+            {
+                ScannerScreen.VfoMove(x, y);
+                return;
+            }
+            if (_listTouch)
+            {
+                // A long list follows a finger moved up or down on it.
+                if (PanelScreens.ListScrolls && PanelScreens.InList(_stX0, _stY0) && (_scrolling || Math.Abs(y - _stY0) > 12))
+                {
+                    _scrolling = true;
+                    PanelScreens.ListScroll = _scroll0 - (y - _stY0);
+                }
+                return;
+            }
             // A finger that goes up or down from a slider scrolls the list after all, and the slider
             // stays as it was (27.11: scrolling the settings moved the sharpening by accident).
             if (_slideRow >= 0 && Math.Abs(y - _stY0) > 14 && Math.Abs(y - _stY0) > 2 * Math.Abs(x - _stX0))
@@ -1422,8 +1715,42 @@ internal sealed class DeviceSession : IDisposable
         }
         if (!_stDown) return;
         _stDown = false;
-        // The camera stops when the finger lifts, whatever else the touch turns out to be.
+        // The camera stops when the finger lifts, whatever else the touch turns out to be; a lit button goes out.
         CameraScreen.Up();
+        ScannerScreen.PressUp();
+        if (_scanSlide >= 0)
+        {
+            // Where the finger was last is what it chose, even when the touch got cancelled.
+            int k = _scanSlide;
+            _scanSlide = -1;
+            ScannerScreen.Slide(k, _stX, _stY, true);
+            return;
+        }
+        if (_vfoTouch)
+        {
+            _vfoTouch = false;
+            // A finger that took the red line moved the frequency; a short one by it is a plain tap (a double
+            // tap there goes back to the cards like anywhere on the lupa's waterfall).
+            if (ScannerScreen.VfoUp(_stX, cancel)) return;
+        }
+        if (_listTouch)
+        {
+            // A tap on an item sets it and closes the list; a tap beside the list closes it unchanged.
+            _listTouch = false;
+            if (_scrolling) { _scrolling = false; return; }
+            if (cancel) return;
+            if (Math.Abs(_stX - _stX0) < 30 && Math.Abs(_stY - _stY0) < 30 && now - _stT0 < 800)
+            {
+                int listRow = PanelScreens.OpenList;
+                if (PanelScreens.ListValueAt(_stX0, _stY0) is { } v)
+                {
+                    PanelScreens.OpenListAt(-1, 0);
+                    SetSlider(listRow, v, true);
+                }
+                else if (!PanelScreens.InList(_stX0, _stY0)) PanelScreens.OpenListAt(-1, 0);
+            }
+            return;
+        }
         if (_slideRow >= 0)
         {
             int row = _slideRow;
@@ -1452,8 +1779,11 @@ internal sealed class DeviceSession : IDisposable
         }
         if (_screen == PanelScreens.Settings)
         {
-            if (Math.Abs(dx) < 30 && Math.Abs(dy) < 30 && now - _stT0 < 800 && PanelScreens.SettingsHit(_stX0, _stY0) is { } hit)
-                ApplySetting(hit.Row, hit.Option);
+            if (Math.Abs(dx) < 30 && Math.Abs(dy) < 30 && now - _stT0 < 800)
+            {
+                if (PanelScreens.ListFieldAt(_stX0, _stY0) is { } listRow) PanelScreens.OpenListAt(listRow, SettingValue(listRow));
+                else if (PanelScreens.SettingsHit(_stX0, _stY0) is { } hit) ApplySetting(hit.Row, hit.Option);
+            }
             return;
         }
         if (_screen == PanelScreens.Scanner)
@@ -1585,6 +1915,16 @@ internal sealed class DeviceSession : IDisposable
     /// </summary>
     private void HandleView(byte phase, int cx, int cy, int dist)
     {
+        // The scanner screen (2.12): the magnifier = the 2 m waterfall over the whole screen, or back;
+        // two fingers on that waterfall zoom and move its frequencies.
+        if (_screen == PanelScreens.Scanner)
+        {
+            bool wasZoom = ScannerScreen.WaterZoom;
+            if (phase == Proto.ViewReset) ScannerScreen.ToggleZoom();
+            else ScannerScreen.Gesture(phase, cx, cy, dist);
+            if (wasZoom != ScannerScreen.WaterZoom) _forceFull = true;
+            return;
+        }
         if (_screen != PanelScreens.Monitor) return;   // no zoom on the panel's own screens
         Native.RECT mon;
         lock (_viewLock) mon = _baseRect.Width > 0 ? _baseRect : _monitor.Bounds;
@@ -1683,6 +2023,25 @@ internal sealed class DeviceSession : IDisposable
     private volatile bool _glideCancel;        // two fingers or LUPA moved the view themselves
     private static double Mid(double v, double lo, double hi) => lo > hi ? (lo + hi) / 2 : Math.Clamp(v, lo, hi);
     private (int, int, int) _lastView = (int.MinValue, 0, 0);
+
+    // Whether a window is SDR Oxide's (TileEncoder.NoFilmWindow), by its process; each process's
+    // name is looked up once (the capture loop asks for a row of tiles every frame).
+    private readonly Dictionary<uint, bool> _oxidePid = new();
+    private bool IsOxideWindow(nint h)
+    {
+        Native.GetWindowThreadProcessId(h, out uint pid);
+        if (pid == 0) return false;
+        if (_oxidePid.TryGetValue(pid, out bool oxide)) return oxide;
+        if (_oxidePid.Count > 500) _oxidePid.Clear();
+        try
+        {
+            using var p = Process.GetProcessById((int)pid);
+            oxide = p.ProcessName.Equals("sdroxide", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException) { oxide = false; }
+        _oxidePid[pid] = oxide;
+        return oxide;
+    }
 
     /// <summary>
     /// The view moved or zoomed (the magnifier, a pinch, CALY EKRAN): the picture is of another
@@ -2183,8 +2542,30 @@ internal sealed class DeviceSession : IDisposable
                 _screen = Math.Clamp((int)value, 0, PanelScreens.Camera);
                 if (_screen != PanelScreens.Monitor) TouchInjector.ReleaseAll(cancel: true);
                 _stDown = false;
+                _listTouch = false;
+                PanelScreens.OpenListAt(-1, 0);   // an open drop-down list does not wait for the next visit
+                ScannerScreen.ZoomOff();          // nor the lupa's waterfall
+                ScannerScreen.ResetTouch();       // nor a finger
+                // Off the scanner the panel's stores of the lupa get no rows: a picture of their own next time
+                // (3.12, review: the old store came back joined to the new rows, a hidden jump in time).
+                if (_screen != PanelScreens.Scanner) ScannerScreen.StoresReset();
                 _forceFull = true;
                 Console.WriteLine($"\n  [ekran] {_screen}");
+                return;
+
+            case Proto.OptWfCodes:
+                // The panel keeps coded waterfalls (3.12): codes and colour tables from now on.
+                if (value != 0 && !_panelWfCodes)
+                {
+                    _panelWfCodes = true;
+                    _panelWfView = value >= 2;
+                    _panelWfStores = value >= 3;
+                    _panelSpec = value >= 4;
+                    _panelDash = value >= 5;   // dashed marks on its spectrum lines (the filter's edges, 3.12)
+                    ScannerScreen.StoresReset();   // a new session: the panel keeps nothing yet
+                    Console.WriteLine("  wodospady: panel trzyma kody i tablice kolorow (podloga/kontrast bez wysylania obrazu)" +
+                                      (_panelWfView ? ", rozciaga je przy zoomie" : "") + (_panelWfStores ? ", trzyma lupe obu radiow" : ""));
+                }
                 return;
 
             case Proto.OptFilm:
@@ -2275,6 +2656,20 @@ internal sealed class DeviceSession : IDisposable
     // without the server, or restarted after 3 minutes; the value is the time without the server, ms.
     private const byte WifiRejoinReason = 252;
     private const byte SelfRestartReason = 253;
+    // Mirrors REASON_BROWNOUTS (1.12.2026): value = brownout starts in a row | the start stage the last
+    // one cut << 8 | seconds slept before this start << 16 (the panel's gentle start after a power dip).
+    private const byte BrownoutsReason = 254;
+
+    private static string BootStageText(uint stage) => stage switch
+    {
+        1 => "start",
+        2 => "ekran",
+        3 => "podswietlenie",
+        4 => "start WiFi",
+        5 => "WiFi polaczone",
+        6 => "praca z serwerem",
+        _ => "nieznany",
+    };
 
     private static string DropReasonText(byte code) => code switch
     {
@@ -2324,7 +2719,7 @@ internal sealed class DeviceSession : IDisposable
         5  => "watchdog przerwan (INT_WDT)",
         6  => "watchdog zadania (TASK_WDT)",
         7  => "inny watchdog",
-        8  => "wybudzenie z deep sleep",
+        8  => "lagodny start po spadku napiecia (wybudzenie z deep sleep)",
         9  => "brownout (spadek zasilania)",
         10 => "reset przez SDIO",
         _  => $"kod {reason}",
@@ -2373,6 +2768,7 @@ internal sealed class DeviceSession : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
+        ScannerScreen.ResetTouch();
         // A finger that was down when the link went stays down in Windows otherwise.
         TouchInjector.ReleaseAll(cancel: true);
         ScannerWeb.PanelDown(this);

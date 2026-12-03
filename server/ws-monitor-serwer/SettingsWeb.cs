@@ -130,6 +130,33 @@ internal static class SettingsWeb
                         }
                         Respond(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(StateJson()));
                         break;
+                    // Measuring only (03.12), while running: the UDP window's ceiling (okno=N), strip packing
+                    // (pakuj=0|1) and the spacing between datagrams (odstep=us). Not on the page; a restart
+                    // goes back to the defaults in UdpEngine.
+                    case ("POST", "/api/diag"):
+                        if (int.TryParse(form.GetValueOrDefault("okno"), out int okno))
+                        {
+                            UdpEngine.MaxCwnd = Math.Clamp(okno, 4, 28);
+                            Console.WriteLine($"\n  [udp] okno ustawione na {UdpEngine.MaxCwnd} (pomiar przez 7804)");
+                        }
+                        if (form.TryGetValue("pakuj", out var pakuj))
+                        {
+                            UdpEngine.Packing = pakuj == "1";
+                            Console.WriteLine($"\n  [udp] pakowanie {(UdpEngine.Packing ? "od najwiekszych" : "po kolei")} (pomiar przez 7804)");
+                        }
+                        if (int.TryParse(form.GetValueOrDefault("odstep"), out int odstep))
+                        {
+                            UdpEngine.SpacingUs = Math.Clamp(odstep, 300, 3000);
+                            Console.WriteLine($"\n  [udp] odstep miedzy datagramami {UdpEngine.SpacingUs} us (pomiar przez 7804)");
+                        }
+                        Respond(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(
+                            $"{{\"okno\":{UdpEngine.MaxCwnd},\"pakuj\":{(UdpEngine.Packing ? 1 : 0)},\"odstep\":{UdpEngine.SpacingUs}}}"));
+                        break;
+                    // Measuring only (03.12): the scanner's lupa of radio 0 / 1 as it would look now (PNG).
+                    case ("GET", "/api/diag/lupa0"):
+                    case ("GET", "/api/diag/lupa1"):
+                        Respond(ns, 200, "image/png", ScannerScreen.PreviewPng(path[^1] - '0'));
+                        break;
                     case ("POST", "/api/szukaj"):
                         if (!_searching)
                         {
@@ -187,7 +214,7 @@ internal static class SettingsWeb
             {
                 var r = rows[i];
                 var o = new JsonObject { ["i"] = i, ["label"] = r.Label, ["value"] = s.WebValue(i) };
-                if (r.Slider)
+                if (r.Options is null)   // a slider or a drop-down list on the panel: a value from Min to Max
                 {
                     o["min"] = r.Min;
                     o["max"] = r.Max;

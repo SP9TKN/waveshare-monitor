@@ -163,6 +163,33 @@ py -3 tools\fake_panel.py --port 7798 --zoom 2.5 --save test.png
 zapisuje go do PNG; `--zoom` wykonuje gest dwoma palcami i zapisuje obraz po nim oraz po
 „Cały ekran”. Dotyku do Windows nie wysyła.
 
+## Zasilanie z baterii (od 1.12.2026)
+
+Płytka ma złącze baterii Li-ion 3,7 V (PH2.0); układ CS8501 ładuje ją (ok. 580 mA) i na baterii podnosi jej
+napięcie do 5 V. Pobór płytki według Waveshare: 5 V / 450 mA, czyli z baterii średnio ok. 0,7 A, w szczytach
+(podświetlenie, WiFi) więcej. Płytka nie ma pomiaru baterii ani wykrywania USB.
+
+1.12 rano po odłączeniu USB ekran zgasł i panel ożył dopiero po powrocie zasilania, z przyczyną startu „brownout”:
+bateria 1000 mAh nie udźwignęła chwili przełączenia razem ze szczytami poboru (po południu, naładowana i w cieple,
+przechodziła bez problemu). Firmware od teraz:
+
+* **łagodny start po spadku napięcia:** po restarcie z przyczyną brownout panel najpierw śpi z wyłączonym
+  podświetleniem — 3, 6, 12, 24 s, potem po 30 s przy każdym kolejnym spadku pod rząd — żeby bateria i przetwornica
+  odetchnęły zamiast od razu znowu dusić napięcie (stąd brał się czarny ekran w kółko); potem startuje po kolei:
+  ekran, przerwa, podświetlenie, przerwa, WiFi na 13 dBm aż do pierwszego połączenia z serwerem;
+* **moc nadawania WiFi:** od 01.12 najwyżej 17 dBm (mniejsze szczyty prądu), od 03.12 z powrotem pełne 20 dBm
+  na życzenie (szybsze łącze lustra); ustawiana po każdym połączeniu z siecią, bo przyłączenie do routera ją
+  kasuje; po spadku napięcia nadal 13 dBm aż do pierwszego połączenia z serwerem. Gdyby zawieszanie przy
+  przejściu na baterię wróciło, pierwsze do sprawdzenia: `WIFI_TX_NORMAL` z powrotem na 17 dBm;
+* **zapis:** liczba spadków napięcia pod rząd i etap startu, który przerwał ostatni (start, ekran, podświetlenie,
+  start WiFi, WiFi połączone, praca z serwerem) zostają w pamięci RTC; przy pierwszym połączeniu panel mówi to
+  serwerowi (`panel: N restart(y) przez spadek napiecia pod rzad, ostatni przerwal etap: ...`), a `/api/state` ma
+  `brownStreak`, `brownStage`, `brownWaitS`, `gentle`, `bootStage`, `txPowerDbm`.
+
+Sprzętowo pomaga: większe, sprawne ogniwo (Waveshare zaleca do 2000 mAh), zasilacz co najmniej 2 A (płytka i ładowanie
+razem ok. 1 A), ewentualnie kondensator 1000–2200 µF na 5 V albo złączu baterii na chwilę przełączenia. Do zasilania
+oba gniazda USB są równoważne; UART przyda się do wgrywania kablem i logu.
+
 ## Gdy panel nie widzi serwera (od 30.11.2026)
 
 30.11 panel przez 6 minut pokazywał „szukam serwera...”, choć serwer działał: WiFi panelu było „połączone”,
@@ -284,6 +311,123 @@ W `/api/state`: `fbs`, `fbShown`, `flips`, `flipDrops`, `flipTiles`.
 Gdy panel przez 3 s nie potwierdza UDP, serwer przechodzi na TCP. Teraz po 5 s, potem po 10, 20
 i najwyżej co 60 s, sam proponuje UDP ponownie. Panel trzyma gniazdo UDP i przyjmuje nową sesję.
 
+### Okno UDP i przepustowość lustra (od 3.12.2026)
+
+* Okno: najwyżej 16 datagramów w locie (do 2.12: 12); panel ma 32 miejsca na datagramy (`DG_SLOTS`, było 16).
+* Licznik `gauge.txt` ma pole `z kolejka N kB/s (M% czasu)`: jak szybko schodzi kolejka, gdy jest co wysyłać
+  (czyli prawdziwa przepustowość łącza, niezależnie od obrazu), i jak długo była kolejka.
+* Pomiar bez restartu: `POST http://<serwer>:7804/api/diag` z `okno=N` (4..28) zmienia okno do restartu serwera.
+  Obciążenie niezależne od pulpitu: `POST http://<panel>/api/set` z `key=refresh&value=1&commit=0` co 0,2 s
+  (panel prosi o cały obraz; nic nie zapisuje we flash, na ekranie nic się nie zmienia).
+* Zmierzone 3.12 (20 dBm, odświeżanie co 0,2 s, na przemian): okno 12 → 844 i 863 kB/s, okno 16 → 897 i 904 kB/s
+  (ok. +5 %), straty 0-0,1 %. Hamulcem nie jest okno, tylko odstęp 1 ms między datagramami (`MinSpacingUs`,
+  najwyżej ~1000 datagramów/s) razem z wypełnieniem datagramów (średnio ok. 950 B z 1391 B miejsca).
+* Od 3.12: paski klatki pakowane „od największych” do pierwszego datagramu z miejscem (`UdpEngine.Packing`,
+  `pakuj=0|1`): średnio ok. 1190 B zamiast ok. 1000 B, łącze z kolejką +13-22 %, straty bez zmian. Odstęp
+  przełączany (`odstep=us`): 700 µs dało +29 %, ale straty ok. 2 % zamiast 1 %; domyślnie 800 µs.
+
+## Lupa skanera: panel rozszerzony (od 3.12.2026)
+
+Strona kart 2 m / 70 cm to panel podstawowy, lupa (solo 2 m / 70 cm) to rozszerzony z ustawieniami:
+
+* **pasek u góry:** radio, stan (ODBIÓR na czerwono), poziom w dBm na zielono, kanał i częstotliwość, suwak
+  szerokości filtra (BW) z wartością, krok 0,5 kHz (FM/AM 3-25 kHz, USB/LSB 0,5-6 kHz) – zmienia filtr w Oxide
+  (strona skanera `/api/bw` = rigctld `M <tryb> <szerokość>`; następny kanał skanowania przynosi swoją szerokość);
+* **pasek poziomów po prawej** (jak w SDR#): skala -120..0 dB pomalowana kolorami wodospadu (legenda), uchwyt
+  podłogi i uchwyt góry; bliżej siebie = większy kontrast; palec łapie tylko uchwyt (do 18 px od niego). Poziomy są własne panelu
+  (settings.json `WaterFloorDb`/`WaterRangeDb`), niezależne od Oxide; paleta i wyrównanie tła nadal z Oxide;
+* **przycisk widoku** pod paskiem: WODOSPAD / WIDMO / OBA (widmo rysuje serwer, w OBA górne 128 px);
+* **częstotliwość palcem:** przytrzymaj 500 ms do 25 px od czerwonej linii, linia robi się złota i idzie za palcem
+  po stojącym obrazie (krok 0,5 kHz); radio dostaje częstotliwość raz, po puszczeniu palca (`/api/czest`). Nie w trakcie
+  ruchu: Oxide trzyma widmo wyśrodkowane na strojonej częstotliwości (CTR), więc każde przestrojenie przesuwało obraz
+  pod palcem i częstotliwość uciekała jak przy skanowaniu (3.12). Chwycenie linii zatrzymuje działający skan, żeby
+  obraz stał; palec puszczony tam, gdzie chwycił, niczego nie zmienia;
+* **wodospady kodowane** (firmware 3.12, `OPT_WFCODES`): panel trzyma wodospad jako 1 bajt na piksel (dB) i rysuje
+  przez tabelę kolorów (`MSG_WFLUT`), więc zmiana podłogi/kontrastu to 512 B i przerysowanie z pamięci panelu,
+  a nie cały obraz (~560 KB) rysowany pas po pasie. Obraz przy zoomie/zmianie radia idzie o połowę mniejszy
+  i pokazuje się w całości. Starszy firmware dostaje dalej piksele;
+* podgląd bez dotykania panelu: `GET http://<serwer>:7804/api/diag/lupa0` (2 m) i `lupa1` (70 cm), PNG.
+* **płynność (firmware `OPT_WFCODES` 3):** zoom dwoma palcami = panel rozciąga to, co ma (`MSG_WFVIEW`), ostry obraz
+  po puszczeniu palców; panel trzyma lupę obu radiów i karty na bieżąco (wiersze „tylko do pamięci”), więc otwarcie
+  lupy i 2 m ↔ 70 cm rysuje się z pamięci panelu od razu – cały obraz (288 KB) idzie tylko po zoomie lub zmianie
+  widoku, bo TCP panelu ma okno ok. 5 KB (ok. 190 KB/s, ~1,5 s na obraz); zmiana układu = `MSG_WFRESET` zamiast
+  czekania 3 s; widmo z Oxide działa jeszcze 3 min po wyjściu ze skanera (start strumieni I/Q trwał 1-2 s);
+* **pasek u góry ma stały układ** (3.12): radio („2M”/„70CM”), stan, poziom i strzałki stoją w miejscach
+  szerokich jak najszerszy tekst, takich samych dla obu radiów, więc strzałki nie skaczą przy zmianie stanu
+  ani poziomu; miejsca strzałek są trzymane także w czasie skanu. Gdy na nazwę kanału przy częstotliwości jest
+  za mało miejsca, widać samą częstotliwość;
+* **okno lupy trzyma swoje częstotliwości** (3.12): nic nie przestawia się samo. Oxide przestawia środek strumienia
+  I/Q odbiornika sam (po przesunięciu częstotliwości palcem, przy brzegu swojego pasma), a okno lupy jest wycinkiem
+  tego strumienia - dlatego dawniej linia wracała na środek. Teraz okno zostaje na tych samych częstotliwościach;
+  gdzie wychodzi poza dane I/Q (62,5 kHz), jest ciemno. Samo idzie za radiem tylko w czasie skanu albo gdy strojona
+  częstotliwość wypadnie z okna (inny kanał) - bez przerysowania całego wodospadu;
+* **CENTER** (między suwakiem BW a 2 m / 70 cm): czerwona linia na środek przy każdym zoomie - środek I/Q odbiornika
+  na strojoną częstotliwość (`/api/srodek/<r>` = TCI `dds:0,<Hz>;` przez połączenie widma) i okno lupy na nią;
+  niebieski, póki palec go trzyma, jak NEXT; strzałki i przycisk stanu też podświetlają się przy dotknięciu;
+* **cyfrowe** (DMR, D-Star, ...): napis dekodera Oxide (jego plik `dsd-status.txt`: radio 1 w katalogu ustawień,
+  następne w `radio-N`, np. „DMR 2601234 > TG 260”) w lupie po lewej na linii dymka, na karcie w pierwszej linii za
+  stanem; znika, gdy plik jest pusty;
+* **linie BW przy SSB jak w Oxide**: USB od 150 Hz nad częstotliwością na szerokość filtra, LSB w dół od 150 Hz pod
+  nią, PKTUSB/PKTLSB od 200 Hz; FM/AM symetrycznie;
+* **szybsze przyciski**: Oxide odpowiada na każde połączenie rigctld po ~50 ms; NEXT, strzałki i START/STOP pytały
+  najpierw o częstotliwość, kanał i stan skanera osobnymi połączeniami (150-200 ms przed poleceniem). Teraz biorą stan
+  z ostatniego odczytu (oba radia co ~60-100 ms) i wysyłają jedno polecenie; drugie szybkie stuknięcie strzałki idzie
+  od kanału, na który przeszło pierwsze;
+* **poprawki po pełnym teście (3.12 po południu)**:
+  - polecenia każdego radia idą po kolei w jego własnym wątku (strona odpowiada od razu): równoległe stuknięcia gubiły
+    kroki, a jedno przeterminowane połączenie z rigctld wyłączało radio na 2 s (WYŁ.); takie połączenie psuje teraz
+    tylko siebie, 2 s przerwy jest tylko po odmowie (Oxide nie działa);
+  - START i STOP idą zawsze (Oxide nic nie robi ze startem chodzącego i stopem stojącego skanera): Oxide po STOP na
+    zajętym kanale mówi „skanuje” jeszcze do ~5 s (rigctld odświeża stan dopiero, gdy ruszy S-metr), a START w tym czasie
+    przepadał; przełącznik stanu i NEXT kierują się poleceniem, które serwer sam wysłał, aż Oxide powie to samo
+    (najwyżej 8 s), potem znowu Oxide; `"skanuje"` w strumieniu zdarzeń tak samo;
+  - stojący skaner nigdy nie ma stanu „skan”; znacznik ręcznego strojenia nie działa, gdy skaner chodzi;
+  - `/api/kanal/<r>/<numer>` i `/api/pomin` tylko dla kanałów, które Oxide ma (inny numer zatrzymywał skan), głośność
+    i blokada tylko jako liczby (nie „NaN”), krok pokrętła 0 odrzucony, strojenie nie poza zakres Oxide;
+  - polecenia POST tylko spod nazw tego komputera (adres, localhost, nazwa bez kropek, `.ts.net`, `.local`) i nie ze
+    stron bez pochodzenia (`Origin: null`);
+  - panel wysyła swoje polecenia po kolei (szerokość filtra nie przegrywa już z wcześniejszą); suwak BW łapie tylko
+    gałka, jak pasek poziomów (stuknięcie w napis „BW” ustawiało filtr na minimum); zerwane połączenie albo inny ekran
+    zeruje stan dotyku (złota linia, gest dwoma palcami); odczyt liczb ze strumienia zdarzeń nie wywraca serwera
+    (ułamkowa blokada szumów kładła cały proces);
+  - koniec sesji zamyka gniazdo od razu (dawniej 17-19 s czekania na zapis do martwego łącza), limit zapisu 10 s;
+  - linia BW za brzegiem okna nie jest rysowana na jego krawędzi; kolumny bez danych nie psują wyrównania tła;
+    po wyjściu z ekranu skanera lupa rysuje się od nowa (pamięć panelu nie dostawała wierszy);
+  - firmware: przesuwanie wodospadu robi co 8 wierszy przerwę 100 µs dla PSRAM - przy otwartej lupie spóźnione
+    napełnienia bufora LCD (`lcdJumps`) spadły z ~280 do ~10 na minutę;
+  - okno lupy w czasie skanu i po zmianie kanału (strzałki, NEXT, przywołanie) staje z częstotliwością na środku;
+    trzyma swoje częstotliwości tylko po przesunięciu linii palcem; pas, w którym po takim przesunięciu nie ma danych
+    I/Q (Oxide przestawił środek), pokazuje ostatni obraz tych częstotliwości (wodospad 8 dB ciemniej) do CENTER;
+  - strzałki i NEXT omijają kanały wyłączone ze skanu (pokrętło nie); napis cyfrowy (DMR...) tylko na częstotliwości,
+    na której się pojawił; dymki na stronie bufora pod przyciskiem „↩ SKANER”, na kamerze w lewym górnym rogu obrazu;
+  - pogoda: szablony we własnych proporcjach (bez rozciągania); przy otwartym ekranie pogody odświeżają się wszystkie
+    cztery, a stary obraz ma napis z godziną zdjęcia;
+  - częstotliwość palcem także **przytrzymaniem w dowolnym miejscu** wodospadu lub widma: po 500 ms linia przychodzi pod
+    palec, można ją dalej przesuwać, puszczenie stroi radio (także bez ruchu); przy samej linii (do 25 px) jak dotąd -
+    puszczenie w miejscu niczego nie zmienia; złota kreska w widmie (rysuje ją panel) idzie za palcem od razu, razem z
+    kreską na skali (dawniej dopiero z następnym wierszem danych - kreska wyglądała na złamaną);
+  - kreska strojenia jedna od skali do dołu widma (3.12 wieczór, użytkownik: „załamuje się zgodnie z poziomymi
+    kreskami, nad widmem nie licuje się z tym co pod”):
+    - firmware: przesunięty znacznik widma przerysowuje tylko swoje kolumny, stare i nowe, całe naraz pod jedną blokadą
+      (`specMarkCols`); dawniej całe widmo szło od nowa po 16 wierszy prosto w pokazywany bufor i LCD łapał je
+      w połowie: kreska pocięta pasami na wysokości linii siatki;
+    - serwer: kreska na skali i znacznik w widmie w tej samej kolumnie (`VfoMarkCol`), skala rysowana co do piksela
+      (`SmoothingMode.None` + `PixelOffsetMode.Half`; przy wygładzaniu prostokąt od kolumny 250 dawał po pół jasności
+      na 249 i 252: pół piksela obok kreski panelu, zmierzone zrzutem panelu), z pominięciem filtrów obrazu
+      (`ExactAreas`); ekrany panelu (skaner, pogoda, prąd, ustawienia) bez JPEG i filmu (`TileEncoder.LossyAllowed`,
+      tylko lustro i kamera);
+    - znacznik w widmie wysyłany zaraz po narysowaniu obrazu, w kolumnie kreski z tego obrazu, a przesunięty bez
+      czekania 40 ms między liniami widma: pod palcem obie części idą razem (dawniej widmo ~25 razy/s, skala z obrazem
+      ~11 razy/s);
+* **linie BW** (krawędzie filtra) o 15% jaśniejsze i przerywane: w wodospadach 4 wiersze z linią, 4 bez (po
+  numerze wiersza, więc kreski płyną z wodospadem), na widmie co 4 px (firmware `OPT_WFCODES 5`: bit 7
+  szerokości znacznika `MSG_SPECLINE` = przerywany; starszy firmware dostaje ciągłe);
+* pasek poziomów reaguje tylko na uchwyty; stan w pasku (SKAN/STOP/ODBIÓR) to przycisk start/stop skanowania
+  według stanu samego Oxide (`/api/skan/<r>/przelacz`, rigctld `u SCAN`), bo napis czyta tylko ruch częstotliwości:
+  skan zatrzymany na transmisji (ODBIÓR) da się nim zatrzymać;
+* strojenie ręczne (czerwona linia, strzałki kanałów, pokrętło, kanał ze strony) strona skanera liczy jako stanie
+  w miejscu, a nie skanowanie: stan od razu STOP, strzałki zostają.
+
 ### Pasek u góry
 
 | ikona (od lewej) | działanie |
@@ -316,7 +460,7 @@ lewej części albo paskiem z prawej; ruch w pionie zaczęty na suwaku też prze
 | Orientacja ekranu | normalna / 180° / pion 90° w prawo |
 | Cena prądu (za kWh) | 0,30–2,50 zł |
 | Pogoda: tryb ciemny | wył. / wł. (osobno od trybu panelu) |
-| Prąd: *gniazdko* | ukryte / poz. 1…N (1 = lewy górny kafelek, 5 = lewy w drugim rzędzie) |
+| Prąd: *gniazdko* | ukryte / poz. 1…N (1 = lewy górny kafelek, 5 = lewy w drugim rzędzie); od 2.12 lista rozwijana zamiast suwaka: stuknięcie w pole otwiera listę, stuknięcie pozycji ustawia, stuknięcie obok zamyka |
 
 Zapis w `settings.json` serwera (kontrast, gamma, wyostrzenie należą do serwera: panel ich nie
 zapisuje, a jego wartości przy łączeniu są ignorowane przez 4 s). To samo jest na stronie www
@@ -329,13 +473,32 @@ serwer rysuje na tyle sekund, ile ustawiono, dymek z radiem, nazwą kanału i cz
 prawym górnym rogu, na ekranie skanera w lewym górnym (waterfalle rysuje tam sam panel). Każde
 radio ma swój dymek: dwa naraz stoją **jeden pod drugim** (2 m nad 70 cm). Szerokość według tekstu
 (200–360 px). Dymek przechodzi przez krzywą obrazu (jasność, kontrast, gamma). Pokazuje się na
-każdym ekranie oprócz ustawień. W logu serwera: `[dymek] ...`.
+każdym ekranie oprócz ustawień. W lupie (od 3.12) jedna linia „● 2M kanał częstotliwość” w dolnym
+rzędzie paska, **pod suwakiem BW, do prawej krawędzi** (nad skalą częstotliwości; dwa dymki obok
+siebie): stan, strzałki i kanał nad nim zostają wolne, a niżej wodospad i widmo rysuje panel. W logu
+serwera: `[dymek] ...`.
 
 ### Ekran skanera i bufor I/Q
 
 Karty obu radiów: duża nazwa kanału, częstotliwość mniejsza, sygnał, widmo i waterfall (wiersze
 `MSG_WFLINE`, przewija panel). Przyciski: START, STOP, NEXT, MUTE (czerwony, gdy wyciszone),
-BUFOR.
+BUFOR. Od 3.12:
+
+* **START zielony, gdy skaner chodzi, STOP czerwony, gdy stoi**; tak samo stan w nagłówku karty i w
+  pasku lupy: SKAN zielony, STOP czerwony, ODBIÓR czerwony. Stan skanera mówi sam Oxide (rigctld
+  `u SCAN`, w strumieniu zdarzeń `"skanuje"`), bo `"stan"` czyta tylko ruch częstotliwości: skan
+  czekający na zajętym kanale wyglądał na zatrzymany;
+* **NEXT według stanu Oxide w chwili wciśnięcia** (`/api/skan/<r>/kolejny`): skan chodzi = następny kanał
+  i skanuje dalej (NEXT Oxide); skan stoi = następny kanał listy i dalej stoi (przywołanie kanału, jak strzałka
+  w lupie). Niebieski, póki palec go trzyma. NEXT strony www i pokrętła działa jak dawniej (NEXT Oxide, który
+  zatrzymany skan uruchamia);
+* nazwa kanału tylko na jego częstotliwości: Oxide pamięta ostatni kanał po ręcznym strojeniu (strzałki
+  idą od niego dalej), ale karta pokazuje wtedy „VFO”, a pasek lupy samą częstotliwość. Między strzałkami
+  lupy jedna częstotliwość: nazwa, która ją zawiera („SX 144.775”), stoi sama; przy innej nazwie
+  częstotliwość ma stałe miejsce z prawej, a skraca się nazwa;
+* krok kanału na stronie skanera: `POST /api/kanal/<r>/nastepny` i `/poprzedni` (słownie, bo liczba w
+  tym miejscu to numer kanału, który strona przywołuje); strzałki strony www też go używają (podwójne kliknięcie =
+  dwa kroki).
 
 BUFOR otwiera bufor I/Q tego radia (zakładki 2 m / 70 cm), wyglądem jak na stronie skanera www:
 

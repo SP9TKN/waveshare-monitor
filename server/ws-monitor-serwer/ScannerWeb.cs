@@ -52,16 +52,26 @@ internal static class ScannerWeb
     // What Oxide itself tells a TCI client it can tune.
     private const long MinHz = 100_000, MaxHz = 1_766_000_000;
 
-    private sealed class Viewer(TcpClient client, bool spectrum)
+    private sealed class Viewer(TcpClient client, bool spectrum, bool fine = false)
     {
         public readonly TcpClient Client = client;
         public readonly bool Spectrum = spectrum;
+        /// <summary>Wants the spectrum at 1024 points (biny=1024: the panel, 3.12) instead of the page's 512.</summary>
+        public readonly bool Fine = fine;
     }
 
     private sealed class RadioView
     {
         public long Hz, SinceMs, AboveMs;
         public bool Held, Online, Transmitting, SoundOff, Open, Heard;
+        // Tuned by hand (a frequency, a channel, a dial's step asked for here) at ManualMs: the frequency
+        // change that follows is the radio put there, not a scan moving on (Manual until the next change).
+        public long ManualMs = long.MinValue / 2;
+        public bool Manual;
+        // Whether the radio's own scanner runs, as Oxide says it (null: it can't say).
+        public bool? Scanning;
+        // When the poll last read the radio (TickCount64): an older read is no answer (no viewer, the poll stopped).
+        public long ReadAt = long.MinValue / 2;
         public int Dbm, Memory, Bandwidth;
         public double Volume;
         public double? Squelch;
@@ -190,7 +200,7 @@ internal static class ScannerWeb
             else if (method == "GET" && path == "/api/zdarzenia")
             {
                 stream.Write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\nretry: 2000\n\n"u8);
-                AddViewer(new Viewer(client, target.Contains("widmo=1")));
+                AddViewer(new Viewer(client, target.Contains("widmo=1"), target.Contains("biny=1024")));
                 keep = true;
             }
             else if (method == "GET" && path == "/api/dzwiek.wav")
@@ -225,8 +235,11 @@ internal static class ScannerWeb
             }
             else if (method == "POST" && path.StartsWith("/api/"))
             {
-                // No browser sends a page's clicks from another site, so no other site may press these.
-                if (origin.Length > 0 && Uri.TryCreate(origin, UriKind.Absolute, out var from) && from.Authority != host)
+                // No browser sends a page's clicks from another site, so no other site may press these. Nor a page
+                // with no origin ("null": a file, a sandboxed frame), nor one reaching this PC under a foreign name
+                // (DNS rebinding) - 3.12, test.
+                if ((origin.Length > 0 && (origin == "null" || !Uri.TryCreate(origin, UriKind.Absolute, out var from) || from.Authority != host))
+                    || !LocalHost(host))
                 {
                     Reply(stream, "403 Forbidden", "text/plain", []);
                     return;
@@ -281,37 +294,79 @@ internal static class ScannerWeb
         {
             case ["api", "bufor", var bb, var bwhat, ..] when BufferWeb.Buffer(bb) is int buf:
                 return BufferWeb.Command(buf, bwhat, parts.Length > 4 ? parts[4] : null);
-            case ["api", "skan", var r, var what] when Radio(r) is int radio:
-                byte? cmd = what switch { "start" => Proto.ScanCmdStart, "stop" => Proto.ScanCmdStop, "next" => Proto.ScanCmdNext, _ => null };
-                if (cmd is not byte c) return false;
-                UiWork.Writer.TryWrite(() => PressScan(radio, c));
+            // The panel cards' NEXT (3.12, user: "jak jest start skan to next ma dać kolejny kanał i skanować dalej,
+            // a jak jest stop - kolejny kanał i nie skanować"): Oxide's NEXT for a running scan, a step otherwise.
+            case ["api", "skan", var r, "kolejny"] when Radio(r) is int radio:
+                OnRadio(radio, () => NextChannel(radio));
                 return true;
 
+            case ["api", "skan", var r, var what] when Radio(r) is int radio:
+                // przelacz: started or stopped as Oxide itself says it is (3.12, the panel's lupa).
+                byte? cmd = what switch
+                {
+                    "start" => Proto.ScanCmdStart, "stop" => Proto.ScanCmdStop, "next" => Proto.ScanCmdNext,
+                    "przelacz" => OxideUi.ScanToggle, _ => null,
+                };
+                if (cmd is not byte c) return false;
+                OnRadio(radio, () => ScanCommand(radio, c));
+                return true;
+
+            // CENTER of the panel's lupa (3.12, user: "center ma centrować widok"): the radio's IQ centre - Oxide's
+            // hardware centre, TCI dds - onto its tuned frequency. On an RTL-SDR Oxide moves that centre only once
+            // the dial leaves the span, so a frequency moved by hand stood off the lupa's middle, out of it even.
+            case ["api", "srodek", var r] when Radio(r) is int radio:
+                OnRadio(radio, () => AskCenter(radio));
+                return true;
+
+            // Values as numbers only: "NaN" parses as a double and went to Oxide as a volume (3.12, test).
             case ["api", "glos", var r, var v] when Radio(r) is int radio &&
-                    double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double volume):
-                Rigs[radio].SetVolume(Math.Clamp(volume, 0, 1));
+                    double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double volume) && double.IsFinite(volume):
+                OnRadio(radio, () => Rigs[radio].SetVolume(Math.Clamp(volume, 0, 1)));
                 return true;
 
             case ["api", "czest", var r, var v] when Radio(r) is int radio && long.TryParse(v, out long hz) && hz is >= MinHz and <= MaxHz:
-                Rigs[radio].SetFrequency(hz);
+                OnRadio(radio, () =>
+                {
+                    ByHand(radio);
+                    Rigs[radio].SetFrequency(hz);
+                    Commanded(radio, false);   // Oxide ends a scan on a radio told a frequency
+                });
                 return true;
 
-            case ["api", "krok", var r, var n, var s] when Radio(r) is int radio && int.TryParse(n, out int ticks) &&
+            // The previous / next channel of the radio's scan list, as the Ulanzi dial steps them (3.12: the
+            // panel's lupa arrows while the scan is stopped, its cards' NEXT): the folders its scanner has selected,
+            // wrapping. In words, not -1 / 1: a number there is a channel's id (the page recalls channel 1 so).
+            case ["api", "kanal", var r, var dir] when Radio(r) is int radio && dir is "nastepny" or "poprzedni":
+                OnRadio(radio, () => StepChannel(radio, dir == "nastepny" ? 1 : -1));
+                return true;
+
+            // A dial's steps; none at all ("0") is no step (it used to round the frequency to the step), and the
+            // radio is not tuned past what it takes (RigLink.Tune).
+            case ["api", "krok", var r, var n, var s] when Radio(r) is int radio && int.TryParse(n, out int ticks) && ticks != 0 &&
                     long.TryParse(s, out long step) && step is >= 100 and <= 10_000_000:
-                Rigs[radio].Tune(Math.Clamp(ticks, -100, 100), step);
+                OnRadio(radio, () =>
+                {
+                    ByHand(radio);
+                    Rigs[radio].Tune(Math.Clamp(ticks, -100, 100), step);
+                    Commanded(radio, false);
+                });
                 return true;
 
             case ["api", "sql", var r, var v] when Radio(r) is int radio &&
-                    double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double squelch):
-                Rigs[radio].SetSquelch(Math.Clamp(squelch, -150, 0));
+                    double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double squelch) && double.IsFinite(squelch):
+                OnRadio(radio, () => Rigs[radio].SetSquelch(Math.Clamp(squelch, -150, 0)));
                 return true;
 
-            case ["api", "bw", var r, var v] when Radio(r) is int radio && int.TryParse(v, out int width) && width > 0 && Radios[radio].Mode.Length > 0:
-                Rigs[radio].SetBandwidth(Radios[radio].Mode, width);
+            case ["api", "bw", var r, var v] when Radio(r) is int radio && int.TryParse(v, out int width) && width > 0:
+                OnRadio(radio, () =>
+                {
+                    var now = Fresh(radio);
+                    if (now.Mode.Length > 0) Rigs[radio].SetBandwidth(now.Mode, width);
+                });
                 return true;
 
             case ["api", "wycisz", var r] when Radio(r) is int radio:
-                Rigs[radio].SetMute(!Radios[radio].SoundOff);
+                OnRadio(radio, () => Rigs[radio].SetMute(!Fresh(radio).SoundOff));
                 return true;
 
             case ["api", "karta"]:
@@ -334,16 +389,27 @@ internal static class ScannerWeb
                 else Console.WriteLine($"[www] Oxide nie gra na '{output}', nie ma czego wyciszyc");
                 return true;
 
-            case ["api", "kanal", var r, var i] when Radio(r) is int radio && int.TryParse(i, out int id):
-                Recall(radio, id);
+            // Only a channel Oxide has (3.12, test: a recall of any other id ended the scan on whatever channel it stood).
+            case ["api", "kanal", var r, var i] when Radio(r) is int radio && int.TryParse(i, out int id) && id > 0 && Config.HasMemory(id):
+                OnRadio(radio, () =>
+                {
+                    ByHand(radio);
+                    Recall(radio, id);
+                    Commanded(radio, false);
+                });
                 return true;
 
             // A channel clicked on the page: in or out of the memory scan, and the radio onto it.
-            case ["api", "pomin", var r, var i] when Radio(r) is int radio && int.TryParse(i, out int id):
-                bool skip = !Skipped(radio, id);
-                if (!Rigs[radio].TryScanSkip(id, skip))
-                    Console.WriteLine($"[www] radio {radio}: Oxide nie zmienil skanowania kanalu {id} (brak latka_pomin.py?)");
-                Recall(radio, id);
+            case ["api", "pomin", var r, var i] when Radio(r) is int radio && int.TryParse(i, out int id) && id > 0 && Config.HasMemory(id):
+                OnRadio(radio, () =>
+                {
+                    bool skip = !Skipped(radio, id);
+                    if (!Rigs[radio].TryScanSkip(id, skip))
+                        Console.WriteLine($"[www] radio {radio}: Oxide nie zmienil skanowania kanalu {id} (brak latka_pomin.py?)");
+                    ByHand(radio);
+                    Recall(radio, id);
+                    Commanded(radio, false);
+                });
                 return true;
 
             case ["api", "ekran", var which] when which is "lustro" or "skaner":
@@ -373,6 +439,33 @@ internal static class ScannerWeb
 
     private static int? Radio(string s) => int.TryParse(s, out int r) && r >= 0 && r < Radios.Length ? r : null;
 
+    /// <summary>A Host header naming this PC: an address, localhost, a name of one label (the PC's own, the tailnet's
+    /// short name) or a Tailscale / mDNS name - not a public domain, which is what DNS rebinding needs.</summary>
+    private static bool LocalHost(string host)
+    {
+        if (host.Length == 0) return true;   // an old client without Host: as before
+        string name = host;
+        if (name.StartsWith('['))
+        {
+            int end = name.IndexOf(']');
+            return end > 0 && System.Net.IPAddress.TryParse(name[1..end], out _);
+        }
+        int colon = name.LastIndexOf(':');
+        if (colon >= 0) name = name[..colon];
+        if (System.Net.IPAddress.TryParse(name, out _)) return true;
+        name = name.TrimEnd('.').ToLowerInvariant();
+        return !name.Contains('.') || name.EndsWith(".ts.net") || name.EndsWith(".local");
+    }
+
+    // A radio about to be tuned by hand (Oxide ends its scan for that): the change is no scan's.
+    private const int ManualHoldMs = 2000;
+    internal static void ByHand(int radio)
+    {
+        if (radio < 0 || radio >= Radios.Length) return;
+        Interlocked.Exchange(ref Radios[radio].ManualMs, Environment.TickCount64);
+        Commanded(radio, false);   // Oxide ends a scan on a hand's tune or recall
+    }
+
     private static async Task UiLoop()
     {
         await foreach (var work in UiWork.Reader.ReadAllAsync())
@@ -381,6 +474,165 @@ internal static class ScannerWeb
             try { work(); }
             catch (Exception e) { Console.WriteLine($"[www] {e.GetType().Name}: {e.Message}"); }
         }
+    }
+
+    // The centre asked for (AskCenter) and when: the radio's IQ feed sends it on its own TCI connection (dds),
+    // within a few seconds or not at all (a feed started later must not move the radio to an old frequency).
+    private static readonly long[] CenterAsk = new long[TciPorts.Length], CenterAskAt = new long[TciPorts.Length];
+    private const int CenterAskMs = 3000;
+
+    private static void AskCenter(int radio)
+    {
+        if (radio >= CenterAsk.Length) return;
+        long hz = Rigs[radio].ReadHz();
+        if (hz <= 0) return;
+        Interlocked.Exchange(ref CenterAskAt[radio], Environment.TickCount64);
+        Interlocked.Exchange(ref CenterAsk[radio], hz);
+    }
+
+    private static bool _oxideRunning;
+    private static long _oxideCheckedAt = long.MinValue / 2;
+
+    // Whether Oxide runs, looked at once a second (3.12, test: a process listing 20 times a second, ~6% of a core).
+    private static bool OxideRunning()
+    {
+        long now = Environment.TickCount64;
+        if (now - _oxideCheckedAt >= 1000)
+        {
+            _oxideRunning = OxideUi.IsRunning();
+            _oxideCheckedAt = now;
+        }
+        return _oxideRunning;
+    }
+
+    // ---- each radio's commands one after another, on a thread of its own (3.12, test): quick taps came as requests in
+    // parallel, each waiting on Oxide's rigctld from a thread of the pool, a step held a lock meanwhile, a connection
+    // timed out, the radio read "off" for 2 s and presses were lost. A request is answered at once; the radio carries
+    // its commands out in the order they came. ----
+    private static readonly System.Threading.Channels.Channel<Action>[] RadioWork =
+        [System.Threading.Channels.Channel.CreateUnbounded<Action>(), System.Threading.Channels.Channel.CreateUnbounded<Action>()];
+    private static readonly int[] RadioWorkStarted = new int[2];
+
+    private static void OnRadio(int radio, Action work)
+    {
+        if (radio < 0 || radio >= RadioWork.Length) return;
+        if (Interlocked.Exchange(ref RadioWorkStarted[radio], 1) == 0)
+            new Thread(() =>
+            {
+                var reader = RadioWork[radio].Reader;
+                while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+                    while (reader.TryRead(out var w))
+                    {
+                        try { w(); }
+                        catch (Exception e) { Console.WriteLine($"[www] radio {radio}: {e.GetType().Name}: {e.Message}"); }
+                    }
+            }) { IsBackground = true, Name = $"www-radio{radio}" }.Start();
+        RadioWork[radio].Writer.TryWrite(work);
+    }
+
+    // What the server itself last told each radio's scanner, and when (3.12, test: Oxide's rigctld said "scanning" for up
+    // to ~5 s after a STOP on a busy channel - it republishes its state only when the S-meter moves -, so a START pressed
+    // meanwhile was dropped as "already scanning" and NEXT did nothing). Until Oxide says the same (Update) or for at
+    // most CmdTrustMs, the server goes by its own command.
+    private static readonly bool[] CmdScan = new bool[TciPorts.Length];
+    private static readonly long[] CmdScanAt = [long.MinValue / 2, long.MinValue / 2];
+    private const int CmdTrustMs = 8000, ReadFreshMs = 1500;
+
+    private static void Commanded(int radio, bool scanning)
+    {
+        if (radio < 0 || radio >= CmdScan.Length) return;
+        CmdScan[radio] = scanning;
+        Interlocked.Exchange(ref CmdScanAt[radio], Environment.TickCount64);
+        // A scan started: nothing is "tuned by hand" any more.
+        if (scanning) Interlocked.Exchange(ref Radios[radio].ManualMs, long.MinValue / 2);
+    }
+
+    /// <summary>Whether the radio's scanner runs: the server's own recent command, else Oxide's fresh word; null: not known.</summary>
+    private static bool? Scanning(int radio)
+    {
+        long now = Environment.TickCount64;
+        if (radio < CmdScan.Length && now - Interlocked.Read(ref CmdScanAt[radio]) < CmdTrustMs) return CmdScan[radio];
+        var r = Radios[radio];
+        return r.Online && now - Interlocked.Read(ref r.ReadAt) < ReadFreshMs ? r.Scanning : null;
+    }
+
+    // The poll's last read, or a read now when that one is old (no viewer: the poll stopped) - so a command never
+    // goes on a stale mode, channel or mute (3.12, test: /api/bw could have sent "M <old mode>").
+    private static RadioView Fresh(int radio)
+    {
+        var r = Radios[radio];
+        long now = Environment.TickCount64;
+        if (!r.Online || now - Interlocked.Read(ref r.ReadAt) >= ReadFreshMs) Update(radio, now);
+        return r;
+    }
+
+    // ---- the panel's buttons, quicker (3.12, user: "guziki trochę zamulają, next i previous bardziej responsywne"):
+    // Oxide answers a rigctld connection on its own tick, ~50 ms each, and a press used to ask the radio's frequency,
+    // channel and whether it scans first, each on a connection of its own (three or four, 150-200 ms before anything
+    // happened). Now on what the server knows (Scanning, the poll's read every ~60-100 ms): one connection. ----
+
+    /// <summary>START / STOP / NEXT / toggle straight to the radio's rigctld (on the radio's own thread, OnRadio).
+    /// START and STOP always go: Oxide does nothing with a start of a running scanner or a stop of a stopped one, and
+    /// skipping them on a stale "scanning" lost the press (3.12, test). The toggle and NEXT go by Scanning; not known
+    /// there, or this Oxide can't take it: the old way (PressScan, which asks and may press its window's buttons).</summary>
+    private static void ScanCommand(int radio, byte cmd)
+    {
+        var rig = Rigs[radio];
+        bool? on = Scanning(radio) ?? rig.ReadScanning();
+        string? what = cmd switch
+        {
+            Proto.ScanCmdStart => "MEM",
+            Proto.ScanCmdStop => "STOP",
+            OxideUi.ScanToggle => on is bool t ? (t ? "STOP" : "MEM") : null,
+            // A stopped scanner is started and moved on at once (as PressByRig does it).
+            Proto.ScanCmdNext => on is bool n ? (n ? "NEXT" : "MEM+NEXT") : null,
+            _ => null,
+        };
+        bool sent = what is not null && what.Split('+').All(rig.TryScan);
+        Console.WriteLine($"[skaner] radio {radio}, komenda {cmd}: skaner {(on is bool b ? (b ? "chodzi" : "stoi") : "?")}, rigctld g {what ?? "?"}{(sent ? "" : " NIE PRZESZLO")}");
+        if (sent) Commanded(radio, what != "STOP");
+        else UiWork.Writer.TryWrite(() => PressScan(radio, cmd));
+    }
+
+    // The channel a step went to and when: a second press before the poll has read it steps on from there.
+    private static readonly int[] StepMem = new int[TciPorts.Length];
+    private static readonly long[] StepAt = new long[TciPorts.Length];
+    private const int StepFreshMs = 800;
+
+    /// <summary>The previous / next channel of the radio's scan list (the lupa's arrows, the cards' NEXT on a stopped
+    /// scan): a recall, which ends a running scan in Oxide. On the radio's own thread (OnRadio), one at a time.</summary>
+    private static void StepChannel(int radio, int by)
+    {
+        if (radio >= StepMem.Length) return;
+        var rig = Rigs[radio];
+        var r = Fresh(radio);
+        long now = Environment.TickCount64;
+        int mem = now - StepAt[radio] < StepFreshMs ? StepMem[radio] : r.Memory;
+        // Past the channels taken out of the scan, as the scan itself goes (3.12, test: the arrows and NEXT stopped on
+        // them). The dial keeps every channel (DialBridge).
+        var skip = SkipSet(radio);
+        int id = Config.MemoryFrom(radio, mem, r.Hz, by);
+        for (int tries = 0; id > 0 && skip.Contains(id) && tries < 1000; tries++)
+            id = Config.MemoryFrom(radio, id, 0, by);
+        if (id <= 0 || skip.Contains(id)) return;
+        ByHand(radio);
+        rig.Recall(id);
+        Commanded(radio, false);
+        StepMem[radio] = id;
+        StepAt[radio] = Environment.TickCount64;
+    }
+
+    private static void NextChannel(int radio)
+    {
+        bool? scanning = Scanning(radio) ?? Rigs[radio].ReadScanning();
+        // Running, or an Oxide that can't say: its own NEXT (the next channel, and the scan goes on).
+        if (scanning != false)
+        {
+            ScanCommand(radio, Proto.ScanCmdNext);
+            return;
+        }
+        StepChannel(radio, 1);
+        Console.WriteLine($"[skaner] radio {radio}: NEXT przy zatrzymanym skanie = nastepny kanal, bez skanowania");
     }
 
     private static void PressScan(int radio, byte cmd)
@@ -489,6 +741,17 @@ internal static class ScannerWeb
     }
 
     /// <summary>Whether memory <paramref name="id"/> is on this radio's skip list, as Oxide last saved it.</summary>
+    private static HashSet<int> SkipSet(int radio)
+    {
+        try
+        {
+            var scanner = Json(Path.Combine(radio == 0 ? OxideConfigDir : Path.Combine(OxideConfigDir, $"radio-{radio}"), "scanner.json"));
+            return scanner["skip"] is JsonArray skip
+                ? skip.Where(n => n is not null).Select(n => n!.GetValue<int>()).ToHashSet() : [];
+        }
+        catch (Exception e) when (e is IOException or System.Text.Json.JsonException or InvalidOperationException or FormatException) { return []; }
+    }
+
     private static bool Skipped(int radio, int id)
     {
         var scanner = Json(Path.Combine(radio == 0 ? OxideConfigDir : Path.Combine(OxideConfigDir, $"radio-{radio}"), "scanner.json"));
@@ -534,6 +797,28 @@ internal static class ScannerWeb
             _polling = true;
         }
         if (start) new Thread(PollLoop) { IsBackground = true, Name = "www-poll" }.Start();
+    }
+
+    /// <summary>A spectrum row: the page's 512 points to most viewers, the 1024 to those that asked (biny=1024).</summary>
+    private static void BroadcastSpectrum(string page, string fine)
+    {
+        byte[] forPage = Encoding.UTF8.GetBytes($"event: widmo\ndata: {page}\n\n");
+        byte[] forFine = Encoding.UTF8.GetBytes($"event: widmo\ndata: {fine}\n\n");
+        Viewer[] now;
+        lock (Viewers) now = Viewers.ToArray();
+        foreach (var v in now)
+        {
+            if (!v.Spectrum) continue;
+            try
+            {
+                lock (v) v.Client.GetStream().Write(v.Fine ? forFine : forPage);
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException or SocketException)
+            {
+                lock (Viewers) Viewers.Remove(v);
+                v.Client.Dispose();
+            }
+        }
     }
 
     private static void Broadcast(string kind, string json, bool spectrum)
@@ -646,9 +931,10 @@ internal static class ScannerWeb
     private static void Update(int i, long now)
     {
         var r = Radios[i];
-        if (!Rigs[i].TryReadAll(out long hz, out string mode, out int strength, out bool soundOff, out double volume, out int memory, out int bandwidth, out double? squelch))
+        if (!Rigs[i].TryReadAll(out long hz, out string mode, out int strength, out bool soundOff, out double volume, out int memory, out int bandwidth, out double? squelch, out bool? scanning))
         {
             r.Online = r.Held = r.Transmitting = r.Open = false;
+            r.Scanning = null;
             r.Hz = 0;
             return;
         }
@@ -660,11 +946,19 @@ internal static class ScannerWeb
         r.Mode = mode;
         r.Bandwidth = bandwidth;
         r.Squelch = squelch;
+        r.Scanning = scanning;
+        Interlocked.Exchange(ref r.ReadAt, now);
+        // Oxide now says what the server told it: its own word counts again (Scanning).
+        if (i < CmdScan.Length && scanning is bool said && said == CmdScan[i]) Interlocked.Exchange(ref CmdScanAt[i], long.MinValue / 2);
         if (hz != r.Hz)
         {
             r.Hz = hz;
             r.SinceMs = now;
             r.Held = r.Transmitting = false;
+            // Put there by hand: standing still at once (3.12: the panel's lupa read SKAN for every move of
+            // its red line and hid its channel arrows). The level is read from HoldMs on, as after a scan's stop.
+            // Not while the scanner runs: a scan started within the window moves on by itself (3.12, test).
+            r.Manual = now - Interlocked.Read(ref r.ManualMs) < ManualHoldMs && Scanning(i) != true;
         }
         if (!r.Held && now - r.SinceMs >= HoldMs) r.Held = true;
         r.Open = r.Held && r.Dbm >= Config.SquelchDbm(i, mode);
@@ -683,10 +977,18 @@ internal static class ScannerWeb
     private static string StateJson(long stamp)
     {
         var radios = new JsonArray();
-        foreach (var r in Radios)
+        for (int i = 0; i < Radios.Length; i++)
+        {
+            var r = Radios[i];
+            bool? scanning = Scanning(i);
             radios.Add(new JsonObject
             {
-                ["stan"] = !r.Online ? "off" : r.Transmitting ? "tx" : r.Held ? "stop" : "skan",
+                // A stopped scanner never reads "skan" (3.12, test: ~400 ms after a STOP, or after a missed read).
+                ["stan"] = !r.Online ? "off" : r.Transmitting ? "tx" : r.Held || r.Manual || scanning == false ? "stop" : "skan",
+                ["trzymaj"] = r.Held || r.Manual || scanning == false,   // "tx" says only that someone is on air: is the scan held there or running (3.12)
+                // The scanner's own state (3.12, the panel's START green / STOP red): "stan" only reads the frequency,
+                // so a scan waiting on a busy channel looked stopped there. As the server knows it best (Scanning).
+                ["skanuje"] = scanning,
                 ["hz"] = r.Hz,
                 ["tryb"] = r.Mode,
                 ["dbm"] = r.Dbm,
@@ -696,9 +998,10 @@ internal static class ScannerWeb
                 ["bw"] = r.Bandwidth,
                 ["sql"] = r.Squelch,
             });
+        }
         return new JsonObject
         {
-            ["oxide"] = OxideUi.IsRunning(),
+            ["oxide"] = OxideRunning(),
             ["karta"] = _cardMuted,
             ["cichy"] = _oxideMuted,
             ["ekran"] = PanelIp() is null ? null : _panelScanner ? "skaner" : "lustro",
@@ -890,6 +1193,17 @@ internal static class ScannerWeb
                     while (!got.EndOfMessage && length < buffer.Length);
 
                     if (got.MessageType == WebSocketMessageType.Close) break;
+                    // CENTER from the panel's lupa (AskCenter): the IQ centre onto the tuned frequency, if still fresh.
+                    // Only a radio's own feed (the buffers' feeds are 2 and 3, on their own ports).
+                    if (radio < CenterAsk.Length && port == TciPorts[radio])
+                    {
+                        long ask = Interlocked.Exchange(ref CenterAsk[radio], 0);
+                        if (ask > 0 && Environment.TickCount64 - Interlocked.Read(ref CenterAskAt[radio]) < CenterAskMs)
+                        {
+                            Say(ws, $"dds:0,{ask};", stop);
+                            Console.WriteLine($"[skaner] radio {radio}: srodek odbiornika na {ask} Hz (CENTER w lupie)");
+                        }
+                    }
                     if (got.MessageType == WebSocketMessageType.Text)
                     {
                         foreach (var line in Encoding.ASCII.GetString(buffer, 0, length).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -918,8 +1232,19 @@ internal static class ScannerWeb
                     if (words[6] != 0) continue;
                     var samples = MemoryMarshal.Cast<byte, float>(buffer.AsSpan(SpectrumFrame.HeaderBytes, length - SpectrumFrame.HeaderBytes));
                     int count = Math.Min((int)words[5], samples.Length);
-                    if (spectrum.Add(samples[..count]) is { } frame)
-                        Broadcast("widmo", $"{{\"r\":{radio},\"c\":{center},\"v\":{vfo},\"s\":{words[1]},\"d\":\"{Convert.ToBase64String(frame)}\"}}", true);
+                    if (spectrum.Add(samples[..count], words[1]) is { } frames)
+                        foreach (var (frame, mean) in frames)
+                        {
+                            // 1024 points for the panel (biny=1024, Oxide's own resolution here) with the averaged
+                            // row for its spectrum line ("a"); every second pair joined (the stronger) for the
+                            // page's 512, as before.
+                            var page = new byte[frame.Length / 2];
+                            for (int i = 0; i < page.Length; i++) page[i] = Math.Max(frame[2 * i], frame[2 * i + 1]);
+                            uint span = words[1];
+                            string head = $"{{\"r\":{radio},\"c\":{center},\"v\":{vfo},\"s\":{span},\"d\":\"";
+                            BroadcastSpectrum($"{head}{Convert.ToBase64String(page)}\"}}",
+                                              $"{head}{Convert.ToBase64String(frame)}\",\"a\":\"{Convert.ToBase64String(mean)}\"}}");
+                        }
                 }
             }
             catch (Exception e) when (e is WebSocketException or OperationCanceledException or IOException or HttpRequestException or ObjectDisposedException) { }
@@ -934,23 +1259,37 @@ internal static class ScannerWeb
     }
 
     /// <summary>
-    /// Averages a few transforms into one row for the page. The rest of each frame's samples are
-    /// passed over, so the work stays the same at any sample rate. One byte a bin, 0 to 255
-    /// for <see cref="FloorDb"/> to 0 dB of full scale.
+    /// The strongest of two transforms per bin into one row for the page and the panel (held peaks, as
+    /// Oxide draws its rows; until 3.12 their average, which drew the noise smoother and darker than
+    /// Oxide's - user: "nie umiem ustawić takiego samego widoku jak w Oxide"), a row every
+    /// <see cref="RowSeconds"/> of signal (about 15 a second at any sample rate; the samples between
+    /// rows are passed over, so the work stays the same at any rate). One byte a bin, 0 to 255 for
+    /// <see cref="FloorDb"/> to 0 dB of full scale. Until 2.12 it was up to four transforms and a row
+    /// at most every 100 ms of wall clock - Oxide's I/Q comes in lumps, so the rows came 100-480 ms
+    /// apart and the panel's waterfall scrolled in jerks (user: "lekko przycina").
     /// </summary>
     private sealed class SpectrumFrame
     {
         public const int HeaderBytes = 64;
-        private const int Size = 2048, Bins = 512, MaxPerFrame = 4, FrameMs = 100;
+        private const int Size = 2048, Bins = 1024, PerRow = 2;   // 512 until 3.12 (1024 = 61 Hz, as Oxide's 4096 at 250 kS/s)
+        private const double RowSeconds = 0.066;
         private const double FloorDb = -150;
+        private long _skip;
+
+        // 3.12 (user: the spectrum line on the panel "chujnia", a comb next to Oxide's): a transform every Hop
+        // samples (75 % overlap, as Oxide keeps its analyser running) and, besides the waterfall's held peaks of
+        // the two non-overlapping ones (as until now - its colours are calibrated on them), the MEAN of all eight
+        // for the spectrum line, which Oxide draws from an averaged power too (its avg_power).
+        private const int Hop = Size / 4, FftsPerRow = PerRow * Size / Hop;
+        private readonly Complex[] _ring = new Complex[Size];
+        private readonly double[] _sum = new double[Size];
+        private int _ringPos, _ringFill, _sinceHop, _ffts;
 
         private readonly Complex[] _in = new Complex[Size];
         private readonly Complex[] _twiddle = new Complex[Size / 2];
         private readonly double[] _window = new double[Size];
         private readonly double[] _power = new double[Size];
         private readonly double _scale;
-        private int _fill, _done;
-        private long _frameAt = Environment.TickCount64;
 
         public SpectrumFrame()
         {
@@ -967,37 +1306,88 @@ internal static class ScannerWeb
         /// <summary>The old window's samples say nothing about the new one.</summary>
         public void Reset()
         {
-            _fill = _done = 0;
+            _skip = 0;
+            _ringPos = _ringFill = _sinceHop = _ffts = 0;
             Array.Clear(_power);
+            Array.Clear(_sum);
         }
 
-        /// <summary>Interleaved I and Q. Returns a finished row when one is due.</summary>
-        public byte[]? Add(ReadOnlySpan<float> iq)
+        /// <summary>
+        /// Interleaved I and Q at rate samples a second. Returns the rows finished in it, if any: the waterfall's
+        /// (held peaks) and the spectrum line's (the mean).
+        /// </summary>
+        public List<(byte[] Peak, byte[] Mean)>? Add(ReadOnlySpan<float> iq, uint rate)
         {
-            for (int i = 0; i + 1 < iq.Length && _done < MaxPerFrame; i += 2)
+            List<(byte[], byte[])>? rows = null;
+            for (int i = 0; i + 1 < iq.Length; i += 2)
             {
-                _in[_fill] = new Complex(iq[i] * _window[_fill], iq[i + 1] * _window[_fill]);
-                if (++_fill < Size) continue;
-                _fill = 0;
+                if (_skip > 0) { _skip--; continue; }
+                _ring[_ringPos] = new Complex(iq[i], iq[i + 1]);
+                _ringPos = (_ringPos + 1) % Size;
+                if (_ringFill < Size)
+                {
+                    if (++_ringFill < Size) continue;
+                    _sinceHop = Hop - 1;   // the first whole window: a transform now
+                }
+                if (++_sinceHop < Hop) continue;
+                _sinceHop = 0;
+                for (int k = 0; k < Size; k++)
+                {
+                    var c = _ring[(_ringPos + k) % Size];
+                    _in[k] = new Complex(c.Real * _window[k], c.Imaginary * _window[k]);
+                }
                 Transform();
-                for (int k = 0; k < Size; k++) _power[k] += _in[k].Real * _in[k].Real + _in[k].Imaginary * _in[k].Imaginary;
-                _done++;
+                bool held = _ffts % (Size / Hop) == 0;   // the two non-overlapping ones: the waterfall's peaks
+                for (int k = 0; k < Size; k++)
+                {
+                    double p = _in[k].Real * _in[k].Real + _in[k].Imaginary * _in[k].Imaginary;
+                    _sum[k] += p;
+                    if (held) _power[k] = Math.Max(_power[k], p);
+                }
+                if (++_ffts < FftsPerRow) continue;
+                (rows ??= new()).Add(MakeRow());
+                long gap = Math.Max(0, (long)(rate * RowSeconds) - (long)PerRow * Size);
+                // A real gap (a faster stream): the next row's first transform on fresh samples only - its ring would
+                // join samples from before the gap to new ones (3.12, review) -, at the same pace (the ring's refill
+                // takes Size - Hop samples more than a hop). A few samples (~30 at 62.5 kS/s): the ring goes on.
+                if (gap >= Size - Hop) { _skip = gap - (Size - Hop); _ringFill = 0; }
+                else _skip = gap;
             }
-            if (_done == 0 || Environment.TickCount64 - _frameAt < FrameMs) return null;
+            return rows;
+        }
 
+        private (byte[] Peak, byte[] Mean) MakeRow()
+        {
+            for (int k = 0; k < Size; k++) _sum[k] /= _ffts;
+            var peak = Pack(_power);
+            var mean = Pack(_sum);
+            Array.Clear(_power);
+            Array.Clear(_sum);
+            _ffts = 0;
+            return (peak, mean);
+        }
+
+        // A row of power per natural bin into Bins bytes (the strongest of each group), the middle in the middle.
+        private byte[] Pack(double[] power)
+        {
             var row = new byte[Bins];
             int per = Size / Bins;
+            // The receiver's LO leaking in at DC - the middle, where Oxide's TCI centres the I/Q on the tuned
+            // frequency - as Oxide hides it in its own spectrum ("DC spike suppression": the bins around DC read
+            // as their neighbours' average): +-3 bins here (its +-2 at half our resolution, the spike is a
+            // little wider). 3.12, user: "na 70cm pojawia się pasek którego nie ma w Oxide".
+            double near = 0;
+            for (int d = 5; d <= 10; d++) near += power[d] + power[Size - d];
+            near /= 12;
+            for (int d = -3; d <= 3; d++) power[(d + Size) % Size] = near;
             for (int b = 0; b < Bins; b++)
             {
                 double peak = 0;
                 // Negative frequencies first, so the centre of the window is the middle of the row.
-                for (int k = 0; k < per; k++) peak = Math.Max(peak, _power[(b * per + k + Size / 2) % Size]);
-                double db = 10 * Math.Log10(peak * _scale / _done + 1e-20);
+                for (int k = 0; k < per; k++) peak = Math.Max(peak, power[(b * per + k + Size / 2) % Size]);
+                double db = 10 * Math.Log10(peak * _scale + 1e-20);
                 row[b] = (byte)Math.Clamp((db - FloorDb) * 255 / -FloorDb, 0, 255);
             }
-            Array.Clear(_power);
-            _done = 0;
-            _frameAt = Environment.TickCount64;
             return row;
         }
 

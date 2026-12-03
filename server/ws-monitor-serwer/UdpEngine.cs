@@ -31,13 +31,19 @@ internal sealed class UdpEngine
     private const int TileCount = Proto.TilesX * Proto.TilesY;      // 300
     private const int TileWords = (TileCount + 63) / 64;            // 5 x 64 bits
 
-    // The device keeps 16 datagram slots (DG_SLOTS in the firmware); staying a few short of
-    // that leaves room for the ones already in flight when the device's queue fills.
-    private const int MaxCwnd = 12;   // 20-28 lost 9-10% on the S3 (27.11), 12 lost 0.3%
+    // The device keeps 32 datagram slots (DG_SLOTS in the firmware, 16 before 03.12); staying
+    // short of that leaves room for the ones already in flight when the device's queue fills.
+    // 20-28 lost 9-10% on the S3 on 27.11, but that was before udpRxTask went to priority 19.
+    public const int DefaultMaxCwnd = 16;   // 12 until 03.12
+    /// <summary>The window's ceiling; changeable while running only for measuring (7804 POST /api/diag okno=N).</summary>
+    public static volatile int MaxCwnd = DefaultMaxCwnd;
     private const double InitialCwnd = 12;
     private const long KeepaliveUs = 500_000;
     private const long HoldUs = 300_000;        // see Pump: how long the first datagram waits for the device's opening acknowledgement
-    private const long MinSpacingUs = 1000;      // the device's UDP receive queue; 400-500 lost 10% on the S3 (27.11)
+    // The device's UDP receive queue; 400-500 lost 10% on the S3 (27.11, before udpRxTask went to
+    // priority 19). Changeable while running only for measuring (7804 POST /api/diag odstep=us).
+    public const int DefaultSpacingUs = 800;   // 1000 until 03.12 (A/B: 700 = +29 % while backlogged, loss ~1 -> ~2 %)
+    public static volatile int SpacingUs = DefaultSpacingUs;
     private const double MinRate = 150_000, MaxRate = 3_000_000, InitialRate = 1_000_000;  // bytes/s (700 kB/s was the CYD's 320x240 ceiling)
     private const double Burst = 6_000;                              // bytes the token bucket may bank
 
@@ -112,8 +118,18 @@ internal sealed class UdpEngine
     public byte PanelFree = 16;
     public long PanelDrops;
     public long SrttUs => _srtt;
-    public double Cwnd => _cwnd;
+    public double Cwnd => Math.Min(_cwnd, MaxCwnd);
     public double RateBytesPerSec => _rate;
+
+    // Diagnostics (03.12, window 12 vs 16): how fast the queue drains while there is a backlog -
+    // the link's own capacity, whatever the desktop shows - and how much of the time there was one.
+    // Each second's figures; time between two pumps counts as busy when the first left a backlog.
+    private long _busyUs, _busyBytes, _busyDgs, _busyMarkAt, _busyMarkUs, _busyMarkBytes, _busyMarkDgs, _lastPumpUs;
+    private bool _wasBusy;
+    public double BusyKBs { get; private set; }
+    public double BusyShare { get; private set; }
+    /// <summary>Bytes in an average datagram of the last second (how full the packing gets them).</summary>
+    public double AvgDgBytes { get; private set; }
 
     private int Window => Math.Min((int)_cwnd, PanelFree < 3 && AckCount > 0 ? 4 : MaxCwnd);
 
@@ -160,37 +176,84 @@ internal sealed class UdpEngine
         return n;
     }
 
+    /// <summary>
+    /// Packs the strips into as few datagrams as fit (first fit, largest first) instead of in screen
+    /// order; changeable while running only for measuring (7804 POST /api/diag pakuj=0|1).
+    /// </summary>
+    // 3.12: in screen order a strip that did not fit the rest of a datagram opened the next one, and
+    // datagrams went out ~950 B full of 1391 - with at most one datagram a millisecond (SpacingUs) that
+    // fill is the mirror's throughput. Order inside a frame does not matter: every strip is absolute
+    // pixels for its own tiles, no tile is in two strips of a frame, and the panel takes a tile only
+    // from a datagram newer than the one it last drew it from.
+    public static volatile bool Packing = true;
+
+    private const int DgRoom = Proto.DgMaxBytes - Proto.DgHeaderBytes;
+    private readonly int[] _pkNeed = new int[TileCount], _pkOrder = new int[TileCount], _pkNext = new int[TileCount];
+    private readonly int[] _binFree = new int[TileCount], _binRects = new int[TileCount], _binHead = new int[TileCount], _pkBin = new int[TileCount];
+
     /// <summary>Packs one encoded frame into datagrams and queues them; <see cref="Pump"/> sends them.</summary>
     public void Submit(ReadOnlySpan<byte> payload, IReadOnlyList<StripRef> strips, bool repaint)
     {
         lock (_lock)
         {
-            for (int i = 0; i < strips.Count; i++)
+            int n = strips.Count;
+            for (int i = 0; i < n; i++)
+                if (Proto.DgRectHeaderBytes + strips[i].Length > DgRoom)
+                    throw new InvalidOperationException($"pasek {strips[i].Length} B nie miesci sie w datagramie (SplitLimit?)");
+
+            if (!Packing || n < 3 || n > TileCount)
             {
-                var s = strips[i];
-                int need = Proto.DgRectHeaderBytes + s.Length;
-                if (need > Proto.DgMaxBytes - Proto.DgHeaderBytes)
-                    throw new InvalidOperationException($"pasek {s.Length} B nie miesci sie w datagramie (SplitLimit?)");
-
-                if (_bBuf is not null && (_bN + need > Proto.DgMaxBytes || _bRects == 255))
-                    Flush(frameEnd: false, repaint);
-                if (_bBuf is null) Begin();
-
-                var b = _bBuf!.AsSpan(_bN);
-                b[0] = (byte)s.Tx; b[1] = (byte)s.Ty; b[2] = (byte)s.Tw; b[3] = s.Mode;
-                BinaryPrimitives.WriteUInt16LittleEndian(b.Slice(4, 2), (ushort)s.Length);
-                payload.Slice(s.Offset, s.Length).CopyTo(b.Slice(Proto.DgRectHeaderBytes));
-                _bN += need;
-                _bRects++;
-
-                // This datagram is now the last carrier of every tile the strip covers.
-                for (int k = 0; k < s.Tw; k++)
+                for (int i = 0; i < n; i++)
                 {
-                    int t = s.Ty * Proto.TilesX + s.Tx + k;
-                    _bTiles[t >> 6] |= 1UL << (t & 63);
+                    int need = Proto.DgRectHeaderBytes + strips[i].Length;
+                    if (_bBuf is not null && (_bN + need > Proto.DgMaxBytes || _bRects == 255))
+                        Flush(frameEnd: false, repaint);
+                    if (_bBuf is null) Begin();
+                    Append(payload, strips[i]);
                 }
+                Flush(frameEnd: true, repaint);
+                return;
             }
-            Flush(frameEnd: true, repaint);
+
+            // First fit decreasing: each strip, largest first, into the first datagram with room.
+            if (_bBuf is not null) Flush(frameEnd: false, repaint);
+            for (int i = 0; i < n; i++) { _pkNeed[i] = -(Proto.DgRectHeaderBytes + strips[i].Length); _pkOrder[i] = i; }
+            Array.Sort(_pkNeed, _pkOrder, 0, n);   // most negative = largest first
+            int bins = 0;
+            for (int k = 0; k < n; k++)
+            {
+                int i = _pkOrder[k], need = -_pkNeed[k], b = 0;
+                while (b < bins && (_binFree[b] < need || _binRects[b] == 255)) b++;
+                if (b == bins) { _binFree[b] = DgRoom; _binRects[b] = 0; _binHead[b] = -1; bins++; }
+                _binFree[b] -= need;
+                _binRects[b]++;
+                _pkBin[i] = b;
+            }
+            // Each datagram's strips in screen order (a list per datagram, built back to front).
+            for (int i = n - 1; i >= 0; i--) { int b = _pkBin[i]; _pkNext[i] = _binHead[b]; _binHead[b] = i; }
+            for (int b = 0; b < bins; b++)
+            {
+                Begin();
+                for (int i = _binHead[b]; i >= 0; i = _pkNext[i]) Append(payload, strips[i]);
+                Flush(frameEnd: b == bins - 1, repaint);
+            }
+        }
+    }
+
+    private void Append(ReadOnlySpan<byte> payload, in StripRef s)
+    {
+        var b = _bBuf!.AsSpan(_bN);
+        b[0] = (byte)s.Tx; b[1] = (byte)s.Ty; b[2] = (byte)s.Tw; b[3] = s.Mode;
+        BinaryPrimitives.WriteUInt16LittleEndian(b.Slice(4, 2), (ushort)s.Length);
+        payload.Slice(s.Offset, s.Length).CopyTo(b.Slice(Proto.DgRectHeaderBytes));
+        _bN += Proto.DgRectHeaderBytes + s.Length;
+        _bRects++;
+
+        // This datagram is now the last carrier of every tile the strip covers.
+        for (int k = 0; k < s.Tw; k++)
+        {
+            int t = s.Ty * Proto.TilesX + s.Tx + k;
+            _bTiles[t >> 6] |= 1UL << (t & 63);
         }
     }
 
@@ -263,6 +326,17 @@ internal sealed class UdpEngine
     {
         lock (_lock)
         {
+            if (_wasBusy) _busyUs += nowUs - _lastPumpUs;
+            _lastPumpUs = nowUs;
+            if (nowUs - _busyMarkAt >= 1_000_000)
+            {
+                long us = _busyUs - _busyMarkUs;
+                if (us >= 50_000) BusyKBs = (_busyBytes - _busyMarkBytes) * 1e6 / us / 1024;
+                BusyShare = _busyMarkAt == 0 ? 0 : (double)us / (nowUs - _busyMarkAt);
+                if (_busyDgs > _busyMarkDgs) AvgDgBytes = (double)(_busyBytes - _busyMarkBytes) / (_busyDgs - _busyMarkDgs);
+                _busyMarkAt = nowUs; _busyMarkUs = _busyUs; _busyMarkBytes = _busyBytes; _busyMarkDgs = _busyDgs;
+            }
+
             // Token bucket.
             _tokens = Math.Min(Burst, _tokens + (nowUs - _lastRefillUs) * _rate / 1e6);
             _lastRefillUs = nowUs;
@@ -323,11 +397,13 @@ internal sealed class UdpEngine
                 if (!film) _inflight++;
                 SentDatagrams++;
                 SentBytes += len;
+                _busyBytes += len;
+                _busyDgs++;
                 if (_silenceFromUs < 0) _silenceFromUs = nowUs;
                 _sink.Send(buf.AsSpan(0, len));
                 ArrayPool<byte>.Shared.Return(buf);
                 _lastSendUs = nowUs;
-                _nextSendUs = nowUs + MinSpacingUs;
+                _nextSendUs = nowUs + SpacingUs;
             }
 
             // Nothing to say for a while: an empty datagram keeps the device's picture of
@@ -335,7 +411,8 @@ internal sealed class UdpEngine
             // by the timer instead of waiting for the next frame.
             if (_queue.Count == 0 && _filmQueue.Count == 0 && nowUs - _lastSendUs >= KeepaliveUs && _inflight < limit + 2)
                 SendEmpty(nowUs);
-            return _queue.Count + _filmQueue.Count > 0;
+            _wasBusy = _queue.Count + _filmQueue.Count > 0;
+            return _wasBusy;
         }
     }
 

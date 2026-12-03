@@ -20,8 +20,9 @@ autora. Pełny opis techniczny: [docs/WAVESHARE-MONITOR.md](docs/WAVESHARE-MONIT
   <img src="docs/images/scanner.png" width="49%" alt="Ekran skanera na panelu: radia 2 m i 70 cm skanują, z widmem i wodospadem">
 </p>
 <p align="center"><sub>Z lewej: lustro — SDR Oxide na monitorze komputera, tak jak pokazuje go panel pod swoim paskiem.
-Z prawej: ekran skanera na panelu — oba radia skanują, z widmem, wodospadem i przyciskami. Każdy obraz panelu w tym
-README to jego własny zrzut (<code>/api/screen.bmp</code>).</sub></p>
+Z prawej: ekran skanera na panelu — oba radia z widmem, wodospadem i przyciskami, tu zatrzymane na kanałach
+amatorskich (STOP na czerwono; gdy skan idzie, START jest zielony). Każdy obraz panelu w tym README to jego własny
+zrzut (<code>/api/screen.bmp</code>).</sub></p>
 
 ## Co potrafi
 
@@ -30,7 +31,7 @@ README to jego własny zrzut (<code>/api/screen.bmp</code>).</sub></p>
 | **Lustro** | pulpit Windows na panelu przez WiFi: 1920×1080 uśrednione do 800×448 na karcie graficznej; przybliżanie dwoma palcami czyta pulpit w pełnej rozdzielczości, więc tekst robi się ostrzejszy, a nie bardziej rozmyty; lupa 1:1 wokół kursora |
 | **Prawdziwy dotyk** | jeden palec to dotyk w Windows (stuknięcie = klik, przytrzymanie = prawy klik, przeciąganie); albo **tryb gładzika** jak w laptopie |
 | **Tryb FILM** | sam znajduje okno z filmem i wysyła je jako pasy JPEG, które panel dekoduje na obu rdzeniach: ok. 30 kl./s na połowie ekranu, bez rwania obrazu (trzy bufory ekranu) |
-| **Skaner** | SDR Oxide: oba radia z widmem i wodospadem, START / STOP / NEXT / MUTE, bufor I/Q z kolorowym paskiem czasu i listą transmisji; dymek z kanałem przy każdej transmisji, na każdym ekranie oprócz ustawień |
+| **Skaner** | SDR Oxide: oba radia z widmem i wodospadem w palecie samego SDR Oxide, START / STOP / NEXT / MUTE według prawdziwego stanu skanera SDR Oxide, linia emisji cyfrowej (grupa DMR, D-Star) z dekodera SDR Oxide; podwójne stuknięcie otwiera **lupę** — jedno radio na cały ekran (wodospad, widmo albo oba), pasek poziomów, suwak BW, CENTER i częstotliwość palcem; bufor I/Q z kolorowym paskiem czasu i listą transmisji; dymek z kanałem przy każdej transmisji, na każdym ekranie oprócz ustawień |
 | **Prąd** | gniazdka Tuya odczytywane w sieci domowej co 5 s (chmura Tuya tylko jako zapas): W, A, V, kWh i koszt dziś i w miesiącu, wykresy 24 h i 30 dni, włączanie i wyłączanie |
 | **Kamera** | kamera Tuya przez RTSP bez loginu; obrót, noktowizja, prywatność i pozostałe przełączniki |
 | **Pogoda** | strony pogodowe stacji [BresserWX](https://github.com/SP9TKN/bresser-weather-receiver) w sieci domowej |
@@ -41,6 +42,15 @@ README to jego własny zrzut (<code>/api/screen.bmp</code>).</sub></p>
 
 Ikony na pasku u góry przełączają ekrany: lustro, skaner, pogoda, prąd, kamera i ustawienia; dalej wyciszenie
 wszystkiego, lupa, tryb jasny / ciemny i wygaszenie ekranu.
+
+<p align="center"><img src="docs/images/lupa.png" width="80%" alt="Lupa: radio 70 cm na cały ekran, widmo nad wodospadem, z prawej pasek poziomów"></p>
+<p align="center"><sub><b>Lupa</b> — jedno radio na cały ekran, tu 70 cm w trakcie odbioru na 438,3625 MHz. Pasek: stan
+(stuknięcie = start / stop skanu), poziom, częstotliwość między strzałkami kanałów, suwak BW, CENTER i przełącznik
+2 m / 70 cm. Czerwona linia to częstotliwość strojenia: przytrzymana pół sekundy robi się złota i idzie za palcem
+(albo przytrzymaj gdziekolwiek, a przyjdzie pod palec); radio przestraja się, gdy palec się podniesie. Linie
+przerywane to krawędzie filtra (przy SSB po jednej stronie). Z prawej: podłoga i górny kolor wodospadu, jak w SDR# —
+panel przemalowuje wodospad, który trzyma, więc zmianę widać od razu; pod nimi paleta i WODOSPAD / WIDMO / OBA. Dwa
+palce przybliżają do 10×.</sub></p>
 
 | | |
 |---|---|
@@ -123,6 +133,17 @@ podziału. Panel ma teraz **trzy bufory ekranu** (3 × 768 KB PSRAM): klatka fil
 nie pokazuje, a panel przełącza się na niego przy następnym odświeżeniu, gdy są już wszystkie pasy. Zmierzono: film
 w oknie 24 pełne klatki/s, lustro 31/s, 0 rozdartych klatek.
 
+### Wodospady i widmo rysuje panel
+
+Wodospady skanera szły kiedyś kafelkami jak wszystko inne. Teraz panel sam trzyma każdy wodospad jako kody dB, bajt
+na piksel, z tablicą kolorów od serwera: nowy wiersz to bajt na kolumnę, a przesunięcie podłogi albo górnego koloru
+wysyła tylko nową tablicę — panel przemalowuje od razu cały wodospad, który ma. Linia widma to około kilobajta (jej
+wiersz w każdej kolumnie, wiersze siatki, krawędzie filtra i częstotliwość strojenia jako znaczniki) zamiast ~500 KB/s
+kafelków, a panel przerysowuje tylko to, co się ruszyło: przesunięty znacznik dostaje stare i nowe kolumny
+przerysowane w całości za jednym razem, więc linia nigdy nie stoi w połowie w starym miejscu. Gdy dwa palce
+przybliżają lupę, panel rozciąga to, co trzyma, i trzyma na bieżąco lupę obu radiów, więc lupa otwiera się z jego
+własnej pamięci.
+
 ### arduino-esp32 3.3.8, nie nowszy
 
 Zbudowany rdzeniem **3.3.11** obraz co jakiś czas **skacze**; z **3.3.8** nie. `scripts\build-firmware.ps1` używa
@@ -162,6 +183,16 @@ więc nic nie ginie.
 Pierwszy palec trafia do Windows dopiero po 90 ms albo gdy się poruszy, więc pierwszy palec gestu dwoma palcami
 niczego nie klika. Przy przybliżeniu widok **płynnie dogania** kursor (stała czasowa 0,25 s, najwyżej 600 px panelu
 na sekundę), zamiast skakać razem z nim.
+
+| Na skanerze | |
+|---|---|
+| podwójne stuknięcie w wodospad radia | lupa tego radia (lupa na pasku u góry: lupa 2 m); podwójne stuknięcie w lupie wraca |
+| w lupie: przytrzymanie czerwonej linii 0,5 s | robi się złota i idzie za palcem; radio przestraja się po podniesieniu palca (podniesiony tam, gdzie dotknął: nic się nie zmienia) |
+| w lupie: przytrzymanie gdziekolwiek 0,5 s | linia przychodzi pod palec, dalej jak wyżej |
+| w lupie: dwa palce | przybliżenie do 10× i przesuwanie po paśmie |
+| strzałki na pasku lupy | poprzedni / następny kanał, z pominięciem wyłączonych ze skanu |
+| stan na pasku lupy | start albo stop skanu |
+| CENTER | okno wokół częstotliwości strojenia — po przesunięciu linii palcem nic samo się nie przestawia |
 
 ## Uruchomienie ze źródeł
 
@@ -266,6 +297,7 @@ skalowanie, tryb dwóch palców i WiFi do panelu.
 | `http://<IP panelu>/api/state` | stan panelu w JSON: połączenie, dotyk, zoom, UDP, dekodery filmu, skoki LCD, RAM |
 | `http://<IP panelu>/api/screen.bmp` | to, co jest teraz na panelu (BMP 800×480) — z niego są wszystkie zrzuty w tym README |
 | `%LOCALAPPDATA%\ws-monitor-serwer\log.txt` | log serwera; `gauge.txt` to bieżąca linia (kl./s, kB/s, straty UDP, film) |
+| `http://<IP serwera>:7804/api/diag/lupa0` (`lupa1`) | lupa jednego radia tak, jak serwer narysowałby ją teraz (PNG) |
 | `ws-monitor-serwer --selftest 30` | kodek na własnym pulpicie, sprawdzany niezależnym dekoderem |
 | `ws-monitor-serwer --udpsim 8` | kanał UDP ze stratami na wirtualnym zegarze |
 | `py -3 tools\fake_panel.py --save test.png` | łączy się jak panel (gdy prawdziwy jest wyłączony) i zapisuje, co by pokazał |

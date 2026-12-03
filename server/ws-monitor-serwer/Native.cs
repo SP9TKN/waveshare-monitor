@@ -357,6 +357,9 @@ internal static partial class Native
     [DllImport("user32.dll")]
     public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
     public const uint GA_ROOT = 2;
 
     [DllImport("user32.dll")]

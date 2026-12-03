@@ -141,6 +141,43 @@ internal sealed class TileEncoder
     /// 50x25 tiles, and the panel's decoders - 100% - could no longer keep up).
     /// </summary>
     public Func<int, int, nint>? WindowAt { get; set; }
+
+    /// <summary>
+    /// Set by the session: true for a top-level window that never goes as film - SDR Oxide's
+    /// (2.12, user: "oxide to nie film, nie zamieniaj go na jpg"). Its waterfall changes every frame
+    /// like a film, but around it are numbers, scales and fine lines, and as JPEG all of that went
+    /// soft. Its tiles stay lossless, whatever the rate. Only the view's own zoom or pan
+    /// (<see cref="ForceFilm"/>, a second or so) still sends the whole picture as film.
+    /// </summary>
+    public Func<nint, bool>? NoFilmWindow { get; set; }
+    private readonly bool[] _noFilm = new bool[Proto.TilesX * Proto.TilesY];
+    private int _noFilmRow = -1;
+
+    /// <summary>
+    /// Which tiles show a <see cref="NoFilmWindow"/>: one row of tiles a frame (the whole picture
+    /// in about half a second), all of them the first time.
+    /// </summary>
+    private void RefreshNoFilm()
+    {
+        if (WindowAt is null || NoFilmWindow is null) return;
+        int from = _noFilmRow < 0 ? 0 : _noFilmRow, to = _noFilmRow < 0 ? Proto.TilesY : _noFilmRow + 1;
+        for (int ty = from; ty < to; ty++)
+            for (int tx = 0; tx < Proto.TilesX; tx++)
+            {
+                nint w = WindowAt(tx, ty);
+                _noFilm[ty * Proto.TilesX + tx] = w != 0 && NoFilmWindow(w);
+            }
+        _noFilmRow = (to) % Proto.TilesY;
+    }
+
+    /// <summary>Most of the tiles ax..bx, ay..by show a <see cref="NoFilmWindow"/>.</summary>
+    private bool MostlyNoFilm(int ax, int ay, int bx, int by)
+    {
+        int n = 0, k = 0;
+        for (int ty = ay; ty <= by; ty++)
+            for (int tx = ax; tx <= bx; tx++) { n++; if (_noFilm[ty * Proto.TilesX + tx]) k++; }
+        return k * 10 >= n * 6;
+    }
     private readonly int[] _winStamp = new int[Proto.TilesX * Proto.TilesY];
     private readonly bool[] _winSame = new bool[Proto.TilesX * Proto.TilesY];
     private int _winPass;
@@ -305,7 +342,7 @@ internal sealed class TileEncoder
                     int u = ny * Proto.TilesX + nx;
                     if (_ffSeen[u] || !_movedNow[u]) continue;
                     _ffSeen[u] = true;
-                    if (!SameWindow(u)) continue;
+                    if (!SameWindow(u) || _noFilm[u]) continue;
                     _ffStack[sp++] = u;
                 }
         }
@@ -313,6 +350,7 @@ internal sealed class TileEncoder
         // few seconds beside an editor, each flip a full film frame and a hiccup on the panel).
         bool Foreign(int ax, int ay, int bx, int by)
         {
+            if (MostlyNoFilm(ax, ay, bx, by)) return true;
             if (WindowAt is null || _winFilm == 0) return false;
             int n = 0, k = 0;
             for (int ty = ay; ty <= by; ty++)
@@ -363,7 +401,8 @@ internal sealed class TileEncoder
                 }
             return k * 10 >= n * 6;
         }
-        bool Gone(int ax, int ay, int bx, int by) => Still(ax, ay, bx, by) || Foreign(ax, ay, bx, by);
+        // An edge over Oxide goes back to the tiles at once (NoFilmWindow).
+        bool Gone(int ax, int ay, int bx, int by) => MostlyNoFilm(ax, ay, bx, by) || Still(ax, ay, bx, by) || Foreign(ax, ay, bx, by);
         (int, int, int, int) to;
         if (x0 < _core.X0 && Gone(x0, y0, x0, y1)) to = (x0 + 1, y0, x1, y1);
         else if (x1 > _core.X1 && Gone(x1, y0, x1, y1)) to = (x0, y0, x1 - 1, y1);
@@ -412,6 +451,7 @@ internal sealed class TileEncoder
             FilmMoved = FilmFull = false;
             return;
         }
+        RefreshNoFilm();
         int x0 = Proto.TilesX, y0 = Proto.TilesY, x1 = -1, y1 = -1, n = 0, nIn = 0;
         bool movedIn = false;
         for (int t = 0; t < _fhist.Length; t++)
@@ -426,7 +466,8 @@ internal sealed class TileEncoder
             // A film changes nearly every captured frame; a terminal or a log window streaming
             // text next to it changes often, but not that often.
             // Six changes in the last ~0.27 s: 8 captures at 30 a second, 16 at 60.
-            bool filmy = BitOperations.PopCount((uint)(_fhist[t] & (K == 2 ? 0xFFFF : 0xFF))) >= 6;
+            // Oxide's tiles never count (NoFilmWindow): no film starts from its waterfall.
+            bool filmy = !_noFilm[t] && BitOperations.PopCount((uint)(_fhist[t] & (K == 2 ? 0xFFFF : 0xFF))) >= 6;
             _filmy[t] = filmy;
             if (!filmy) continue;
             n++;
@@ -561,6 +602,10 @@ internal sealed class TileEncoder
             _videoVotes = 0;
         }
     }
+
+    /// <summary>JPEG strips allowed at all (3.12: not on the panel's own screens - their text and thin lines, the lupa's
+    /// gold tick, came out blurred; only the mirror and the camera move like video).</summary>
+    public bool LossyAllowed { get; set; } = true;
 
     /// <summary>Lossy coder for photographic strips; null keeps everything lossless.</summary>
     public JpegEncoder? Jpeg { get; set; }
@@ -722,7 +767,7 @@ internal sealed class TileEncoder
                 // into pieces too narrow for JPEG, and sent them raw — measured
                 // as 17-45% raw strips and the frame rate swinging 7-25 fps,
                 // against 27-28 fps with this simpler rule.
-                _motion[tx] = _videoMode && changed;
+                _motion[tx] = _videoMode && changed && LossyAllowed;
             }
 
             // Runs of dirty tiles, broken wherever the motion mode changes, so
