@@ -23,7 +23,7 @@ $zipPath = Join-Path $Dest ("ws-monitor-serwer-kopia-{0}.zip" -f (Get-Date -Form
 # Relative paths (with a trailing backslash for folders) left out of the project.
 $skipDirs = @('server\ws-monitor-serwer\bin\', 'server\ws-monitor-serwer\obj\', 'firmware\build\',
               'tools\ffmpeg\', 'tools\ffmpeg-pobrane\')
-$dataFiles = @('settings.json', 'tuya-energia.json', 'tuya-historia.json', 'tuya-stan.json')
+$dataFiles = @('settings.json', 'tuya-energia.json', 'tuya-historia.json', 'tuya-wilgotnosc.json', 'tuya-stan.json', 'tuya-plan.json', 'pogoda-historia.json')
 
 function Add-File($zip, [string]$file, [string]$entry) {
     # Opened with sharing: the server and the poller may be writing these files.

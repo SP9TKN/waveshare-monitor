@@ -13,6 +13,7 @@ namespace CydMonitor;
 ///    the connected panel's session exactly as a finger on the screen would (so the screen, the
 ///    picture and settings.json follow);
 ///  - per Tuya plug its place on the power screen (0 = hidden) with where it is read from;
+///  - per metering plug what it is plugged into, the wall or another plug (4.12: the sums count it once);
 ///  - "Szukaj nowych urządzeń": the account's device list fetched from the Tuya cloud again
 ///    (tuya\urzadzenia.py - devices paired in the Tuya app, with their keys) and tuya\poller.py
 ///    started anew to read them; it finds them on the home network by itself.
@@ -31,7 +32,14 @@ internal static class SettingsWeb
     private static volatile string _result = "";
     private static readonly HashSet<string> CameraCategories = new() { "cdsxj", "sp", "wf_sp" };
 
-    public static void Start() => new Thread(AcceptLoop) { IsBackground = true, Name = "www-ustawienia" }.Start();
+    private static Options? _opt;
+    private static volatile string _feedResult = "";
+
+    public static void Start(Options opt)
+    {
+        _opt = opt;
+        new Thread(AcceptLoop) { IsBackground = true, Name = "www-ustawienia" }.Start();
+    }
 
     public static void PanelUp(DeviceSession s) { lock (Lock) _session = s; }
 
@@ -157,6 +165,20 @@ internal static class SettingsWeb
                     case ("GET", "/api/diag/lupa1"):
                         Respond(ns, 200, "image/png", ScannerScreen.PreviewPng(path[^1] - '0'));
                         break;
+                    // The weather templates for the server's own photos (4.12, WeatherHistory): the Heltec's pages, and its
+                    // data with the charts' gaps filled from the server's memory.
+                    case ("GET", "/tpldata"):
+                        if (WeatherHistory.Tpldata() is { } td) Respond(ns, 200, "application/json; charset=utf-8", td);
+                        else Respond(ns, 502, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Heltec nie odpowiada"));
+                        break;
+                    case ("GET", "/gallery1" or "/gallery2" or "/gallery3" or "/gallery4"):
+                        if (WeatherHistory.Page(path[^1] - '0') is { } page) Respond(ns, 200, "text/html; charset=utf-8", page);
+                        else Respond(ns, 502, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("Heltec nie odpowiada"));
+                        break;
+                    case ("POST", "/api/zasilanie"):
+                        SetFeed(form.GetValueOrDefault("id") ?? "", form.GetValueOrDefault("z") ?? "");
+                        Respond(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(StateJson()));
+                        break;
                     case ("POST", "/api/szukaj"):
                         if (!_searching)
                         {
@@ -189,7 +211,7 @@ internal static class SettingsWeb
 
     private static void Respond(Stream s, int code, string type, byte[] body)
     {
-        string reason = code switch { 200 => "OK", 204 => "No Content", 404 => "Not Found", _ => "OK" };
+        string reason = code switch { 200 => "OK", 204 => "No Content", 404 => "Not Found", 502 => "Bad Gateway", _ => "OK" };
         string head = $"HTTP/1.1 {code} {reason}\r\nContent-Type: {type}\r\nContent-Length: {body.Length}\r\n" +
                       "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
                       "Access-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
@@ -234,13 +256,56 @@ internal static class SettingsWeb
                 rowsJson.Add(o);
             }
         }
+        // Which plug each metering plug is plugged into (none = the wall): works with the panel off too.
+        var feeds = new JsonArray();
+        foreach (var (id, name) in PowerScreen.Meters)
+            feeds.Add(new JsonObject { ["id"] = id, ["name"] = name, ["z"] = PowerScreen.Parents.GetValueOrDefault(id, "") });
         return new JsonObject
         {
             ["panel"] = s is not null,
             ["szukam"] = _searching,
             ["wynik"] = _result,
             ["rows"] = rowsJson,
+            ["zasilanie"] = feeds,
+            ["zwynik"] = _feedResult,
         }.ToJsonString();
+    }
+
+    /// <summary>
+    /// A plug plugged into another (parent) or into the wall (""): kept in the options, the power
+    /// screen's sums count it once (4.12). Refused: an unknown plug, itself, a loop.
+    /// </summary>
+    private static void SetFeed(string id, string parent)
+    {
+        var opt = _opt;
+        if (opt is null) return;
+        PowerScreen.Load();   // the plugs known even if nothing has read them since the server started
+        var meters = PowerScreen.Meters.ToDictionary(m => m.Id, m => m.Name);
+        if (!meters.TryGetValue(id, out var name) || (parent.Length > 0 && !meters.ContainsKey(parent)) || parent == id)
+        {
+            _feedResult = "nie: nieznane gniazdko";
+            return;
+        }
+        var map = new Dictionary<string, string>(PowerScreen.Parents);
+        if (parent.Length == 0) map.Remove(id);
+        else
+        {
+            // A loop (A in B, B in A) would leave both out of the sums.
+            var seen = new HashSet<string> { id };
+            for (string? up = parent; up is not null; up = map.GetValueOrDefault(up))
+                if (!seen.Add(up))
+                {
+                    _feedResult = $"nie: {meters[parent]} jest już wpięte (pośrednio) w {name} - to byłaby pętla";
+                    return;
+                }
+            map[id] = parent;
+        }
+        // A new dictionary, not the old one changed: a save on the panel's thread may be writing the old one.
+        opt.PlugParents = map;
+        opt.Save();
+        PowerScreen.Parents = new Dictionary<string, string>(map);
+        _feedResult = parent.Length == 0 ? $"{name}: ze ściany" : $"{name}: wpięte w {meters[parent]} - sumy liczą je raz";
+        Console.WriteLine($"\n  [www] zasilanie: {name} -> {(parent.Length == 0 ? "sciana" : meters[parent])}");
     }
 
     // ---------------------------------------------------------------- new devices
@@ -334,11 +399,32 @@ button{background:#f5c518;color:#111;font-weight:600;border:0;margin-top:4px} bu
     '<h2>Urządzenia Tuya (ekran Prąd)</h2>' +
     '<div class=note>Miejsce kafelka: 1 = lewy górny róg, 4 = prawy górny, 5 = lewy dolny, dalsze niżej (ekran się przewija). „ukryte” = nie ma go na ekranie.</div>' +
     '<div id=srv-plugs></div>' +
+    '<h2>Zasilanie (sumy na ekranie Prąd)</h2>' +
+    '<div class=note>Gniazdko wpięte w inne gniazdko pomiarowe jest już w jego odczycie: sumy W, A, kWh i zł liczą je tylko raz (osobno tylko wtedy, gdy tamto jest offline). Kafelki dalej pokazują każde gniazdko osobno.</div>' +
+    '<div id=srv-zas></div><div class=note id=srv-zwynik></div>' +
     '<div class=row><button id=srv-szukaj>Szukaj nowych urządzeń</button><div class=note id=srv-wynik></div>' +
     '<div class=note>Nowe gniazdko najpierw dodaj w aplikacji Tuya (tam łączy się z WiFi), potem kliknij tutaj: serwer pobierze jego klucz z chmury, a program sam znajdzie je w sieci domowej.</div></div>';
   const $ = id => document.getElementById(id);
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  let shape = '', byI = {};
+  let shape = '', zshape = '', byI = {};
+  function feeds(j) {
+    const z = j.zasilanie || [];
+    const s = z.map(p => p.id + '/' + p.name).join('|');
+    if (s !== zshape) {
+      zshape = s;
+      $('srv-zas').innerHTML = z.map(p =>
+        `<div class=row><label>${esc(p.name)}</label><select data-z="${esc(p.id)}"><option value="">ze ściany</option>` +
+        z.filter(q => q.id !== p.id).map(q => `<option value="${esc(q.id)}">wpięte w: ${esc(q.name)}</option>`).join('') +
+        '</select></div>').join('');
+      root.querySelectorAll('[data-z]').forEach(el =>
+        el.addEventListener('change', () => call('/api/zasilanie', { id: el.dataset.z, z: el.value })));
+    }
+    root.querySelectorAll('[data-z]').forEach(el => {
+      const p = z.find(q => q.id === el.dataset.z);
+      if (p && document.activeElement !== el) el.value = p.z || '';
+    });
+    $('srv-zwynik').textContent = j.zwynik || '';
+  }
   function where(p) {
     if (!p) return '';
     const from = p.online === false ? 'offline' : p.src === 'lan' ? 'sieć domowa, co 5 s' : p.src === 'chmura' ? 'chmura, co 3 min' : '…';
@@ -379,6 +465,7 @@ button{background:#f5c518;color:#111;font-weight:600;border:0;margin-top:4px} bu
     b.disabled = !!j.szukam;
     b.textContent = j.szukam ? 'Szukam…' : 'Szukaj nowych urządzeń';
     $('srv-wynik').textContent = j.wynik || '';
+    feeds(j);
   }
   async function call(path, body) {
     try {

@@ -308,7 +308,7 @@ backlight, scaling, two-finger mode and Wi-Fi to the panel.
 ## At the author's station
 
 The project was made for one station (SP9TKN), so a few defaults come from its home network: the camera at
-`192.168.0.46`, the weather pages at `http://192.168.0.24/gallery`, the panel at `192.168.0.234` in the measuring
+`192.168.0.46`, the weather pages at `http://192.168.0.25/gallery`, the panel at `192.168.0.234` in the measuring
 tools. The scanner screen, the dial bridge and the SDR Oxide window watchdog assume SDR Oxide is installed; without the
 devices their screens simply stay empty.
 

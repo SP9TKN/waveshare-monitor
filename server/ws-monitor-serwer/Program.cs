@@ -159,6 +159,9 @@ internal sealed class Options
     public List<string> HiddenPlugs { get; set; } = new();
     /// <summary>The power screen's tiles in this order (plug ids; 1 = top left, 5 = bottom left), chosen in the settings.</summary>
     public List<string> PlugOrder { get; set; } = new();
+    /// <summary>Plugs plugged in behind another (plug id -> the plug it hangs on; 4.12): the power screen's sums
+    /// count them once. Set on the settings web page.</summary>
+    public Dictionary<string, string> PlugParents { get; set; } = new();
     public int    Brightness  { get; set; } = 255;
     public int    CursorSize  { get; set; } = 20;
     /// <summary>
@@ -429,7 +432,11 @@ internal static class Program
             Console.WriteLine("uslugi wspolne: wylaczone - robi je serwer CYD (wlaczenie: --uslugi)");
         }
         // The panel's settings and its Tuya devices for a browser (the panel's own page shows them).
-        SettingsWeb.Start();
+        PowerScreen.Parents = new Dictionary<string, string>(opt.PlugParents);
+        SettingsWeb.Start(opt);
+        // The weather templates' photos kept fresh from now on, so the weather screen opens on current ones (4.12).
+        WeatherHistory.Start();
+        WeatherPages.Start();
         // The Tuya plugs are read whether a panel is connected or not (28.11, user): the energy
         // counted per day and month must not stop while the panel is off. A panel session asks too;
         // KeepRunning checks at most every 30 s and the program runs one copy only.

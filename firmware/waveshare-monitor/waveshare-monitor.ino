@@ -150,10 +150,13 @@ static void wfNote(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
   g_wf[k] = { x, y, w, h, now };
 }
 static void specInvalidate();
+// wfForget's count (any task): the scanner's overlay goes with the rectangles (ovCheck, the net task, 4.12).
+static volatile uint32_t g_ovForget = 0;
 // Every panel-drawn rectangle forgotten: the tiles paint there again (a new layout, screen or session).
 static void wfForget() {
   for (int i = 0; i < WF_SLOTS; i++) g_wf[i].lastMs = 0;
   specInvalidate();
+  g_ovForget = g_ovForget + 1;
 }
 // A waterfall at (x, y) is being drawn (a row came less than 3 s ago).
 static bool wfLive(uint16_t x, uint16_t y) {
@@ -370,7 +373,7 @@ static void sendHello() {
   // The server sends FILM datagrams only to a panel that keeps their own tables.
   if (g_filmReady) linkSendOpt(OPT_FILM, 1);
   // Coded waterfalls (3.12): a new floor or contrast is a colour table, not the picture again.
-  linkSendOpt(OPT_WFCODES, 5);   // 2: also MSG_WFVIEW / MSG_WFRESET; 3: also stores (tag in x, store-only rows); 4: MSG_SPECLINE; 5: dashed marks
+  linkSendOpt(OPT_WFCODES, 6);   // 2: also MSG_WFVIEW / MSG_WFRESET; 3: also stores (tag in x, store-only rows); 4: MSG_SPECLINE; 5: dashed marks; 6: MSG_OVERLAY
   if (g_scanMode && g_scanAuto) g_scanToggle = true;
   else if (g_scanMode) linkSendOpt(OPT_SCANNER, 1);
 }
@@ -597,6 +600,140 @@ static void fbHome() {
   g_fbHomeHold = false;
 }
 
+// ---------------------------------------------------------------- the scanner cards' bubbles (4.12)
+//
+// (user: "w panelu skanera daj dymki z prawej jak na mirrorze") On the scanner's cards the spectrum lines and the
+// waterfalls are drawn here and keep the server's tiles out, so a bubble at the top right - where the mirror has
+// it - comes as an overlay (MSG_OVERLAY): its picture, kept on top while the waterfall moves on underneath. What
+// it hides is kept in g_ovUnder (the hidden rows move on there too), so the waterfall is whole again when it
+// goes. Only the rectangles drawn here take it: elsewhere the server's tiles carry the same bubble.
+// The net task only - every waterfall and spectrum line is drawn there; wfForget, from any task, only counts.
+#define OV_MAX_W 400
+#define OV_MAX_H 200
+#define OV_KEY   0x2108   // in the overlay's picture: not the bubble (its rounded corners, the gap between two)
+struct OvRect { int16_t x, y, w, h; };                  // canvas pixels as drawn (upside down: turned by the server)
+static OvRect    g_ov = { 0, 0, 0, 0 };                 // w 0: none
+static uint16_t* g_ovPix[2]   = { nullptr, nullptr };   // the picture, [g_ovCur] in force, the other for the next
+static uint16_t* g_ovUnder[2] = { nullptr, nullptr };   // what the panel would show there, the same way
+static uint8_t   g_ovCur = 0;
+static uint8_t*  g_ovRle = nullptr;                     // the message's runs as they came
+static uint32_t  g_ovRleCap = 0;
+static uint32_t  g_ovSeen = 0;                          // g_ovForget when last looked at
+
+// The rectangles were forgotten (a new screen, layout or session): the overlay with them - the tiles paint there.
+static inline void ovCheck() {
+  const uint32_t f = g_ovForget;
+  if (f != g_ovSeen) { g_ovSeen = f; g_ov.w = 0; }
+}
+
+// A row of the panel's own pixels into buffer fb at canvas (px, py), w long: where the overlay is, the row goes
+// under it (kept) and shows only beside the bubble. Under g_fbLock.
+static void ovRow(uint16_t* fb, int px, int py, int w, const uint16_t* src) {
+  uint16_t* d = fb + (uint32_t)(py + g_mirrorPhys) * LCD_W + px;
+  const OvRect& o = g_ov;
+  const int a = px > o.x ? px : o.x, b = px + w < o.x + o.w ? px + w : o.x + o.w;
+  if (!o.w || py < o.y || py >= o.y + o.h || a >= b) { memcpy(d, src, (size_t)w * 2); return; }
+  if (a > px) memcpy(d, src, (size_t)(a - px) * 2);
+  if (b < px + w) memcpy(d + (b - px), src + (b - px), (size_t)(px + w - b) * 2);
+  const int32_t base = (int32_t)(py - o.y) * o.w - o.x;   // + canvas x = the overlay's pixel
+  uint16_t* u = g_ovUnder[g_ovCur];
+  const uint16_t* p = g_ovPix[g_ovCur];
+  for (int x = a; x < b; x++) {
+    const uint16_t v = src[x - px], q = p[base + x];
+    u[base + x] = v;
+    d[x - px] = q == OV_KEY ? v : q;
+  }
+}
+
+// One pixel of a spectrum line at canvas (cx, cy) into buffer k, the same way (upside down: the other corner).
+static inline void specPut(int k, int cx, int cy, uint16_t v) {
+  if (g_rot180) { cx = WS_W - 1 - cx; cy = WS_H - 1 - cy; }
+  const OvRect& o = g_ov;
+  if (o.w && cx >= o.x && cx < o.x + o.w && cy >= o.y && cy < o.y + o.h) {
+    const int32_t i = (int32_t)(cy - o.y) * o.w + (cx - o.x);
+    g_ovUnder[g_ovCur][i] = v;
+    const uint16_t q = g_ovPix[g_ovCur][i];
+    if (q != OV_KEY) v = q;
+  }
+  s_fbs[k][(uint32_t)(cy + g_mirrorPhys) * LCD_W + cx] = v;
+}
+
+#define WF_SCROLL_CHUNK  8     // rows moved between two pauses (wfScrollIn)
+#define WF_SCROLL_GAP_US 100   // the pause, PSRAM left to the LCD
+
+// wfScrollIn where the overlay covers part of the rectangle - rows [ia, ib), columns [ja, jb) of it: what the bubble
+// hides moves on in g_ovUnder and its far row comes out past the bubble; the bubble stays. Under g_fbLock.
+static void ovScrollIn(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool fresh, const uint16_t* row,
+                       const uint8_t* bs, bool up, int ia, int ib, int ja, int jb) {
+  static uint16_t edge[OV_MAX_W];
+  const OvRect& o = g_ov;
+  uint16_t* U = g_ovUnder[g_ovCur];
+  const uint16_t* P = g_ovPix[g_ovCur];
+  const int n = jb - ja;
+  const size_t nb = (size_t)n * 2;
+  // The overlay's pixel of the rectangle's row r, column ja.
+  auto at = [&](int r) -> int32_t { return (int32_t)(y + r - o.y) * o.w + (x + ja - o.x); };
+  const uint16_t* fb0 = s_fbs[bs[0]] + (uint32_t)(y + g_mirrorPhys) * LCD_W + x;   // as it is, before the move
+  if (fresh) for (int r = ia; r < ib; r++) memset(U + at(r), 0, nb);
+  // The hidden part one row on; the row it gets from outside: the new one, or the screen's next to the bubble.
+  if (!up) {
+    memcpy(edge, U + at(ib - 1), nb);
+    for (int r = ib - 1; r > ia; r--) memcpy(U + at(r), U + at(r - 1), nb);
+    if (ia == 0) memcpy(U + at(0), row + ja, nb);
+    else if (fresh) memset(U + at(ia), 0, nb);
+    else memcpy(U + at(ia), fb0 + (uint32_t)(ia - 1) * LCD_W + ja, nb);
+  } else {
+    memcpy(edge, U + at(ia), nb);
+    for (int r = ia; r < ib - 1; r++) memcpy(U + at(r), U + at(r + 1), nb);
+    if (ib == h) memcpy(U + at(h - 1), row + ja, nb);
+    else if (fresh) memset(U + at(ib - 1), 0, nb);
+    else memcpy(U + at(ib - 1), fb0 + (uint32_t)ib * LCD_W + ja, nb);
+  }
+  for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) {
+    uint16_t* top = s_fbs[bs[k]] + (uint32_t)(y + g_mirrorPhys) * LCD_W + x;
+    if (fresh)
+      for (int r = 0; r < h; r++) memset(top + (uint32_t)r * LCD_W, 0, (size_t)w * 2);
+    // A row in the bubble's rows: beside it from s, in its columns the bubble or what it hides.
+    auto inside = [&](uint16_t* d, const uint16_t* s, int r) {
+      if (ja) memcpy(d, s, (size_t)ja * 2);
+      if (jb < w) memcpy(d + jb, s + jb, (size_t)(w - jb) * 2);
+      const uint16_t* u = U + at(r);
+      const uint16_t* p = P + at(r);
+      for (int c = 0; c < n; c++) d[ja + c] = p[c] == OV_KEY ? u[c] : p[c];
+    };
+    // The row the hidden part's far row moves into.
+    auto past = [&](uint16_t* d, const uint16_t* s) {
+      if (ja) memcpy(d, s, (size_t)ja * 2);
+      memcpy(d + ja, edge, nb);
+      if (jb < w) memcpy(d + jb, s + jb, (size_t)(w - jb) * 2);
+    };
+    if (!up) {
+      for (int r = h - 1; r > 0; r--) {
+        uint16_t* d = top + (uint32_t)r * LCD_W;
+        const uint16_t* s = d - LCD_W;
+        if (r >= ia && r < ib) inside(d, s, r);
+        else if (r == ib) past(d, s);
+        else memcpy(d, s, (size_t)w * 2);
+        if ((r % WF_SCROLL_CHUNK) == 0) delayMicroseconds(WF_SCROLL_GAP_US);
+      }
+      if (ia == 0) inside(top, row, 0);
+      else memcpy(top, row, (size_t)w * 2);
+    } else {
+      for (int r = 0; r < h - 1; r++) {
+        uint16_t* d = top + (uint32_t)r * LCD_W;
+        const uint16_t* s = d + LCD_W;
+        if (r >= ia && r < ib) inside(d, s, r);
+        else if (r == ia - 1) past(d, s);
+        else memcpy(d, s, (size_t)w * 2);
+        if ((r % WF_SCROLL_CHUNK) == WF_SCROLL_CHUNK - 1) delayMicroseconds(WF_SCROLL_GAP_US);
+      }
+      uint16_t* d = top + (uint32_t)(h - 1) * LCD_W;
+      if (ib == h) inside(d, row, h - 1);
+      else memcpy(d, row, (size_t)w * 2);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- coded waterfalls (3.12)
 //
 // The scanner's waterfalls kept here as one byte per pixel (a code: the signal in dB, from the server)
@@ -664,15 +801,12 @@ static void wcRedraw(const WfCodes& c) {
       wcRow(c, c.buf + (uint32_t)((c.top + r) % c.h) * c.w, rgb, up);
       const uint16_t dy = up ? c.h - 1 - r : r;
       for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++)
-        memcpy(s_fbs[bs[k]] + (uint32_t)(ry + dy + g_mirrorPhys) * LCD_W + rx, rgb, (size_t)c.w * 2);
+        ovRow(s_fbs[bs[k]], rx, ry + dy, c.w, rgb);   // under the scanner's bubble, if one is there (4.12)
     }
     fbUntracked();
     xSemaphoreGive(g_fbLock);
   }
 }
-
-#define WF_SCROLL_CHUNK  8     // rows moved between two pauses (wfScrollIn)
-#define WF_SCROLL_GAP_US 100   // the pause, PSRAM left to the LCD
 
 // A new top row of the waterfall (x, y, w, h) in frame-buffer pixels: the rectangle one row down (up,
 // upside down), the row in; cleared first when asked or when it was not being drawn (MSG_WFLINE's rules).
@@ -685,11 +819,22 @@ static void wfScrollIn(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool clea
     y = WS_H - y - h;
     for (int i = 0, j = w - 1; i < j; i++, j--) { uint16_t t = row[i]; row[i] = row[j]; row[j] = t; }
   }
+  // The scanner's bubble over part of the rectangle (4.12): rows [ia, ib), columns [ja, jb) of it.
+  const OvRect o = g_ov;
+  const int ia = o.y > (int)y ? o.y - y : 0, ib = o.y + o.h < (int)(y + h) ? o.y + o.h - y : h;
+  const int ja = o.x > (int)x ? o.x - x : 0, jb = o.x + o.w < (int)(x + w) ? o.x + o.w - x : w;
   xSemaphoreTake(g_fbLock, portMAX_DELAY);
   uint8_t bs[2] = { s_fbShown, s_fbAsked };
   // The first row after a pause: from now on the tiles stay out of the rectangle, so whatever
   // the screen had there before (27.11: the desktop) is cleared first.
   bool fresh = clearFirst || !wfLive(x, y);
+  if (o.w && ia < ib && ja < jb) {
+    ovScrollIn(x, y, w, h, fresh, row, bs, up, ia, ib, ja, jb);
+    fbUntracked();
+    xSemaphoreGive(g_fbLock);
+    wfNote(x, y, w, h);
+    return;
+  }
   for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) {
     uint16_t* top = s_fbs[bs[k]] + (uint32_t)(y + g_mirrorPhys) * LCD_W + x;
     if (fresh)
@@ -751,11 +896,7 @@ static SpecLine* specSlot(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
   return s;
 }
 
-// Frame-buffer pixel of canvas point (cx, cy) in buffer k (upside down: the other corner).
-static inline uint16_t* specFb(int k, int cx, int cy) {
-  if (g_rot180) { cx = WS_W - 1 - cx; cy = WS_H - 1 - cy; }
-  return s_fbs[k] + (uint32_t)(cy + g_mirrorPhys) * LCD_W + cx;
-}
+// (A pixel of the line goes to the frame buffer through specPut, above: under the scanner's bubble, if one is there.)
 
 // The upright mark over column i at row r, if any (it is drawn over the line). A mark whose width has bit 7
 // set is dashed (3.12, user: "linie BW przerywane", OPT_WFCODES 5): SPEC_DASH rows drawn, as many left out.
@@ -800,7 +941,7 @@ static void specDraw(SpecLine& s, const uint16_t* ly, bool full) {
       for (uint16_t r = r0; r < s.h && r < r0 + 16; r++)
         for (uint16_t i = 0; i < s.w; i++) {
           if (!specMark(s, i, r, markPx, px)) px = (r >= s.lo[i] && r <= s.hi[i]) ? linePx : g_specRowBg[r];
-          for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+          for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) specPut(bs[k], s.x + i, s.y + r, px);
         }
       fbUntracked();
       xSemaphoreGive(g_fbLock);
@@ -819,12 +960,12 @@ static void specDraw(SpecLine& s, const uint16_t* ly, bool full) {
     for (int16_t r = oa; r <= ob; r++)
       if (r < a || r > b) {
         px = specMark(s, i, (uint16_t)r, markPx, mark) ? mark : g_specRowBg[r];
-        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) specPut(bs[k], s.x + i, s.y + r, px);
       }
     for (int16_t r = a; r <= b; r++)
       if (r < oa || r > ob) {
         px = specMark(s, i, (uint16_t)r, markPx, mark) ? mark : linePx;
-        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) specPut(bs[k], s.x + i, s.y + r, px);
       }
     s.lo[i] = a;
     s.hi[i] = b;
@@ -852,7 +993,7 @@ static void specMarkCols(SpecLine& s, const uint16_t* oldX, const uint8_t* oldW,
         for (uint16_t r = 0; r < s.h; r++) {
           uint16_t px;
           if (!specMark(s, i, r, markPx, px)) px = (r >= s.lo[i] && r <= s.hi[i]) ? linePx : g_specRowBg[r];
-          for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) *specFb(bs[k], s.x + i, s.y + r) = px;
+          for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) specPut(bs[k], s.x + i, s.y + r, px);
         }
     }
   }
@@ -980,9 +1121,103 @@ static bool handleFrame() {
   return true;
 }
 
+// The overlay's buffers, made the first time (PSRAM: 4 x 160 KB).
+static bool ovAlloc() {
+  if (g_ovPix[0]) return true;
+  const size_t n = (size_t)OV_MAX_W * OV_MAX_H * 2;
+  for (int i = 0; i < 2; i++) {
+    g_ovPix[i]   = (uint16_t*)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    g_ovUnder[i] = (uint16_t*)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  if (g_ovPix[0] && g_ovPix[1] && g_ovUnder[0] && g_ovUnder[1]) return true;
+  for (int i = 0; i < 2; i++) {
+    heap_caps_free(g_ovPix[i]);
+    heap_caps_free(g_ovUnder[i]);
+    g_ovPix[i] = g_ovUnder[i] = nullptr;
+  }
+  return false;
+}
+
+// A new overlay (w 0: none) from the len bytes of runs in g_ovRle. It is unpacked into the spare buffers, what it
+// will hide taken from the old one's copy where that was, else from the screen; then the screen goes from the old
+// to the new in one pass - the bubble's pixel, else what is under it -, so nothing blinks. The same picture in the
+// same place (the server sends it again now and then): nothing to do.
+static void ovSet(int16_t x, int16_t y, uint16_t w, uint16_t h, uint32_t len) {
+  if (w && !ovAlloc()) w = 0;
+  const OvRect o = g_ov;
+  const uint8_t nc = g_ovCur ^ 1;
+  uint16_t* np = g_ovPix[nc];
+  if (w) {
+    const uint32_t total = (uint32_t)w * h;
+    uint32_t i = 0, p = 0;
+    while (p + 2 <= len && i < total) {
+      const uint16_t c = rdU16(g_ovRle + p);
+      p += 2;
+      uint32_t n = c & 0x7FFF;
+      uint16_t v = OV_KEY;
+      if (!(c & 0x8000)) {
+        if (p + 2 > len) break;
+        v = rdU16(g_ovRle + p);
+        p += 2;
+      }
+      if (n > total - i) n = total - i;
+      for (uint32_t j = 0; j < n; j++) np[i++] = v;
+    }
+    if (i != total) w = 0;   // a broken picture: none rather than part of one
+  }
+  if (!w && !o.w) return;
+  if (w && o.w && o.x == x && o.y == y && o.w == (int16_t)w && o.h == (int16_t)h &&
+      memcmp(np, g_ovPix[g_ovCur], (size_t)w * h * 2) == 0) return;
+  uint16_t* nu = g_ovUnder[nc];
+  const uint16_t* ou = g_ovUnder[g_ovCur];
+  auto inOld = [&](int gx, int gy) { return o.w && gx >= o.x && gx < o.x + o.w && gy >= o.y && gy < o.y + o.h; };
+  xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  uint8_t bs[2] = { s_fbShown, s_fbAsked };
+  for (int r = 0; r < (int)h && w; r++) {
+    const int gy = y + r;
+    const uint16_t* f = s_fbs[bs[0]] + (uint32_t)(gy + g_mirrorPhys) * LCD_W;
+    for (int c = 0; c < (int)w; c++) {
+      const int gx = x + c;
+      nu[r * w + c] = inOld(gx, gy) ? ou[(gy - o.y) * o.w + gx - o.x] : f[gx];
+    }
+  }
+  // The old and the new rectangle together, where the panel draws itself (elsewhere: the tiles).
+  int ux0 = 10000, uy0 = 10000, ux1 = -1, uy1 = -1;
+  if (o.w) { ux0 = o.x; uy0 = o.y; ux1 = o.x + o.w; uy1 = o.y + o.h; }
+  if (w) {
+    if (x < ux0) ux0 = x;
+    if (y < uy0) uy0 = y;
+    if (x + (int)w > ux1) ux1 = x + w;
+    if (y + (int)h > uy1) uy1 = y + h;
+  }
+  const uint32_t now = millis();
+  for (int s = 0; s < WF_SLOTS; s++) {
+    const WfRect& R = g_wf[s];
+    if (!R.lastMs || now - R.lastMs >= 3000) continue;
+    const int x0 = R.x > ux0 ? R.x : ux0, x1 = R.x + R.w < ux1 ? R.x + R.w : ux1;
+    const int y0 = R.y > uy0 ? R.y : uy0, y1 = R.y + R.h < uy1 ? R.y + R.h : uy1;
+    for (int gy = y0; gy < y1; gy++)
+      for (int gx = x0; gx < x1; gx++) {
+        const bool inNew = w && gx >= x && gx < x + (int)w && gy >= y && gy < y + (int)h;
+        uint16_t v;
+        if (inNew) {
+          const int32_t i = (int32_t)(gy - y) * w + gx - x;
+          v = np[i] != OV_KEY ? np[i] : nu[i];
+        } else if (inOld(gx, gy)) v = ou[(gy - o.y) * o.w + gx - o.x];
+        else continue;
+        for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++) s_fbs[bs[k]][(uint32_t)(gy + g_mirrorPhys) * LCD_W + gx] = v;
+      }
+  }
+  fbUntracked();
+  g_ov = { x, y, (int16_t)w, (int16_t)h };
+  g_ovCur = nc;
+  xSemaphoreGive(g_fbLock);
+}
+
 static bool handleServerMessage() {
   uint8_t type;
   if (!readExact(&type, 1)) return false;
+  ovCheck();   // the overlay goes when the rectangles were forgotten (4.12)
   switch (type) {
     case MSG_FRAME:
       return handleFrame();
@@ -1187,7 +1422,7 @@ static bool handleServerMessage() {
         xSemaphoreTake(g_fbLock, portMAX_DELAY);
         uint8_t bs[2] = { s_fbShown, s_fbAsked };
         for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++)
-          memcpy(s_fbs[bs[k]] + (uint32_t)(ry + dy + g_mirrorPhys) * LCD_W + rx, irow, (size_t)w * 2);
+          ovRow(s_fbs[bs[k]], rx, ry + dy, w, irow);   // under the scanner's bubble, if one is there (4.12)
         xSemaphoreGive(g_fbLock);
       }
       if (show) {
@@ -1256,6 +1491,37 @@ static bool handleServerMessage() {
       // beside / above the lupa stayed wrong until then, and a second whole picture was sent for it).
       wfForget();
       return true;
+
+    case MSG_OVERLAY: {
+      // The scanner cards' bubbles over this panel's own spectrum lines and waterfalls (4.12): see ovSet.
+      uint8_t b[12];
+      if (!readExact(b, sizeof(b))) return false;
+      const uint16_t x = rdU16(b), y = rdU16(b + 2), w = rdU16(b + 4), h = rdU16(b + 6);
+      const uint32_t len = rdU32(b + 8);
+      if (w > OV_MAX_W || h > OV_MAX_H || (w && !h) || (uint32_t)x + w > WS_W || (uint32_t)y + h > WS_H ||
+          len > (uint32_t)OV_MAX_W * OV_MAX_H * 4) {
+        g_dropReason = DROP_BAD_STRIP;
+        return false;
+      }
+      if (len && g_ovRleCap < len) {
+        heap_caps_free(g_ovRle);
+        g_ovRle = (uint8_t*)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        g_ovRleCap = g_ovRle ? len : 0;
+      }
+      if (len && !g_ovRle) {   // no memory: read it past, no bubble here
+        uint8_t skip[256];
+        for (uint32_t left = len; left; ) {
+          const uint32_t k = left < sizeof(skip) ? left : sizeof(skip);
+          if (!readExact(skip, k)) return false;
+          left -= k;
+        }
+        return true;
+      }
+      if (len && !readExact(g_ovRle, len)) return false;
+      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      ovSet((int16_t)x, (int16_t)y, w, h, len);
+      return true;
+    }
 
     case MSG_WFVIEW: {
       // Two fingers zooming the lupa (3.12): its kept codes shown stretched at once, many times a second,

@@ -552,16 +552,21 @@ internal sealed class PanelScreens
 }
 
 /// <summary>
-/// The Heltec V3's weather templates (http://192.168.0.24/gallery1..4): pages that draw their
-/// picture in a canvas with JavaScript, served slowly (~15 s a page). A windowless Edge
-/// photographs the one on show in the background - at once when it has no photo, then every
-/// five minutes while it is on show - and the panel shows the last photo straight away.
+/// The Heltec V3's weather templates (http://192.168.0.25/gallery1..4): pages that draw their
+/// picture in a canvas with JavaScript, served slowly (~10 s a page). A windowless Edge
+/// photographs them in the background, always the whole set of four in a row (the one on show
+/// first): every 5 minutes while the weather screen is open, every 10 while it is not - from the
+/// server's start (4.12, user: "muszę zawsze czekać jak ją włączę?", and the charts as fresh on
+/// every template) - and the panel shows the last photos straight away.
 /// </summary>
 internal static class WeatherPages
 {
     public const int Count = 4;
-    private const string Url = "http://192.168.0.24/gallery";
-    private const int RefreshMs = 300_000;
+    // Through the server (4.12): the Heltec's pages with the charts' gaps filled from its memory (WeatherHistory).
+    private static readonly string Url = $"http://127.0.0.1:{SettingsWeb.Port}/gallery";
+    private const int RefreshMs = 300_000;      // the set again while the weather screen is open
+    private const int BackgroundMs = 600_000;   // and while it is not
+    private const int RetryMs = 120_000;        // after a template the Heltec did not give
 
     private static readonly string Dir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Options.DataFolder, "pogoda");
@@ -575,8 +580,11 @@ internal static class WeatherPages
 
     public static string PathOf(int i) => Path.Combine(Dir, $"pogoda{i + 1}.png");
 
-    private static bool Stale(int i) =>
-        !File.Exists(PathOf(i)) || (DateTime.UtcNow - File.GetLastWriteTimeUtc(PathOf(i))).TotalMilliseconds > RefreshMs;
+    private static double AgeMs(int i)
+    {
+        try { return File.Exists(PathOf(i)) ? (DateTime.UtcNow - File.GetLastWriteTimeUtc(PathOf(i))).TotalMilliseconds : double.MaxValue; }
+        catch (IOException) { return double.MaxValue; }
+    }
 
     /// <summary>When the template's picture was taken (local time), or null without one.</summary>
     public static DateTime? TakenAt(int i)
@@ -585,8 +593,8 @@ internal static class WeatherPages
         catch (IOException) { return null; }
     }
 
-    /// <summary>The picture is older than a refresh (it is being taken again while the screen shows it).</summary>
-    public static bool Old(int i) => TakenAt(i) is { } t && (DateTime.Now - t).TotalMilliseconds > RefreshMs + 60_000;
+    /// <summary>The picture is older than the background keeps it (the Heltec has not given a new one): said on it.</summary>
+    public static bool Old(int i) => TakenAt(i) is { } t && (DateTime.Now - t).TotalMilliseconds > BackgroundMs + RetryMs;
 
     /// <summary>The photo's time, to tell when it changed.</summary>
     public static long Stamp(int i)
@@ -616,33 +624,42 @@ internal static class WeatherPages
         {
             _want = i;
             _wantTick = Environment.TickCount64;
-            if (_thread is null)
-            {
-                _thread = new Thread(Run) { IsBackground = true, Name = "weather-pages", Priority = ThreadPriority.BelowNormal };
-                _thread.Start();
-            }
+            EnsureThread();
         }
+    }
+
+    /// <summary>From the server's start: the photos kept fresh whether the weather screen is open or not.</summary>
+    public static void Start() { lock (Lock) EnsureThread(); }
+
+    private static void EnsureThread()
+    {
+        if (_thread is not null) return;
+        _thread = new Thread(Run) { IsBackground = true, Name = "weather-pages", Priority = ThreadPriority.BelowNormal };
+        _thread.Start();
     }
 
     private static void Run()
     {
         Directory.CreateDirectory(Dir);
+        long retryAt = 0;
         while (true)
         {
             int i;
             bool shown;
-            lock (Lock) { i = _want; shown = Environment.TickCount64 - _wantTick < 10_000; }
-            if (i >= 0 && shown)
+            lock (Lock) { i = _want; shown = i >= 0 && Environment.TickCount64 - _wantTick < 10_000; }
+            double every = shown ? RefreshMs : BackgroundMs;
+            if (Environment.TickCount64 >= retryAt && Enumerable.Range(0, Count).Any(k => AgeMs(k) > every))
             {
-                // The one on show first, then the others (3.12, test: switching showed a picture up to 6 days old for
-                // 9-21 s until its refresh): while the weather screen is open every template is kept fresh.
-                if (Stale(i)) Shoot(i);
-                else
-                    for (int k = 1; k < Count; k++)
-                    {
-                        int o = (i + k) % Count;
-                        if (Stale(o)) { Shoot(o); break; }
-                    }
+                // The whole set, the one on show (or the last shown) first, so after switching the charts are as fresh
+                // as on the one before (4.12, user: "wszystkie świeże naraz"); one taken a moment ago (a set cut short
+                // by a template the Heltec did not give, started again) is kept.
+                int first = Math.Max(0, i);
+                for (int k = 0; k < Count; k++)
+                {
+                    int o = (first + k) % Count;
+                    if (AgeMs(o) <= 60_000) continue;
+                    if (!Shoot(o)) { retryAt = Environment.TickCount64 + RetryMs; break; }
+                }
             }
             Thread.Sleep(1000);
         }
@@ -655,10 +672,16 @@ internal static class WeatherPages
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
         }.FirstOrDefault(File.Exists);
 
-    private static void Shoot(int i)
+    /// <summary>The Heltec gives its data (taken into the charts' memory too): else no photo - Edge would take
+    /// its own error page over the last good one.</summary>
+    private static bool HeltecUp() => WeatherHistory.Read();
+
+    /// <summary>A template photographed; false when there was nothing to take (no Edge, the Heltec silent).</summary>
+    private static bool Shoot(int i)
     {
         string? edge = EdgePath();
-        if (edge is null) { Console.WriteLine("\n  [pogoda] brak Microsoft Edge - nie mam czym zrobic zdjecia szablonu"); Thread.Sleep(60_000); return; }
+        if (edge is null) { Console.WriteLine("\n  [pogoda] brak Microsoft Edge - nie mam czym zrobic zdjecia szablonu"); return false; }
+        if (!HeltecUp()) { Console.WriteLine($"\n  [pogoda] Heltec nie odpowiada - zostaje ostatnie zdjecie szablonu {i + 1}"); return false; }
         string tmp = Path.Combine(Dir, $"nowe{i + 1}.png");
         _busy = true;
         try
@@ -677,18 +700,31 @@ internal static class WeatherPages
             }) psi.ArgumentList.Add(a);
             var sw = Stopwatch.StartNew();
             using var p = Process.Start(psi);
-            if (p is null) return;
+            if (p is null) return false;
             if (!p.WaitForExit(90_000)) { try { p.Kill(true); } catch (InvalidOperationException) { } }
+            // Edge's first process can be gone a second before its screenshot is on disk (4.12: the photo came at
+            // 11:32:23, the check at :22 called it a failure): up to 5 s for the file to be there and stop growing.
+            long size = -1;
+            for (int w = 0; w < 25; w++)
+            {
+                long now = File.Exists(tmp) ? new FileInfo(tmp).Length : -1;
+                if (now > 1000 && now == size) break;
+                size = now;
+                Thread.Sleep(200);
+            }
             if (File.Exists(tmp) && new FileInfo(tmp).Length > 1000)
             {
                 File.Move(tmp, PathOf(i), overwrite: true);
                 Console.WriteLine($"\n  [pogoda] szablon {i + 1} odswiezony ({sw.Elapsed.TotalSeconds:F0} s)");
+                return true;
             }
-            else Console.WriteLine($"\n  [pogoda] szablon {i + 1}: Heltec nie odpowiedzial");
+            Console.WriteLine($"\n  [pogoda] szablon {i + 1}: Heltec nie odpowiedzial");
+            return false;
         }
         catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
         {
             Console.WriteLine($"\n  [pogoda] zdjecie szablonu {i + 1} nieudane: {e.Message}");
+            return false;
         }
         finally { _busy = false; }
     }

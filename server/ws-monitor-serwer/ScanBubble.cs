@@ -31,9 +31,23 @@ internal static class ScanBubble
     private static readonly int[][] _px = { new int[PxW * H], new int[PxW * H] };   // per slot (the strip's too: StripH < H)
     private static readonly int[] _seq = { -1, -1 }, _w = { 0, 0 }, _max = { 0, 0 }, _mode = { -1, -1 };
     private static readonly Bitmap Measure = new(1, 1);
+    // Where the last Apply put each bubble (the scanner cards' go to the panel as its overlay too, DeviceSession).
+    private static readonly Rectangle[] _placed = new Rectangle[Slots];
 
-    /// <summary>Slot k, w wide: top right, the next one below; on the scanner's radios top left
-    /// (the waterfalls there are the panel's own).</summary>
+    /// <summary>How many bubbles the last Apply drew.</summary>
+    public static int PlacedCount { get; private set; }
+    /// <summary>Bubble k of the last Apply, on the screen.</summary>
+    public static Rectangle Placed(int k) => _placed[k];
+    /// <summary>Screen pixel (x, y) is bubble k's own - not the screen behind its rounded corners.</summary>
+    public static bool Solid(int k, int x, int y)
+    {
+        var r = _placed[k];
+        return r.Contains(x, y) && (_px[k][(y - r.Y) * PxW + x - r.X] >>> 24) >= 128;
+    }
+
+    /// <summary>Slot k, w wide: top right, the next one below - on the scanner's radios too since 4.12 (user: "w panelu
+    /// skanera daj dymki z prawej jak na mirrorze"), the panel keeping them on top of its own waterfall (MSG_OVERLAY);
+    /// a panel without that gets them top left there (ScannerRadios: the waterfalls there are the panel's own).</summary>
     public static Rectangle Where(int mode, int k, int w) => mode switch
     {
         ScannerRadios => new Rectangle(4, 4 + k * (H + Gap), w, H),
@@ -162,6 +176,7 @@ internal static class ScanBubble
         int n = Math.Min(pops.Count, Slots);
         int stripMax = n > 1 ? (StripMaxW - Gap) / 2 : StripMaxW;
         for (int k = 0; k < n; k++) x = Apply(pops[k], k, mode, x, stripMax, cur, rgb, lut);
+        PlacedCount = n;
     }
 
     private static int Apply(ScannerScreen.PopInfo p, int k, int mode, int stripX, int stripMax, ushort[] cur, byte[] rgb, byte[] lut)
@@ -178,6 +193,7 @@ internal static class ScanBubble
             _mode[k] = mode;
         }
         var r = mode == LupaStrip ? new Rectangle(stripX, StripY, Math.Max(0, Math.Min(_w[k], Proto.W - stripX)), StripH) : Where(mode, k, _w[k]);
+        _placed[k] = r;
         int next = r.Right + Gap;
         for (int y = 0; y < r.Height; y++)
         {

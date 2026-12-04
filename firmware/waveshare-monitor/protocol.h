@@ -74,6 +74,10 @@
 #define MSG_SPECLINE 0x91    // u16 x, y, w, h; u8 rgb line, gradient top, bottom, grid; u8 nGrid, nGrid x u16 row; u8 nMarks,
                              // nMarks x { u16 x, u8 rgb[3], u8 width }; w x u16 the line's row (0xFFFF none): a spectrum
                              // line the panel draws itself (3.12, OPT_WFCODES 4)
+#define MSG_OVERLAY  0x92    // u16 x, y, w, h (w 0: none), u32 n, n bytes of runs { u16 c: bit 15 = c & 0x7FFF pixels
+                             // not the bubble, else c pixels of the u16 colour that follows (as the frame buffer holds
+                             // it) }, row by row: the scanner cards' bubbles kept on top of the panel's own spectrum
+                             // lines and waterfalls, canvas pixels as drawn (turned already when upside down) (4.12, OPT_WFCODES 6)
 // OPT_WFCODES 3 (3.12): the coded waterfalls' x may carry a store tag in its top bits (the lupa of each radio
 // kept apart at the same place); drawn at x & WF_X_MASK. MSG_WFLINE8 / MSG_WFIMAGE8: h's bit 14 = store only
 // (kept current, not drawn); MSG_WFLUT: y's bit 15 = a store not on show, its table only kept.
@@ -156,7 +160,7 @@
 #define OPT_ZOOM      12  // server -> device only, in MSG_OPTACK: zoom of the mirrored view x100
 #define OPT_TOUCH_MODE 13 // 0: fingers are Windows touch; 1: the glass is a touchpad for the mouse
 #define OPT_FILM      14  // device -> server, in the hello: 1 = takes FILM datagrams, keeps MSG_FILMTABLES
-#define OPT_WFCODES   21  // device -> server, in the hello: 1 = takes MSG_WFLUT / MSG_WFLINE8 / MSG_WFIMAGE8 (3.12), 2 = and MSG_WFVIEW, MSG_WFRESET, 3 = and stores, 4 = and MSG_SPECLINE, 5 = and dashed marks (bit 7 of a MSG_SPECLINE mark's width)
+#define OPT_WFCODES   21  // device -> server, in the hello: 1 = takes MSG_WFLUT / MSG_WFLINE8 / MSG_WFIMAGE8 (3.12), 2 = and MSG_WFVIEW, MSG_WFRESET, 3 = and stores, 4 = and MSG_SPECLINE, 5 = and dashed marks (bit 7 of a MSG_SPECLINE mark's width), 6 = and MSG_OVERLAY
 #define OPT_ROTATE    20  // server -> device (OPTACK): 0 normal, 1 upside down (bar on the bottom rows drawn turned, touch turned), 2 portrait 90 deg clockwise (icons turned, picture turned by the server)
 #define OPT_MUTEALL   19  // device -> server: 1 = switch all sound (the PC's card) off/on; server -> device (OPTACK): muted (1) / not (0)
 #define OPT_AUTOOFF   18  // server -> device (OPTACK): backlight out after this many minutes without a touch, 0 = never

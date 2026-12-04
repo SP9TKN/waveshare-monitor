@@ -1215,7 +1215,7 @@ internal static class ScannerWeb
                             }
                             else if (line.StartsWith("dds:0,") && long.TryParse(line[6..], out long d))
                             {
-                                if (d != center) spectrum.Reset();
+                                if (d != center) spectrum.Retune();
                                 center = d;
                             }
                             else if (line.StartsWith("vfo:0,0,") && long.TryParse(line[8..], out long f))
@@ -1232,8 +1232,8 @@ internal static class ScannerWeb
                     if (words[6] != 0) continue;
                     var samples = MemoryMarshal.Cast<byte, float>(buffer.AsSpan(SpectrumFrame.HeaderBytes, length - SpectrumFrame.HeaderBytes));
                     int count = Math.Min((int)words[5], samples.Length);
-                    if (spectrum.Add(samples[..count], words[1]) is { } frames)
-                        foreach (var (frame, mean) in frames)
+                    if (spectrum.Add(samples[..count], words[1], center, vfo) is { } frames)
+                        foreach (var (frame, mean, rowCenter, rowVfo) in frames)
                         {
                             // 1024 points for the panel (biny=1024, Oxide's own resolution here) with the averaged
                             // row for its spectrum line ("a"); every second pair joined (the stronger) for the
@@ -1241,7 +1241,8 @@ internal static class ScannerWeb
                             var page = new byte[frame.Length / 2];
                             for (int i = 0; i < page.Length; i++) page[i] = Math.Max(frame[2 * i], frame[2 * i + 1]);
                             uint span = words[1];
-                            string head = $"{{\"r\":{radio},\"c\":{center},\"v\":{vfo},\"s\":{span},\"d\":\"";
+                            // The row's own centre and VFO: one made of the samples before a retune keeps theirs.
+                            string head = $"{{\"r\":{radio},\"c\":{rowCenter},\"v\":{rowVfo},\"s\":{span},\"d\":\"";
                             BroadcastSpectrum($"{head}{Convert.ToBase64String(page)}\"}}",
                                               $"{head}{Convert.ToBase64String(frame)}\",\"a\":\"{Convert.ToBase64String(mean)}\"}}");
                         }
@@ -1303,8 +1304,19 @@ internal static class ScannerWeb
             _scale = 1 / (sum * sum);
         }
 
+        // The rows' clock (4.12, user: the waterfall's pace while scanning "drażni mnie"): a full row takes ~0.09 s of
+        // one centre, and the scanner retunes the receiver every ~0.05-0.1 s - each retune started the row again, so a
+        // scanning radio gave 2-10 uneven rows a second against a staying one's 15. Now a row is also due every
+        // RowSeconds of samples counted across retunes: made of the transforms this centre has (one at least, ~33 ms),
+        // or of those the last centre had when the scanner left it (_cut, with its own centre and VFO). A staying
+        // radio's full rows come at that same moment, so they are as before.
+        private long _clock;                          // samples since the last row, retunes included
+        private (byte[] Peak, byte[] Mean, long C, long V)? _cut;
+        private int _cutFfts;
+        private long _tagC, _tagV;                    // the centre and VFO the samples now are for
+
         /// <summary>The old window's samples say nothing about the new one.</summary>
-        public void Reset()
+        private void Reset()
         {
             _skip = 0;
             _ringPos = _ringFill = _sinceHop = _ffts = 0;
@@ -1312,15 +1324,49 @@ internal static class ScannerWeb
             Array.Clear(_sum);
         }
 
-        /// <summary>
-        /// Interleaved I and Q at rate samples a second. Returns the rows finished in it, if any: the waterfall's
-        /// (held peaks) and the spectrum line's (the mean).
-        /// </summary>
-        public List<(byte[] Peak, byte[] Mean)>? Add(ReadOnlySpan<float> iq, uint rate)
+        /// <summary>The receiver's centre moved (the scanner): this centre's transforms kept for the row due next, the ring anew.</summary>
+        public void Retune()
         {
-            List<(byte[], byte[])>? rows = null;
+            if (_ffts > 0)
+            {
+                _cutFfts = _ffts;
+                var (peak, mean) = MakeRow();
+                _cut = (peak, mean, _tagC, _tagV);
+            }
+            Reset();
+        }
+
+        /// <summary>
+        /// Interleaved I and Q at rate samples a second, for that centre and VFO. Returns the rows finished in it, if
+        /// any: the waterfall's (held peaks) and the spectrum line's (the mean), each with the centre and VFO it is of.
+        /// </summary>
+        public List<(byte[] Peak, byte[] Mean, long C, long V)>? Add(ReadOnlySpan<float> iq, uint rate, long center, long vfo)
+        {
+            List<(byte[], byte[], long, long)>? rows = null;
+            _tagC = center;
+            _tagV = vfo;
+            long due = (long)(rate * RowSeconds);
             for (int i = 0; i + 1 < iq.Length; i += 2)
             {
+                // A row's time is up and no full row came (a full one comes at exactly due): what there is, the
+                // centre's own if it has as many transforms as the one cut short, else that one; nothing yet - the
+                // first transform of this centre makes it.
+                if (++_clock > due)
+                {
+                    if (_ffts > 0 && (_cut is null || _ffts >= _cutFfts))
+                    {
+                        var (peak, mean) = MakeRow();
+                        (rows ??= new()).Add((peak, mean, _tagC, _tagV));
+                        _cut = null;
+                        _clock = 0;
+                    }
+                    else if (_cut is { } cut)
+                    {
+                        (rows ??= new()).Add(cut);
+                        _cut = null;
+                        _clock = 0;
+                    }
+                }
                 if (_skip > 0) { _skip--; continue; }
                 _ring[_ringPos] = new Complex(iq[i], iq[i + 1]);
                 _ringPos = (_ringPos + 1) % Size;
@@ -1345,8 +1391,11 @@ internal static class ScannerWeb
                     if (held) _power[k] = Math.Max(_power[k], p);
                 }
                 if (++_ffts < FftsPerRow) continue;
-                (rows ??= new()).Add(MakeRow());
-                long gap = Math.Max(0, (long)(rate * RowSeconds) - (long)PerRow * Size);
+                var (full, fullMean) = MakeRow();
+                (rows ??= new()).Add((full, fullMean, _tagC, _tagV));
+                _cut = null;
+                _clock = 0;
+                long gap = Math.Max(0, due - (long)PerRow * Size);
                 // A real gap (a faster stream): the next row's first transform on fresh samples only - its ring would
                 // join samples from before the gap to new ones (3.12, review) -, at the same pace (the ring's refill
                 // takes Size - Hop samples more than a hop). A few samples (~30 at 62.5 kS/s): the ring goes on.

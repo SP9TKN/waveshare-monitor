@@ -105,6 +105,15 @@ internal static class Proto
     /// w x u16 the line's row per column (0xFFFF none). Little-endian.
     /// </summary>
     public const byte MsgSpecLine = 0x91;
+    /// <summary>
+    /// The scanner cards' bubbles kept on top of the panel's own spectrum lines and waterfalls (OPT_WFCODES 6, 4.12):
+    /// u16 x, y, w, h (w 0: none), u32 n, n bytes of runs, row by row - u16 c: bit 15 = c &amp; 0x7FFF pixels not the
+    /// bubble, else c pixels of the u16 colour that follows (as the panel's frame buffer holds it, = the canvas's
+    /// value). Canvas pixels as drawn, turned already when upside down. Little-endian.
+    /// </summary>
+    public const byte MsgOverlay = 0x92;
+    /// <summary>In <see cref="MsgOverlay"/>'s picture the panel never takes this colour as the bubble's.</summary>
+    public const ushort OverlayKey = 0x2108;
 
     /// <summary>CONFIG flag bit 0: this server can carry pixels over UDP (protocol v5 data plane).</summary>
     public const byte ConfigFlagUdp = 0x01;

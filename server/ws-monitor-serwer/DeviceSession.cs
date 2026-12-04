@@ -783,6 +783,7 @@ internal sealed class DeviceSession : IDisposable
                 _lastScreen = screen;
                 _enc.ResetFilm();
                 _forceFull = true;
+                _ovSent = null;   // the panel dropped its bubble overlay with its waterfalls
             }
             // The plugs' readings are counted all the time (the day's and month's energy), shown on screen 3.
             PowerScreen.KeepRunning();
@@ -857,19 +858,28 @@ internal sealed class DeviceSession : IDisposable
             // The scanner's bubbles: a channel found, for a few seconds, on every screen but settings -
             // one per radio, one under the other; in the lupa (3.12, user: "na wszystkich planszach")
             // one line each inside its strip, side by side - the waterfall under it is the panel's own.
+            // On the scanner's radios top right as on the mirror (4.12, user: "w panelu skanera daj dymki z prawej
+            // jak na mirrorze"): the panel keeps them on top of its own spectrum and waterfall (its overlay, below);
+            // a panel without that has them top left, where the picture is the server's.
+            int bubbleMode = -1;
             if (_opt.ScanPopS > 0 && screen != PanelScreens.Settings &&
                 ScannerScreen.Pops(_opt.ScanPopS * 1000L) is { Count: > 0 } pops)
-                ScanBubble.Apply(pops,
-                    screen == PanelScreens.Scanner && ScannerScreen.WaterZoom ? ScanBubble.LupaStrip
+            {
+                bubbleMode = screen == PanelScreens.Scanner && ScannerScreen.WaterZoom ? ScanBubble.LupaStrip
                     : screen == PanelScreens.Scanner && ScannerScreen.BufferMode ? ScanBubble.CornerBelow
-                    : screen == PanelScreens.Scanner ? ScanBubble.ScannerRadios
-                    : screen == PanelScreens.Camera ? ScanBubble.TopLeft : ScanBubble.Corner,
-                    _cur, _proc.SoftRgb, _proc.Lut);
+                    : screen == PanelScreens.Scanner ? (_panelOverlay || !ScannerScreen.PanelWaterfall ? ScanBubble.Corner : ScanBubble.ScannerRadios)
+                    : screen == PanelScreens.Camera ? ScanBubble.TopLeft : ScanBubble.Corner;
+                ScanBubble.Apply(pops, bubbleMode, _cur, _proc.SoftRgb, _proc.Lut);
+            }
 
             // The panel upside down: the whole picture turned by 180 degrees (the panel turns its bar,
             // its touch and the waterfall rows itself). Standing upright: scaled and turned.
             if (_opt.Rotate90) Portrait(_cur, _proc.SoftRgb);
             else if (_opt.Rotate180) Turn180(_cur, _proc.SoftRgb);
+
+            // The scanner cards' bubbles over the panel's own waterfall: taken from the finished picture.
+            if (_panelOverlay)
+                SendBubbleOverlay(screen == PanelScreens.Scanner && bubbleMode == ScanBubble.Corner && ScannerScreen.PanelWaterfall);
 
             // A wholly black capture is indistinguishable from a real black
             // desktop in the stream, but it reaches the panel as a
@@ -1220,7 +1230,7 @@ internal sealed class DeviceSession : IDisposable
             _modeSeenReset = modeAt;
             if (!first && _screen == PanelScreens.Scanner)
             {
-                if (_panelWfView) { _resetRepaintDue = true; WfSend(new[] { Proto.MsgWfReset }); }
+                if (_panelWfView) { _resetRepaintDue = true; WfSend(new[] { Proto.MsgWfReset }); _ovSent = null; }
                 else { _forceFull = true; _layoutRepaintAt = now + 3300; }
             }
         }
@@ -1337,6 +1347,83 @@ internal sealed class DeviceSession : IDisposable
             foreach (var y in m.Rows) U16(y);
             WfSend(b.ToArray(), row: true);
         }
+    }
+
+    // ---- the scanner cards' bubbles on the panel's own waterfall (4.12, user: "w panelu skanera daj dymki z prawej jak
+    // na mirrorze"): the panel draws its spectrum lines and waterfalls over the picture there and keeps the tiles out,
+    // so the bubbles at the top right go to it as an overlay (MSG_OVERLAY) it keeps on top while the waterfall moves on
+    // underneath. The picture is the finished frame's own pixels where the bubbles are (brightness, contrast, upside
+    // down all done), queued with the waterfalls (after a reset of their layout). Sent when it changes, and again every
+    // 5 s while shown in case the panel dropped it unseen (the same picture again changes nothing there). ----
+    private volatile bool _panelOverlay;
+    private byte[]? _ovSent;      // the overlay the panel holds (null: none)
+    private long _ovSentAt;
+    private bool _ovTurned;
+
+    private void SendBubbleOverlay(bool want)
+    {
+        if (_ovTurned != _opt.Rotate180) { _ovTurned = _opt.Rotate180; _ovSent = null; }   // the panel forgot it when it turned
+        byte[]? m = want ? BuildOverlay() : null;
+        long now = Environment.TickCount64;
+        if (m is null)
+        {
+            if (_ovSent is null) return;
+            _ovSent = null;
+            var none = new byte[13];   // w 0: none
+            none[0] = Proto.MsgOverlay;
+            WfSend(none);
+            return;
+        }
+        if (_ovSent is not null && now - _ovSentAt < 5000 && m.AsSpan().SequenceEqual(_ovSent)) return;
+        _ovSent = m;
+        _ovSentAt = now;
+        WfSend(m);
+    }
+
+    /// <summary>MSG_OVERLAY with the bubbles the last ScanBubble.Apply drew, from the finished picture, or null.</summary>
+    private byte[]? BuildOverlay()
+    {
+        int n = ScanBubble.PlacedCount;
+        if (n == 0) return null;
+        var u = ScanBubble.Placed(0);
+        for (int k = 1; k < n; k++) u = System.Drawing.Rectangle.Union(u, ScanBubble.Placed(k));
+        u.Intersect(new System.Drawing.Rectangle(0, 0, Proto.W, Proto.H));
+        if (u.IsEmpty) return null;
+        bool turned = _opt.Rotate180;
+        // Upside down the picture is turned already: the rectangle at the other corner, read from there.
+        int x0 = turned ? Proto.W - u.Right : u.X, y0 = turned ? Proto.H - u.Bottom : u.Y;
+        var b = new List<byte>(13 + u.Width * u.Height / 2) { Proto.MsgOverlay };
+        void U16(int v) { b.Add((byte)v); b.Add((byte)(v >> 8)); }
+        U16(x0); U16(y0); U16(u.Width); U16(u.Height);
+        b.AddRange(new byte[4]);   // the runs' length, below
+        int runStart = b.Count;
+        int run = 0;
+        int runColor = -1;   // -1: not the bubble
+        void Flush()
+        {
+            if (run == 0) return;
+            if (runColor < 0) U16(0x8000 | run);
+            else { U16(run); U16(runColor); }
+            run = 0;
+        }
+        for (int py = y0; py < y0 + u.Height; py++)
+            for (int px = x0; px < x0 + u.Width; px++)
+            {
+                int lx = turned ? Proto.W - 1 - px : px, ly = turned ? Proto.H - 1 - py : py;
+                bool solid = false;
+                for (int k = 0; k < n && !solid; k++) solid = ScanBubble.Solid(k, lx, ly);
+                int c = -1;
+                if (solid)
+                {
+                    c = _cur[py * Proto.W + px];
+                    if (c == Proto.OverlayKey) c ^= 0x0100;   // a hair off the colour the panel reads as "not the bubble"
+                }
+                if (c != runColor || run == 0x7FFF) { Flush(); runColor = c; }
+                run++;
+            }
+        Flush();
+        BinaryPrimitives.WriteUInt32LittleEndian(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(b).Slice(runStart - 4, 4), (uint)(b.Count - runStart));
+        return b.ToArray();
     }
 
     private volatile bool _panelWfCodes, _panelWfView, _panelWfStores, _panelSpec, _panelDash;
@@ -1651,9 +1738,9 @@ internal sealed class DeviceSession : IDisposable
                 _scrolling = false;
                 if (_screen == PanelScreens.Camera) CameraScreen.Down(x, y);
                 _scrollBar = (_screen == PanelScreens.Settings && PanelScreens.OnScrollBar(x, y))
-                          || (_screen == PanelScreens.Power && PowerScreen.OnTileScrollBar(x, y))
+                          || (_screen == PanelScreens.Power && PowerScreen.OnViewScrollBar(x, y))
                           || (_screen == PanelScreens.Scanner && ScannerScreen.OnBufScrollBar(x, y));
-                _scroll0 = _screen == PanelScreens.Power ? PowerScreen.TileScroll
+                _scroll0 = _screen == PanelScreens.Power ? PowerScreen.ViewScroll
                          : _screen == PanelScreens.Scanner ? ScannerScreen.BufScroll : PanelScreens.Scroll;
                 // An open drop-down list takes every finger: nothing under it moves or scrolls.
                 _listTouch = _screen == PanelScreens.Settings && PanelScreens.OpenList >= 0;
@@ -1696,12 +1783,13 @@ internal sealed class DeviceSession : IDisposable
                 int dyNow = y - _stY0;
                 PanelScreens.Scroll = _scrollBar ? _scroll0 + (int)(dyNow * PanelScreens.ScrollRatio) : _scroll0 - dyNow;
             }
-            else if (_screen == PanelScreens.Power && PowerScreen.TilesScroll && (_scrolling || _scrollBar || Math.Abs(y - _stY0) > 12))
+            else if (_screen == PanelScreens.Power && PowerScreen.ViewScrolls &&
+                     (_scrolling || _scrollBar || (PowerScreen.InViewScroll(_stX0, _stY0) && Math.Abs(y - _stY0) > 12)))
             {
-                // More tiles than fit: a finger up or down (or on the bar) scrolls them.
+                // More tiles than fit, or the SUMA card's list of devices (4.12): a finger up or down (or on the bar) scrolls them.
                 _scrolling = true;
                 int dyNow = y - _stY0;
-                PowerScreen.TileScroll = _scrollBar ? _scroll0 + (int)(dyNow * PowerScreen.TileScrollRatio) : _scroll0 - dyNow;
+                PowerScreen.ViewScroll = _scrollBar ? _scroll0 + (int)(dyNow * PowerScreen.ViewScrollRatio) : _scroll0 - dyNow;
             }
             else if (_screen == PanelScreens.Scanner && ScannerScreen.BufListScrolls &&
                      (_scrolling || _scrollBar || (ScannerScreen.InBufList(_stX0, _stY0) && Math.Abs(y - _stY0) > 12)))
@@ -2562,9 +2650,11 @@ internal sealed class DeviceSession : IDisposable
                     _panelWfStores = value >= 3;
                     _panelSpec = value >= 4;
                     _panelDash = value >= 5;   // dashed marks on its spectrum lines (the filter's edges, 3.12)
+                    _panelOverlay = value >= 6;   // the scanner cards' bubbles kept on top of its waterfall (4.12)
                     ScannerScreen.StoresReset();   // a new session: the panel keeps nothing yet
                     Console.WriteLine("  wodospady: panel trzyma kody i tablice kolorow (podloga/kontrast bez wysylania obrazu)" +
-                                      (_panelWfView ? ", rozciaga je przy zoomie" : "") + (_panelWfStores ? ", trzyma lupe obu radiow" : ""));
+                                      (_panelWfView ? ", rozciaga je przy zoomie" : "") + (_panelWfStores ? ", trzyma lupe obu radiow" : "") +
+                                      (_panelOverlay ? ", dymki skanera nad wodospadem" : ""));
                 }
                 return;
 

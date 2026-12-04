@@ -15,6 +15,12 @@ draws that file.
   keys tried).
 - Energy: the power integrated over time (trapezoids), kept per plug and day in
   tuya-energia.json - the cloud's own statistics need a paid API. Counted from the first run on.
+- Dehumidifiers (category "cs", 4.12: two Anslut 20 L): read the same way (LAN, else the cloud's
+  batch), no power - on/off, the humidity wanted, the fan, the timer, the room's humidity and
+  temperature, faults (FULL = the tank) under "dehumidifiers" in the state, the room's humidity
+  per minute for 24 h in tuya-wilgotnosc.json. Set from the panel: 'ustaw <id> <code> <json>'.
+  They reset every LAN connection at once (4.12), so the cloud does it: commands at once, a
+  check of the device 4 s after each.
 
 One copy at a time (a localhost UDP port held as a lock). Started by the server, which starts it
 again if it stops.
@@ -28,10 +34,20 @@ STATE = os.path.join(DATA, "tuya-stan.json")
 ENERGY = os.path.join(DATA, "tuya-energia.json")
 LOG = os.path.join(DATA, "tuya.log")
 HISTORY = os.path.join(DATA, "tuya-historia.json")   # per plug: [minute, mean W] of the last 24 h
+HUMIDITY = os.path.join(DATA, "tuya-wilgotnosc.json")   # per dehumidifier: [minute, mean %] of the last 24 h
 DEVICES = os.path.join(HERE, "urzadzenia.json")
 LOCK_PORT = 7801
 LAN_S, CLOUD_S, ONLINE_S, RESCAN_S = 5, 180, 900, 1800
+CONFIRM_S = 4   # a device set through the cloud is read again this much later
 SKIP_CATEGORIES = {"cdsxj", "sp", "wf_sp"}   # cameras: no power meter
+DEHUM_CATEGORIES = {"cs"}                    # dehumidifiers: no power meter, controls of their own
+# What the panel may set on a dehumidifier (anything else is refused).
+DEHUM_SETTABLE = ("switch", "dehumidify_set_value", "fan_speed_enum", "countdown_set", "mode")
+# A dehumidifier's mode (Continuities / Auto / Sleep) and the timer past 3 h are in its thing model only, not in
+# the cloud's standard instructions: not in the batch status, set through the shadow. Read through the shadow
+# (one request a device) at start, when its card is opened on the panel (at most every REFRESH_S) and after
+# each command - the user chose that over a read every 15 min (4.12, the free plan's quota).
+REFRESH_S = 30
 
 os.makedirs(DATA, exist_ok=True)
 
@@ -55,6 +71,23 @@ def config():
                 cfg[k.strip()] = v.strip()
     return cfg
 
+def answers(ip):
+    """Port 6668 takes a connection and keeps it. The dehumidifiers (4.12) take it and reset it at
+    once - a bare connect called them back every 15 s, to fail again three times."""
+    try:
+        c = socket.create_connection((ip, 6668), timeout=1)
+    except OSError:
+        return False
+    try:
+        c.settimeout(0.4)
+        return c.recv(1) != b""   # data: alive; b"": closed
+    except socket.timeout:
+        return True               # silent and still open: it waits for us, as a device should
+    except OSError:
+        return False              # reset
+    finally:
+        c.close()
+
 def save_json(path, obj):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -74,13 +107,25 @@ class Plug:
         self.id, self.name, self.key = d["id"], d["name"], d.get("key", "")
         self.ip, self.ver = d.get("ip", ""), d.get("version", "")
         self.dev_type = d.get("dev_type", "default")
+        self.dehum = d.get("category") in DEHUM_CATEGORIES
         # The plug's own data points (the cloud's mapping): code -> (dp id, scale). Plugs of other
         # makes number them differently (27.11: the fridge's power is dp 22, not 19).
         self.map = {}
+        self.spec = {}   # code -> (type, values) from the mapping: what a command may carry
         for dp, info in (d.get("mapping") or {}).items():
             vals = info.get("values") or {}
             if info.get("code"):
                 self.map[info["code"]] = (str(dp), vals.get("scale") if isinstance(vals, dict) else None)
+                self.spec[info["code"]] = (info.get("type", ""), vals if isinstance(vals, dict) else {})
+        # The cloud's standard instructions (the mapping): a command within them goes as one; anything
+        # else (a dehumidifier's mode, its timer past 3 h) through the device's shadow.
+        self.std_spec = dict(self.spec)
+        self.model = False      # the thing model read (its codes and ranges added to map / spec)
+        # A dehumidifier's readings and settings (None until heard).
+        self.target = self.fan = self.hum = self.temp = self.countdown = self.mode = None
+        self.faults = []
+        self.confirm_at = 0.0   # a cloud read of it due (after a command through the cloud)
+        self.refresh_at = 0.0   # its last read through the shadow (mode included)
         # The data points of the power readings (W, mA, V): the plug refreshes them only when asked
         # (UPDATEDPS) - a plain status gave the same old values for an hour (27.11, user: the current
         # of two plugs stood still).
@@ -101,9 +146,40 @@ class Plug:
         self.src = ""
         self.last_w, self.last_t = None, None   # for the energy integral
 
+    def value(self, dps, code):
+        """A data point by its code (cloud) or by its id (LAN), None when not there."""
+        v = dps.get(code)
+        if v is None and code in self.map:
+            v = dps.get(self.map[code][0])
+        return v
+
+    DEHUM_FIELDS = (("hum", "humidity_indoor"), ("target", "dehumidify_set_value"), ("fan", "fan_speed_enum"),
+                    ("temp", "temp_indoor"), ("countdown", "countdown_set"), ("mode", "mode"))
+
+    def dehum_reading(self, dps):
+        """A dehumidifier's state from its data points (all of them, or the one just set); False when
+        they say nothing of it."""
+        on = self.value(dps, "switch")
+        found = {code: self.value(dps, code) for _, code in self.DEHUM_FIELDS}
+        f = self.value(dps, "fault")
+        if on is None and f is None and all(v is None for v in found.values()):
+            return False
+        if on is not None:
+            self.on = bool(on)
+        for attr, code in self.DEHUM_FIELDS:
+            if found[code] is not None:
+                setattr(self, attr, found[code])
+        if isinstance(f, int):
+            labels = (self.spec.get("fault", ("", {}))[1] or {}).get("label") or []
+            self.faults = [labels[i] if i < len(labels) else f"bit{i}" for i in range(f.bit_length()) if f >> i & 1]
+        self.at = time.time()
+        return True
+
     def reading(self, dps):
         """dps keyed by code (cloud) or by data point id (LAN, through the plug's mapping; without
         one the usual 1 on/off, 18 mA, 19 W x10, 20 V x10)."""
+        if self.dehum:
+            return self.dehum_reading(dps)
         def g(code, std, std_scale):
             dp, scale = self.map.get(code, (std, std_scale))
             v = dps.get(code, dps.get(dp))
@@ -147,6 +223,9 @@ class Poller:
         self.load_cam(data)
         self.cloud = tinytuya.Cloud(apiRegion=self.cfg.get("region", "eu"), apiKey=self.cfg["access_id"],
                                     apiSecret=self.cfg["access_secret"])
+        # The cloud's state for the panel (cloud_note): failures in a row, of what kind, since when.
+        self.cloud_fail, self.cloud_kind, self.cloud_msg, self.cloud_since = 0, "", "", 0.0
+        self.token_retry_at = 0.0
         try:
             self.energy = json.load(open(ENERGY, encoding="utf-8"))
         except (OSError, ValueError):
@@ -155,12 +234,20 @@ class Poller:
         self.next_cloud = self.next_online = self.next_rescan = 0.0
         self.next_energy_save = time.time() + 60
         # The power, a mean per minute, for the device cards' 24-hour chart.
-        self.hist = {pl.id: collections.deque(maxlen=1440) for pl in self.plugs}
+        self.hist = {pl.id: collections.deque(maxlen=1440) for pl in self.plugs if not pl.dehum}
         self.minute = {}   # plug id -> [minute, sum W, n]
         try:
             for k, v in json.load(open(HISTORY, encoding="utf-8")).items():
                 if k in self.hist:
                     self.hist[k].extend(v[-1440:])
+        except (OSError, ValueError):
+            pass
+        # The dehumidifiers' room humidity the same way (their cards' chart).
+        self.hhist = {pl.id: collections.deque(maxlen=1440) for pl in self.plugs if pl.dehum}
+        try:
+            for k, v in json.load(open(HUMIDITY, encoding="utf-8")).items():
+                if k in self.hhist:
+                    self.hhist[k].extend(v[-1440:])
         except (OSError, ValueError):
             pass
         self.commands = queue.Queue()   # (plug id, on, reply address) from the server
@@ -181,12 +268,27 @@ class Poller:
         cur = self.minute.get(p.id)
         if cur and cur[0] != m:
             if cur[2]:
-                self.hist[p.id].append([cur[0], round(cur[1] / cur[2], 1)])
+                (self.hhist if p.dehum else self.hist)[p.id].append([cur[0], round(cur[1] / cur[2], 1)])
             cur = None
         if not cur:
             cur = self.minute[p.id] = [m, 0.0, 0]
         cur[1] += w
         cur[2] += 1
+
+    def noted(self, p, t):
+        """A reading taken: a plug's power into its energy and history, a dehumidifier's room humidity
+        into its history."""
+        if p.dehum:
+            if p.hum is not None:
+                self.note_power(p, float(p.hum), t)
+        else:
+            self.add_energy(p, p.w, t)
+            self.note_power(p, p.w, t)
+
+    def save_histories(self):
+        save_json(ENERGY, self.energy)
+        save_json(HISTORY, {k: list(v) for k, v in self.hist.items()})
+        save_json(HUMIDITY, {k: list(v) for k, v in self.hhist.items()})
 
     def kwh(self, p):
         today = datetime.date.today()
@@ -235,13 +337,13 @@ class Poller:
                 p.lan_down_n = 0
                 p.online = True
                 p.src = "lan"
-                self.add_energy(p, p.w, p.at)
-                self.note_power(p, p.w, p.at)
+                self.noted(p, p.at)
                 # Fresh measurements for the next round (a plug keeps its old ones otherwise).
-                try:
-                    p.lan.updatedps(p.power_dps, nowait=True)
-                except Exception:
-                    pass
+                if not p.dehum:
+                    try:
+                        p.lan.updatedps(p.power_dps, nowait=True)
+                    except Exception:
+                        pass
                 return True
         except Exception as e:
             log(f"lan {p.name}: {e}")
@@ -307,9 +409,7 @@ class Poller:
                             if time.time() < p.knock_at:
                                 continue
                             p.knock_at = time.time() + 15
-                            try:
-                                socket.create_connection((ip, 6668), timeout=1).close()
-                            except OSError:
+                            if not answers(ip):
                                 continue
                         with p.lock:
                             try:
@@ -331,11 +431,71 @@ class Poller:
                 log("nasluch ogloszen: " + traceback.format_exc().replace("\n", " | "))
                 time.sleep(5)
 
+    # ---------------------------------------------------------------- the cloud's state
+    def cloud_call(self, fn, *args, **kw):
+        """A request to the Tuya cloud, its outcome noted for the panel's warning (4.12, user: to know at once
+        why the dehumidifiers do not react - the free plan's monthly quota used up, the trial expired, no
+        internet). Never raises: a failure comes back as {"success": False, "msg": ...}."""
+        if not getattr(self.cloud, "token", None) and time.time() >= self.token_retry_at:
+            # Started without the internet (or the token lost): tinytuya never asks for one again by itself,
+            # so the cloud stayed dead until a restart. Asked again every 5 minutes.
+            self.token_retry_at = time.time() + 300
+            try:
+                self.cloud._gettoken()
+                if self.cloud.token:
+                    log("chmura Tuya: dostep (token) uzyskany ponownie")
+            except Exception:
+                pass
+        try:
+            r = fn(*args, **kw)
+        except Exception as e:
+            r = {"success": False, "msg": f"{type(e).__name__}: {e}", "net": True}
+        if r is None:
+            r = {"success": False, "msg": "brak odpowiedzi chmury", "net": True}
+        self.cloud_note(r)
+        return r
+
+    def cloud_note(self, r):
+        """Success clears the warning; a failure of the cloud itself (quota, plan, network, no token) counts, one
+        about a single device (no permission for it, a value it does not take) does not."""
+        if isinstance(r, dict) and r.get("success"):
+            if self.cloud_fail:
+                log(f"chmura Tuya znow odpowiada (po {self.cloud_fail} nieudanych)")
+            self.cloud_fail, self.cloud_kind, self.cloud_msg, self.cloud_since = 0, "", "", 0.0
+            return
+        if not isinstance(r, dict):
+            return
+        msg = str(r.get("msg") or r.get("Error") or r)[:200]
+        low = msg.lower()
+        if r.get("net"):
+            kind = "siec"    # first: requests' own words ("Max retries exceeded") are no quota
+        elif "quota" in low or "used up" in low or "exceed" in low:
+            kind = "limit"
+        elif "expire" in low or "subscription" in low or "trial" in low:
+            kind = "plan"
+        elif "Error" in r:   # tinytuya's own: no token, an answer it could not read
+            kind = "inny"
+        else:
+            return
+        if not self.cloud_fail:
+            self.cloud_since = time.time()
+        self.cloud_fail += 1
+        if (kind, msg) != (self.cloud_kind, self.cloud_msg):
+            log(f"chmura Tuya ({kind}): {msg}")
+        self.cloud_kind, self.cloud_msg = kind, msg
+
+    def cloud_state(self):
+        """For the state file: the warning is on at once for the quota and the plan, after three failures
+        in a row for the rest (a blip of the network says nothing)."""
+        warn = self.cloud_fail > 0 and (self.cloud_kind in ("limit", "plan") or self.cloud_fail >= 3)
+        return {"warn": warn, "kind": self.cloud_kind, "msg": self.cloud_msg, "since": int(self.cloud_since)}
+
     def read_cloud(self, plugs):
         ids = ",".join(p.id for p in plugs)
-        r = self.cloud.cloudrequest("/v1.0/iot-03/devices/status", query={"device_ids": ids})
+        r = self.cloud_call(self.cloud.cloudrequest, "/v1.0/iot-03/devices/status", query={"device_ids": ids})
         if not (isinstance(r, dict) and r.get("success")):
-            log(f"chmura status: {str(r)[:200]}")
+            if not self.cloud_fail:
+                log(f"chmura status: {str(r)[:200]}")
             return
         by = {x.get("id"): x.get("status", []) for x in r.get("result", [])}
         now = time.time()
@@ -345,16 +505,16 @@ class Poller:
                 continue
             if p.reading({s.get("code"): s.get("value") for s in st}):
                 p.src = "chmura"
-                self.add_energy(p, p.w, now)
-                self.note_power(p, p.w, now)
+                self.noted(p, now)
 
     def read_online(self, plugs):
         ids = ",".join(p.id for p in plugs)
-        r = self.cloud.cloudrequest("/v1.0/iot-03/devices", query={"device_ids": ids, "page_size": 50})
+        r = self.cloud_call(self.cloud.cloudrequest, "/v1.0/iot-03/devices", query={"device_ids": ids, "page_size": 50})
         res = r.get("result", {}) if isinstance(r, dict) else {}
         lst = res.get("list", res if isinstance(res, list) else [])
         if not lst:
-            log(f"chmura online: {str(r)[:200]}")
+            if not self.cloud_fail:
+                log(f"chmura online: {str(r)[:200]}")
             return
         for x in lst:
             for p in plugs:
@@ -446,7 +606,7 @@ class Poller:
                 log(f"przelaczanie {p.name} lokalnie: {r}")
             except Exception as e:
                 log(f"przelaczanie {p.name} lokalnie: {e}")
-        r = self.cloud.sendcommand(p.id, {"commands": [{"code": "switch_1", "value": bool(on)}]})
+        r = self.cloud_call(self.cloud.sendcommand, p.id, {"commands": [{"code": "switch_1", "value": bool(on)}]})
         if isinstance(r, dict) and r.get("success"):
             p.on = bool(on)
             log(f"przelaczono {p.name}: {'wl' if on else 'wyl'} (chmura)")
@@ -454,16 +614,136 @@ class Poller:
         log(f"przelaczanie {p.name} przez chmure: {str(r)[:200]}")
         return "blad"
 
+    @staticmethod
+    def check(spec, value):
+        """The value if (type, values) allows it, else None."""
+        kind, vals = spec
+        if kind == "Boolean":
+            return value if isinstance(value, bool) else None
+        if kind == "Enum":
+            return value if isinstance(value, str) and value in (vals.get("range") or []) else None
+        if kind == "Integer":
+            if not isinstance(value, int) or isinstance(value, bool):
+                return None
+            lo, hi, step = vals.get("min", 0), vals.get("max", 100), vals.get("step", 1) or 1
+            return value if lo <= value <= hi and (value - lo) % step == 0 else None
+        return None
+
+    def settable(self, p, code, value):
+        """The value as the device allows it for this code (its thing model when read, else its mapping), or None."""
+        if not p.dehum or code not in DEHUM_SETTABLE or code not in p.spec:
+            return None
+        return self.check(p.spec[code], value)
+
+    def load_model(self, p):
+        """A dehumidifier's thing model (once): codes and ranges the mapping lacks (its mode, its timer up to
+        24 h) go into its map and spec."""
+        if p.model:
+            return
+        try:
+            r = self.cloud_call(self.cloud.cloudrequest, f"/v2.0/cloud/thing/{p.id}/model")
+            model = (r.get("result") or {}).get("model") if isinstance(r, dict) else None
+            model = json.loads(model) if isinstance(model, str) else (model or {})
+        except Exception as e:
+            log(f"{p.name}: model z chmury: {e}")
+            return
+        kinds = {"bool": "Boolean", "enum": "Enum", "value": "Integer", "bitmap": "Bitmap"}
+        n = 0
+        for svc in model.get("services", []):
+            for prop in svc.get("properties", []):
+                code, ts = prop.get("code"), prop.get("typeSpec") or {}
+                if not code or prop.get("abilityId") is None:
+                    continue
+                p.map.setdefault(code, (str(prop["abilityId"]), ts.get("scale")))
+                p.spec[code] = (kinds.get(ts.get("type"), ts.get("type", "")), ts)
+                n += 1
+        if n:
+            p.model = True
+        else:
+            log(f"{p.name}: model z chmury pusty: {str(r)[:160]}")
+
+    def shadow_read(self, p):
+        """All of a dehumidifier's data points through its shadow (one request; the mode included)."""
+        p.refresh_at = time.time()
+        try:
+            r = self.cloud_call(self.cloud.cloudrequest, f"/v2.0/cloud/thing/{p.id}/shadow/properties")
+        except Exception as e:
+            r = {"msg": str(e)}
+        props = (r.get("result") or {}).get("properties") if isinstance(r, dict) else None
+        if not props:
+            if not self.cloud_fail:
+                log(f"{p.name}: odczyt z chmury (shadow): {str(r)[:160]}")
+            return False
+        if p.dehum_reading({x.get("code"): x.get("value") for x in props if x.get("code")}):
+            if not p.ip:
+                p.src = "chmura"
+            self.noted(p, time.time())
+            return True
+        return False
+
+    def set_code(self, p, code, value):
+        """A setting of a dehumidifier: on the LAN when it answers there, otherwise through the cloud - a
+        standard instruction when it is one, else the device's shadow - and then read again CONFIRM_S
+        later. 'ok' or why not."""
+        if code not in p.spec or code == "countdown_set":
+            self.load_model(p)   # the mode is only in the model; the timer's range there goes to 24 h
+        v = self.settable(p, code, value)
+        if v is None:
+            log(f"{p.name}: odrzucone {code}={value!r}")
+            return "nie wolno"
+        dp = p.map[code][0]
+        if p.ip:
+            try:
+                with p.lock:
+                    if p.lan is None:
+                        p.lan = tinytuya.Device(p.id, p.ip, p.key, version=float(p.ver or 3.3), dev_type=p.dev_type)
+                        p.lan.set_socketTimeout(3)
+                        p.lan.set_socketRetryLimit(1)
+                    r = p.lan.set_value(int(dp), v)
+                if not (isinstance(r, dict) and r.get("Error")):
+                    p.dps[dp] = v
+                    p.dehum_reading({code: v})
+                    log(f"{p.name}: {code}={v} (siec lokalna)")
+                    return "ok"
+                log(f"{p.name} {code}={v} lokalnie: {r}")
+            except Exception as e:
+                log(f"{p.name} {code}={v} lokalnie: {e}")
+        how = "chmura"
+        if code in p.std_spec and self.check(p.std_spec[code], v) is not None:
+            r = self.cloud_call(self.cloud.sendcommand, p.id, {"commands": [{"code": code, "value": v}]})
+        else:
+            how = "chmura, shadow"
+            try:
+                r = self.cloud_call(self.cloud.cloudrequest, f"/v2.0/cloud/thing/{p.id}/shadow/properties/issue", action="POST",
+                                            post={"properties": json.dumps({code: v})})
+            except Exception as e:
+                r = {"msg": str(e)}
+        if isinstance(r, dict) and r.get("success"):
+            p.dehum_reading({code: v})
+            p.confirm_at = time.time() + CONFIRM_S
+            log(f"{p.name}: {code}={v} ({how})")
+            return "ok"
+        log(f"{p.name} {code}={v} przez chmure: {str(r)[:200]}")
+        return "blad"
+
     def listen(self, sock):
-        """Commands from the server on the lock's port: 'przelacz <id> <0|1>', 'kamera <dp> <json value>'."""
+        """Commands from the server on the lock's port: 'przelacz <id> <0|1>', 'kamera <dp> <json value>',
+        'ustaw <id> <code> <json value>', 'odswiez <id>' (a dehumidifier)."""
         while True:
             try:
                 data, addr = sock.recvfrom(256)
-                parts = data.decode("utf-8", "ignore").split(None, 2)
+                text = data.decode("utf-8", "ignore")
+                parts = text.split(None, 2)
                 if len(parts) == 3 and parts[0] == "przelacz" and parts[2] in ("0", "1"):
                     self.commands.put((parts[1], parts[2] == "1", addr))
                 elif len(parts) == 3 and parts[0] == "kamera" and parts[1].isdigit():
                     self.cam_cmds.put((parts[1], json.loads(parts[2]), addr))
+                elif parts and parts[0] == "ustaw" and len(text.split(None, 3)) == 4:
+                    _, pid, code, value = text.split(None, 3)
+                    self.commands.put((pid, ("ustaw", code, json.loads(value)), addr))
+                elif len(parts) == 2 and parts[0] == "odswiez":
+                    # A dehumidifier's card opened on the panel: read it whole now (its mode is not in the batch).
+                    self.commands.put((parts[1], ("odswiez",), addr))
                 elif parts == ["przeladuj"]:
                     # A new device list (the web page's "Szukaj nowych urzadzen"): the plugs are
                     # built at start, so this copy saves its data and ends; the server starts the next.
@@ -556,7 +836,7 @@ class Poller:
         if self.cam_codes is None:
             self.cam_codes = {}
             try:
-                r = self.cloud.cloudrequest(f"/v2.0/cloud/thing/{self.cam['id']}/model")
+                r = self.cloud_call(self.cloud.cloudrequest, f"/v2.0/cloud/thing/{self.cam['id']}/model")
                 model = (r.get("result") or {}).get("model") if isinstance(r, dict) else None
                 model = json.loads(model) if isinstance(model, str) else (model or {})
                 for svc in model.get("services", []):
@@ -585,7 +865,7 @@ class Poller:
         if not code:
             return "blad"
         try:
-            c = self.cloud.sendcommand(self.cam["id"], {"commands": [{"code": code, "value": value}]})
+            c = self.cloud_call(self.cloud.sendcommand, self.cam["id"], {"commands": [{"code": code, "value": value}]})
         except Exception as e:
             c = {"msg": str(e)}
         if isinstance(c, dict) and c.get("success"):
@@ -633,8 +913,7 @@ class Poller:
                 return
             if pid == "przeladuj":
                 try:
-                    save_json(ENERGY, self.energy)
-                    save_json(HISTORY, {k: list(v) for k, v in self.hist.items()})
+                    self.save_histories()
                 finally:
                     log("koniec na prosbe serwera (nowa lista urzadzen)")
                     try:
@@ -643,6 +922,22 @@ class Poller:
                         pass
                     os._exit(0)
             p = next((x for x in self.plugs if x.id == pid), None)
+            if isinstance(on, tuple):
+                # A dehumidifier's setting, or its card opened (a whole read, at most every REFRESH_S): the
+                # new value in the file BEFORE the answer (the server reads the file on it - the camera's
+                # lesson, 27.11).
+                if not (p and p.dehum):
+                    answer = "nie ma takiego urzadzenia"
+                elif on[0] == "odswiez":
+                    answer = "ok" if time.time() - p.refresh_at < REFRESH_S or self.shadow_read(p) else "blad"
+                else:
+                    answer = self.set_code(p, on[1], on[2])
+                self.write_state()
+                try:
+                    sock.sendto(answer.encode("utf-8"), addr)
+                except OSError:
+                    pass
+                continue
             answer = self.switch(p, on) if p else "nie ma takiego gniazdka"
             try:
                 sock.sendto(answer.encode("utf-8"), addr)
@@ -652,25 +947,38 @@ class Poller:
 
     # ---------------------------------------------------------------- output
     def write_state(self):
-        out = []
+        out, dehums = [], []
         for p in self.plugs:
+            age = round(time.time() - p.at) if p.at else None
+            if p.dehum:
+                dehums.append({"id": p.id, "name": p.name, "online": p.online, "src": p.src, "on": p.on,
+                               "target": p.target, "fan": p.fan, "humidity": p.hum, "temp": p.temp,
+                               "countdown": p.countdown, "mode": p.mode, "faults": p.faults, "age": age})
+                continue
             d, m = self.kwh(p)
             out.append({"id": p.id, "name": p.name, "online": p.online, "src": p.src, "on": p.on,
-                        "w": p.w, "a": p.a, "v": p.v, "age": round(time.time() - p.at) if p.at else None,
+                        "w": p.w, "a": p.a, "v": p.v, "age": age,
                         "today_kwh": round(d, 3), "month_kwh": round(m, 3)})
         cam = self.cam
         state = {"t": int(time.time()), "since": min((min(v.keys()) for v in self.energy.values() if v), default=""),
-                 "plugs": out,
+                 "plugs": out, "dehumidifiers": dehums, "cloud": self.cloud_state(),
                  "camera": {"name": cam["name"], "ip": cam.get("ip"), "dps": self.cam_dps,
                             "age": round(time.time() - self.cam_at) if self.cam_at else None} if cam else None}
         with self.state_lock:
             save_json(STATE, state)
 
     def run(self, sock):
-        log(f"start: {len(self.plugs)} gniazdek, w sieci: {sum(1 for p in self.plugs if p.ip)}")
+        log(f"start: {sum(1 for p in self.plugs if not p.dehum)} gniazdek, {sum(1 for p in self.plugs if p.dehum)} osuszaczy, w sieci: {sum(1 for p in self.plugs if p.ip)}")
         threading.Thread(target=self.listen, args=(sock,), daemon=True).start()
         threading.Thread(target=self.cam_worker, args=(sock,), daemon=True).start()
         threading.Thread(target=self.announce, daemon=True).start()
+        # The dehumidifiers whole once (their mode is not in the batch status; then only on their card).
+        for p in self.plugs:
+            if p.dehum:
+                try:
+                    self.shadow_read(p)
+                except Exception:
+                    log("odczyt osuszacza: " + traceback.format_exc().replace(chr(10), " | "))
         while True:
             t0 = time.time()
             try:
@@ -694,9 +1002,7 @@ class Poller:
                     if p.ip or not p.lan_down_ip or t0 < p.knock_at:
                         continue
                     p.knock_at = t0 + min(1800, 30 * 2 ** max(0, p.lan_down_n - 1))
-                    try:
-                        socket.create_connection((p.lan_down_ip, 6668), timeout=1).close()
-                    except OSError:
+                    if not answers(p.lan_down_ip):
                         continue
                     with p.lock:
                         p.ip, p.lan, p.lan_fail = p.lan_down_ip, None, 0
@@ -711,14 +1017,26 @@ class Poller:
                 if rest and t0 >= self.next_cloud:
                     self.next_cloud = t0 + CLOUD_S
                     self.read_cloud(rest)
+                    for p in rest:
+                        p.confirm_at = 0.0
+                # Set through the cloud a moment ago: read back (what it really did) - a dehumidifier
+                # through its shadow (its mode too).
+                due = [p for p in self.plugs if p.confirm_at and t0 >= p.confirm_at]
+                if due:
+                    for p in due:
+                        p.confirm_at = 0.0
+                    for p in due:
+                        if p.dehum:
+                            self.shadow_read(p)
+                    if [p for p in due if not p.dehum]:
+                        self.read_cloud([p for p in due if not p.dehum])
                 if t0 >= self.next_rescan:
                     self.next_rescan = t0 + RESCAN_S
                     self.rescan()
                 self.write_state()
                 if t0 >= self.next_energy_save:
                     self.next_energy_save = t0 + 60
-                    save_json(ENERGY, self.energy)
-                    save_json(HISTORY, {k: list(v) for k, v in self.hist.items()})
+                    self.save_histories()
             except Exception:
                 log("blad: " + traceback.format_exc().replace("\n", " | "))
             # Asleep until the next round - or until the server asks for a switch.
@@ -736,8 +1054,7 @@ def main():
     try:
         p.run(lock)
     finally:
-        save_json(ENERGY, p.energy)
-        save_json(HISTORY, {k: list(v) for k, v in p.hist.items()})
+        p.save_histories()
 
 if __name__ == "__main__":
     sys.exit(main())

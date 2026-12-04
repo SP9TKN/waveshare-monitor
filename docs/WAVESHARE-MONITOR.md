@@ -402,6 +402,17 @@ Strona kart 2 m / 70 cm to panel podstawowy, lupa (solo 2 m / 70 cm) to rozszerz
     na której się pojawił; dymki na stronie bufora pod przyciskiem „↩ SKANER”, na kamerze w lewym górnym rogu obrazu;
   - pogoda: szablony we własnych proporcjach (bez rozciągania); przy otwartym ekranie pogody odświeżają się wszystkie
     cztery, a stary obraz ma napis z godziną zdjęcia;
+  - pogoda od 4.12: zdjęcia **w tle od startu serwera**, zawsze komplet 4 szablonów z rzędu (widoczny pierwszy): co
+    10 min przy zamkniętym ekranie pogody, co 5 min przy otwartym - po włączeniu od razu aktualny obraz; napis „obraz
+    z …” dopiero po 12 min (gdy tło zawiodło). Heltec milczy (szybki GET `/tpldata`) - bez zdjęcia, zostaje ostatnie
+    dobre (Edge fotografowałby swoją stronę błędu), następna próba za 2 min. Edge czasem kończy się ~1 s przed zapisem
+    pliku - serwer czeka na plik do 5 s;
+  - **pamięć wykresów** (`WeatherHistory`, od 4.12): Heltec trzyma 12 h odczytów Bresser (`ourHist` w `/tpldata`:
+    temp, hum, press, rain, minuta na punkt, ostatni = teraz) tylko w RAM - restart zeruje wykresy. Serwer czyta
+    `/tpldata` co 5 min (i przy każdym zdjęciu) i trzyma 13 h minut w `pogoda-historia.json` (w kopii zapasowej).
+    Edge fotografuje szablony przez serwer: `http://127.0.0.1:7804/gallery1..4` (strony Heltec bez zmian) i
+    `/tpldata` (dane Heltec, puste minuty wykresów uzupełnione z pamięci; własne wartości Heltec mają pierwszeństwo).
+    Strona samego Heltec w przeglądarce bez zmian;
   - częstotliwość palcem także **przytrzymaniem w dowolnym miejscu** wodospadu lub widma: po 500 ms linia przychodzi pod
     palec, można ją dalej przesuwać, puszczenie stroi radio (także bez ruchu); przy samej linii (do 25 px) jak dotąd -
     puszczenie w miejscu niczego nie zmienia; złota kreska w widmie (rysuje ją panel) idzie za palcem od razu, razem z
@@ -470,7 +481,7 @@ zapisuje, a jego wartości przy łączeniu są ignorowane przez 4 s). To samo je
 
 Gdy radio skanera zatrzyma się na transmisji (stan `tx` w strumieniu zdarzeń strony skanera),
 serwer rysuje na tyle sekund, ile ustawiono, dymek z radiem, nazwą kanału i częstotliwością: w
-prawym górnym rogu, na ekranie skanera w lewym górnym (waterfalle rysuje tam sam panel). Każde
+prawym górnym rogu. Każde
 radio ma swój dymek: dwa naraz stoją **jeden pod drugim** (2 m nad 70 cm). Szerokość według tekstu
 (200–360 px). Dymek przechodzi przez krzywą obrazu (jasność, kontrast, gamma). Pokazuje się na
 każdym ekranie oprócz ustawień. W lupie (od 3.12) jedna linia „● 2M kanał częstotliwość” w dolnym
@@ -478,7 +489,26 @@ rzędzie paska, **pod suwakiem BW, do prawej krawędzi** (nad skalą częstotliw
 siebie): stan, strzałki i kanał nad nim zostają wolne, a niżej wodospad i widmo rysuje panel. W logu
 serwera: `[dymek] ...`.
 
+Na kartach skanera (od 4.12) dymki też stoją w prawym górnym rogu, jak na mirrorze, choć widmo i
+wodospad 2 m rysuje tam sam panel i kafle serwera tam nie wchodzą. Serwer wysyła panelowi gotowy
+obrazek dymków jako nakładkę (`MSG_OVERLAY` 0x92, pikseli z gotowej klatki, spakowane seriami; od
+`OPT_WFCODES` 6): przy nowym dymku, przy jego zniknięciu i co 5 s, dopóki jest (ten sam obrazek
+panel pomija). Panel trzyma ją na wierzchu swojego widma i wodospadu; to, co dymek zasłania, ma w
+osobnej kopii, w której wodospad przewija się dalej. Kiedy dymek znika, wodospad i widmo są w tym
+miejscu całe, bez dziury. Zmiana ekranu, układu skanera (lupa, bufor), obrotu czy nowa sesja kasują
+nakładkę na panelu, a serwer wysyła ją wtedy od nowa. Panel ze starszym firmware dostaje dymki jak
+dawniej w lewym górnym rogu kart. W pionie serwer rysuje wszystko sam, więc dymki są po prawej bez
+nakładki.
+
 ### Ekran skanera i bufor I/Q
+
+**Tempo wodospadu przy skanowaniu** (od 4.12.2026, `ScannerWeb.SpectrumFrame`): pełny wiersz to ok.
+0,09 s I/Q jednego środka odbiornika, a skaner przestawia środek (`dds`) co 0,05-0,1 s - dawniej każdy
+przeskok zaczynał wiersz od nowa i skanujące radio dawało 2-9 nierównych wierszy/s (70CM 2,3/s, przerwy
+do 2,5 s) wobec 15/s stojącego. Teraz zegar wierszy liczy próbki także przez przeskoki: co 0,066 s próbek
+wychodzi wiersz z transformat, które są (bieżącego środka, min. jedna = ok. 33 ms, albo poprzedniego,
+przerwanego przeskokiem - z jego własnym `c`/`v`). Stojące radio bez zmian (pełny wiersz wypada dokładnie
+w tym terminie). Postoje krótsze niż ~33 ms nadal nie dają wiersza.
 
 Karty obu radiów: duża nazwa kanału, częstotliwość mniejsza, sygnał, widmo i waterfall (wiersze
 `MSG_WFLINE`, przewija panel). Przyciski: START, STOP, NEXT, MUTE (czerwony, gdy wyciszone),
@@ -543,9 +573,62 @@ ciemny”).
 Ekran **prąd**: belka SUMA (W, A, dziś kWh, zł / miesiąc; dotknięcie = karta SUMA z wykresem 24 h,
 udziałami i suwakiem ceny), kafelki gniazdek (W, A, V, wykres 24 h, dziś i miesiąc w kWh i zł;
 zielona kropka = gniazdko włączone, „offline” / „co 3 min” tylko gdy odbiega od zwykłego
-odczytu). Więcej niż 8 kafelków przewija się (palcem albo paskiem). Dotknięcie kafelka = karta
+odczytu). Więcej niż 8 kafelków przewija się (palcem albo paskiem); lista „Ten miesiąc —
+urządzenia” na karcie SUMA też (od 4.12.2026: wiersze min. 19 px, ponad 9 urządzeń pasek po prawej,
+palec w górę / w dół na liście albo na pasku; po otwarciu karty od góry). Dotknięcie kafelka = karta
 gniazdka: odczyty, szacunek na 30 dni, włącz / wyłącz (wyłączenie z potwierdzeniem), wykresy 24 h
 i 30 dni.
+
+**Gniazdka wpięte w inne** (od 4.12.2026, np. gniazdko pomiarowe wpięte za innym gniazdkiem pomiarowym):
+na stronie ustawień (port 7804, sekcja „Zasilanie”) przy każdym gniazdku „ze ściany” albo „wpięte
+w: …” (`PlugParents` w settings.json; pętla odrzucana). Kafelki, karty gniazdek i „Ten miesiąc —
+urządzenia” bez zmian - każde gniazdko swój pomiar. Sumy (belka SUMA, karta SUMA: W, A, kWh, zł,
+średnia, wykres „Moc wszystkich”) liczą wpięte gniazdko tylko wtedy, gdy żadne nad nim w łańcuchu
+nie ma odczytu: W i A - gdy tamto jest offline, wykres - w minutach bez jego wartości; kWh / zł
+zawsze bez wpiętego (jego energia jest w liczniku tamtego).
+
+**Osuszacze** (od 4.12.2026, dwa Anslut 20 L, kategoria Tuya `cs`): kafelki między gniazdkami, bez
+watów (nie mierzą mocy; nie liczą się do SUMY): wilgotność w pomieszczeniu (duża), temperatura,
+ustawiona wilgotność, wentylator, wykres wilgotności 24 h, tryb i timer (wyłączony: „wyłączony”),
+usterki (FULL = „PEŁNY ZBIORNIK”). Karta osuszacza: wilgotność docelowa − / + (30–80 % co 5;
+polecenie idzie 0,8 s po ostatnim stuknięciu), wentylator wolno / szybko, „Wyłącz po”: „nie” i
+− / + co 1 h (1–24 h, też 0,8 s po ostatnim stuknięciu; − od 1 h = nie), włącz / wyłącz
+(wyłączenie z potwierdzeniem), wykres wilgotności 24 h z linią celu, **tryb** ciągły / auto /
+nocny (`mode`: Continuities / Auto / Sleep), usterki. Stuknięte ustawienie widać od razu (do
+20 s, aż stan je potwierdzi). Osuszacze zrywają każde połączenie w sieci domowej (przyjmują je i
+od razu resetują), więc idą przez chmurę: odczyt co 3 min (zbiorczy, razem z gniazdkami poza
+siecią), polecenia od razu i odczyt sprawdzający 4 s po każdym. Trybu i timera ponad 3 h nie ma
+w standardowych instrukcjach chmury (tylko w modelu urządzenia): tryb nie przychodzi w odczycie
+zbiorczym, czyta go osobne zapytanie („shadow”, jedno na osuszacz) przy starcie programu, po
+otwarciu karty (`odswiez <id>`, najwyżej co 30 s) i po każdym poleceniu - wybór użytkownika
+zamiast odczytu co 15 min (limit darmowego planu Tuya); ustawiany przez shadow
+(`/v2.0/cloud/thing/<id>/shadow/properties/issue`). Polecenie programu: `ustaw <id> <kod> <json>`
+- tylko `switch`, `dehumidify_set_value`, `fan_speed_enum`, `countdown_set`, `mode` i tylko
+wartości z modelu / mapy urządzenia (reszta: „nie wolno”).
+
+**Ostrzeżenie o chmurze Tuya** (od 4.12.2026): każde zapytanie do chmury idzie przez
+`cloud_call`, który zapisuje wynik w `tuya-stan.json` pod `cloud` (`warn`, `kind`, `msg`,
+`since`). Rodzaje: `limit` (wyczerpany miesięczny limit zapytań), `plan` (wygasł darmowy plan
+projektu), `siec` (brak odpowiedzi, wyjątek - najpierw, bo „Max retries exceeded” z requests to
+nie limit), `inny` (tinytuya: brak tokenu, nieczytelna odpowiedź). Odmowa dotycząca jednego
+urządzenia (brak uprawnień do niego, wartość, której nie przyjmuje) się nie liczy. Ostrzeżenie
+włącza się od razu dla limitu i planu, dla reszty po 3 nieudanych z rzędu; gaśnie po pierwszym
+udanym zapytaniu. Na panelu: kafelki urządzeń idących przez chmurę (i osuszaczy) mają czerwony
+napis zamiast „co 3 min” („limit chmury”, „plan wygasł”, „brak chmury”, „błąd chmury”), nagłówek
+karty dłuższy, a karta osuszacza wyjaśnienie zamiast usterek (przy wygasłym planie z drogą do
+przedłużenia: platform.tuya.com → Cloud → Cloud Services → IoT Core → View details → Extend).
+Brak tokenu (program uruchomiony bez internetu) - o nowy co 5 min (tinytuya sama nie pyta drugi
+raz, chmura była martwa do restartu programu).
+
+**Przypomnienie o przedłużeniu planu Tuya** (od 4.12.2026): API Tuya nie podaje daty końca
+darmowego planu (IoT Core + „Cloud Develop Base Resource Trial”), więc serwer trzyma ją w
+`tuya-plan.json` (`{"koniec": "yyyy-MM-dd HH:mm:ss"}`, wpisywany ręcznie z daty na stronie Tuya; bez
+pliku nie ma przypomnienia). Od **7 dni przed końcem** nad kafelkami ekranu Prąd jest złoty pasek („kończy się za N
+dni”), po terminie czerwony („wygasł”); dotknięcie otwiera kartę z drogą do przedłużenia i
+przyciskiem „przedłużone +6 mies.” (pyta jeszcze raz, pokazując nową datę). Po „tak” data idzie o
+6 miesięcy (Tuya przedłuża dokładnie o pół roku) i pasek znika do następnego
+razu. Przycisk jest tylko, gdy pasek się pokazuje - drugie dotknięcie nie doda kolejnego pół roku.
+Inna data na stronie Tuya: wpisać ją w `tuya-plan.json` (serwer czyta plik przy starcie).
 
 Odczyty robi `tuya\poller.py` (uruchamiany przez serwer, **także gdy panel jest wyłączony**, od
 28.11; jedna kopia, blokada UDP 127.0.0.1:7801, która jest też kanałem poleceń):
@@ -557,9 +640,12 @@ Odczyty robi `tuya\poller.py` (uruchamiany przez serwer, **także gdy panel jest
   są odbierane wszystkie w każdym obiegu;
 * gniazdko, które przestało odpowiadać, idzie przez chmurę Tuya (co 3 min; darmowy limit nie
   pozwala częściej) i wraca do sieci domowej samo: z ogłoszeń UDP 6666/6667/7000 (starsze gniazdka)
-  albo z próby ostatniego adresu co 30 s (nowsze, protokół 3.5, nie ogłaszają się);
+  albo z próby ostatniego adresu co 30 s (nowsze, protokół 3.5, nie ogłaszają się); próba liczy
+  się tylko wtedy, gdy port 6668 przyjmie połączenie i je trzyma (od 4.12: osuszacze przyjmowały
+  i resetowały, a sam „connect” wracał je do sieci co 15 s, by znów trzy razy zawieść);
 * energia = całka mocy (trapezy) w `tuya-energia.json`; historia minutowa 24 h w
-  `tuya-historia.json`; stan w `tuya-stan.json`; log `tuya.log` (wszystko w
+  `tuya-historia.json` (osuszacze: wilgotność w `tuya-wilgotnosc.json`); stan w `tuya-stan.json`
+  (osuszacze pod `dehumidifiers`); log `tuya.log` (wszystko w
   `%LOCALAPPDATA%\ws-monitor-serwer`);
 * lista urządzeń i klucze: `tuya\urzadzenia.py` (chmura → `urzadzenia.json`; urządzenie dodane
   w aplikacji od nowa rozpoznaje po MAC); dane projektu chmury w `tuya.txt` (**nie udostępniać**).

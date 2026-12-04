@@ -305,7 +305,7 @@ skalowanie, tryb dwóch palców i WiFi do panelu.
 ## Na stacji autora
 
 Projekt powstał dla jednej stacji (SP9TKN), więc kilka domyślnych wartości pochodzi z jej sieci domowej: kamera
-`192.168.0.46`, strony pogody `http://192.168.0.24/gallery`, panel `192.168.0.234` w narzędziach pomiarowych. Ekran
+`192.168.0.46`, strony pogody `http://192.168.0.25/gallery`, panel `192.168.0.234` w narzędziach pomiarowych. Ekran
 skanera, mostek pokrętła i pilnowanie okien SDR Oxide zakładają, że SDR Oxide jest zainstalowany; bez tych urządzeń ich
 ekrany po prostu zostają puste.
 
