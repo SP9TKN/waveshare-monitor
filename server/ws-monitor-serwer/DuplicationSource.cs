@@ -460,7 +460,9 @@ internal sealed unsafe class DuplicationSource : IFrameSource
                 _haveBase = false;
             }
             _ctx!.CopySubresourceRegion(_mip!, 0, 0, 0, 0, tex, 0);
-            _ctx.GenerateMips(_mipSrv!);
+            // No GenerateMips here any more (6.12): the shader reads only level 0 (tex.Load, the exact
+            // area average), so the chain was made every frame for nothing - GPU work and memory
+            // traffic on every desktop frame.
             return true;
         }
         finally

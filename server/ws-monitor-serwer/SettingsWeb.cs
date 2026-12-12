@@ -41,9 +41,9 @@ internal static class SettingsWeb
         new Thread(AcceptLoop) { IsBackground = true, Name = "www-ustawienia" }.Start();
     }
 
-    public static void PanelUp(DeviceSession s) { lock (Lock) _session = s; }
+    public static void PanelUp(DeviceSession s) { lock (Lock) _session = s; PanelWeb.Up(s); }
 
-    public static void PanelDown(DeviceSession s) { lock (Lock) if (ReferenceEquals(_session, s)) _session = null; }
+    public static void PanelDown(DeviceSession s) { lock (Lock) if (ReferenceEquals(_session, s)) _session = null; PanelWeb.Down(s); }
 
     // ---------------------------------------------------------------- HTTP
 
@@ -120,8 +120,17 @@ internal static class SettingsWeb
                     case ("OPTIONS", _):
                         Respond(ns, 204, "text/plain", []);
                         break;
+                    // The printer's section of the page (12.12, PrusaWeb): its script and prusa-wifi's answers through here.
+                    case (_, _) when PrusaWeb.Handles(path):
+                        PrusaWeb.Serve(ns, method, path, first[1], form);
+                        break;
                     case ("GET", "/"):
                         Respond(ns, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(Page));
+                        break;
+                    // The panel in a browser, clickable (12.12, user: "nie bmp a w pełni klikalny panel ale w wersji web").
+                    case (_, "/ekran"):
+                    case (_, _) when path.StartsWith("/api/panel/", StringComparison.Ordinal):
+                        PanelWeb.Serve(ns, method, path, first[1], form);
                         break;
                     case ("GET", "/panel.js"):
                         Respond(ns, 200, "text/javascript; charset=utf-8", Encoding.UTF8.GetBytes(Script));
@@ -374,7 +383,7 @@ internal static class SettingsWeb
 <meta name=viewport content="width=device-width, initial-scale=1">
 <title>Panel: ustawienia i urządzenia</title>
 <style>
-body{font:15px system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:20px;max-width:520px}
+body{font:15px system-ui,sans-serif;background:#111;color:#eee;margin:0 auto;padding:20px;max-width:520px}
 h1{font-size:18px;margin:0 0 4px} h2{font-size:15px;margin-top:28px}
 .row{margin:16px 0} .row label{display:flex;justify-content:space-between;margin-bottom:6px}
 .row .val{color:#f5c518;font-variant-numeric:tabular-nums} input[type=range]{width:100%}
@@ -392,6 +401,14 @@ button{background:#f5c518;color:#111;font-weight:600;border:0;margin-top:4px} bu
 (() => {
   const me = document.currentScript;
   const base = me && me.src ? new URL(me.src).origin : '';
+  // The panel's screen (12.12): its link opens the panel in a browser, clickable, from this server. The link's
+  // href stays /api/screen.bmp (the UPS's and the printer's sections find their place by it).
+  const ekran = document.querySelector('a[href="/api/screen.bmp"]');
+  if (ekran && base && !ekran.dataset.lustro) {
+    ekran.dataset.lustro = '1';
+    ekran.textContent = 'Panel w przeglądarce (klikalny)';
+    ekran.addEventListener('click', e => { e.preventDefault(); window.open(base + '/ekran', '_blank'); });
+  }
   let root = document.getElementById('serwer');
   if (!root) { root = document.createElement('div'); root.id = 'serwer'; document.body.appendChild(root); }
   root.innerHTML =
@@ -427,7 +444,7 @@ button{background:#f5c518;color:#111;font-weight:600;border:0;margin-top:4px} bu
   }
   function where(p) {
     if (!p) return '';
-    const from = p.online === false ? 'offline' : p.src === 'lan' ? 'sieć domowa, co 5 s' : p.src === 'chmura' ? 'chmura, co 3 min' : '…';
+    const from = p.online === false ? 'offline' : p.src === 'lan' ? 'sieć domowa, co 5 s' : p.src === 'chmura' ? 'chmura, co 3 min' : p.src === 'ups' ? 'UPS przez NUT (ups.py)' : p.src === 'prusa' ? 'drukarka przez prusa-wifi (router)' : '…';
     return from + (p.w == null || p.online === false ? '' : ' · ' + p.w.toFixed(p.w < 100 ? 1 : 0).replace('.', ',') + ' W');
   }
   function build(j) {
@@ -477,6 +494,28 @@ button{background:#f5c518;color:#111;font-weight:600;border:0;margin-top:4px} bu
   $('srv-szukaj').addEventListener('click', () => call('/api/szukaj', { teraz: 1 }));
   call('/api/ustawienia');
   setInterval(() => call('/api/ustawienia'), 3000);
+  // The UPS's section (12.12, user: "pod podglad ekranu panelu daj podglad ups"): ups\ups.py serves it on port 7807
+  // of this computer; it puts itself under the panel's screen preview.
+  if (base && !window.upsWczytany) {
+    window.upsWczytany = true;
+    const u = new URL(base); u.port = '7807'; u.pathname = '/ups.js';
+    const s = document.createElement('script'); s.src = u.href; s.async = true;
+    s.onerror = () => {
+      const a = document.querySelector('a[href="/api/screen.bmp"]');
+      if (!a) return;
+      const n = document.createElement('div'); n.className = 'note'; n.style.margin = '0 0 12px';
+      n.textContent = 'UPS panel sterowania: skrypt ups.py nie odpowiada (port 7807 na serwerze).';
+      a.insertAdjacentElement('afterend', n);
+    };
+    document.head.appendChild(s);
+  }
+  // The printer's section (12.12, user: the printer's control panel under the UPS's): from this
+  // server (PrusaWeb), under the UPS's section.
+  if (base && !window.prusaWczytany) {
+    window.prusaWczytany = true;
+    const s2 = document.createElement('script'); s2.src = base + '/prusa.js'; s2.async = true;
+    document.head.appendChild(s2);
+  }
 })();
 """;
 }

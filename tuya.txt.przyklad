@@ -3,3 +3,16 @@
 region=eu
 access_id=
 access_secret=
+# Login do kamery przez RTSP/ONVIF - tylko jesli kamera go wymaga (ustawiany w aplikacji Tuya,
+# ustawienia kamery -> ONVIF). Bez tych linii serwer laczy sie z obrazem bez loginu.
+kamera_login=admin
+kamera_haslo=
+# Mini kamera (PPRPC, aplikacja np. "PPIOT"): jej adres w sieci domowej (domyslnie 192.168.0.200).
+# Wykrywanie ruchu i nagrania ustawia plik "ustawienia kamery.txt" w Documents\Nagrania mini kamery.
+mini_kamera_ip=192.168.1.50
+# UPS i drukarka na ekranie pradu: ktore gniazdko Tuya je zasila - nazwa z aplikacji Tuya albo id
+# (z tuya\urzadzenia.json). Bez tych linii kafelki UPS-a i drukarki nie znajda swoich gniazdek.
+ups_gniazdko=UPS
+prusa_gniazdko=Drukarka
+# Drukarka: adres mostu prusa-wifi (np. na routerze z OpenWrt, do ktorego drukarka jest podlaczona przez USB).
+prusa_adres=http://192.168.1.1:8080

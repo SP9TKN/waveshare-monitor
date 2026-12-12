@@ -1,0 +1,11 @@
+# ups.py - serwer NUT (np. na routerze z OpenWrt) i gniazdko Tuya, ktore wlacza UPS-a.
+# Skopiuj jako ups.txt (obok ups.py) i wpisz swoje dane. ups.txt nie trafia do repo.
+host = 192.168.1.1
+port = 3493
+ups = nazwa_ups_z_ups.conf
+monitor_login = uzytkownik_do_odczytu
+monitor_haslo = haslo_do_odczytu
+admin_login = uzytkownik_z_instcmds
+admin_haslo = haslo_admina
+# gniazdko Tuya, ktore wlacza UPS-a: nazwa z aplikacji Tuya albo id (z tuya\urzadzenia.json)
+gniazdko = UPS

@@ -21,6 +21,9 @@ draws that file.
   per minute for 24 h in tuya-wilgotnosc.json. Set from the panel: 'ustaw <id> <code> <json>'.
   They reset every LAN connection at once (4.12), so the cloud does it: commands at once, a
   check of the device 4 s after each.
+- A plug's behaviour after a power cut in the state as "relay_status", as the plug gives it: on the
+  LAN memory / on / off, from the cloud last / power_on / power_off (12.12: the UPS's plug must keep
+  its last state - the UPS script warns otherwise). Read only.
 
 One copy at a time (a localhost UDP port held as a lock). Started by the server, which starts it
 again if it stops.
@@ -36,9 +39,13 @@ LOG = os.path.join(DATA, "tuya.log")
 HISTORY = os.path.join(DATA, "tuya-historia.json")   # per plug: [minute, mean W] of the last 24 h
 HUMIDITY = os.path.join(DATA, "tuya-wilgotnosc.json")   # per dehumidifier: [minute, mean %] of the last 24 h
 DEVICES = os.path.join(HERE, "urzadzenia.json")
+# Devices deleted on the panel (12.12, 'usun <id>'): id -> name, MAC, when, and their energy and 24 h as they were
+# (to bring one back: its entry out of this file, its data back into the two files). Never read again from the list.
+DELETED = os.path.join(DATA, "usuniete.json")
 LOCK_PORT = 7801
 LAN_S, CLOUD_S, ONLINE_S, RESCAN_S = 5, 180, 900, 1800
 CONFIRM_S = 4   # a device set through the cloud is read again this much later
+CAM_LAN_RETRY = 10   # s: while the camera's LAN is down, it is tried again this often (cloud meanwhile)
 SKIP_CATEGORIES = {"cdsxj", "sp", "wf_sp"}   # cameras: no power meter
 DEHUM_CATEGORIES = {"cs"}                    # dehumidifiers: no power meter, controls of their own
 # What the panel may set on a dehumidifier (anything else is refused).
@@ -105,6 +112,7 @@ def save_json(path, obj):
 class Plug:
     def __init__(self, d):
         self.id, self.name, self.key = d["id"], d["name"], d.get("key", "")
+        self.mac = d.get("mac", "")
         self.ip, self.ver = d.get("ip", ""), d.get("version", "")
         self.dev_type = d.get("dev_type", "default")
         self.dehum = d.get("category") in DEHUM_CATEGORIES
@@ -142,6 +150,7 @@ class Plug:
         self.online = None
         self.on = None
         self.w = self.a = self.v = None
+        self.relay_status = None        # after a power cut, as the plug gives it (LAN: memory / on / off); None until heard
         self.at = 0.0                   # when the readings were taken (unix s)
         self.src = ""
         self.last_w, self.last_t = None, None   # for the energy integral
@@ -180,6 +189,9 @@ class Plug:
         one the usual 1 on/off, 18 mA, 19 W x10, 20 V x10)."""
         if self.dehum:
             return self.dehum_reading(dps)
+        rs = self.value(dps, "relay_status") if "relay_status" in self.map else dps.get("relay_status")
+        if isinstance(rs, str):
+            self.relay_status = rs
         def g(code, std, std_scale):
             dp, scale = self.map.get(code, (std, std_scale))
             v = dps.get(code, dps.get(dp))
@@ -201,7 +213,9 @@ class Poller:
     def __init__(self):
         self.cfg = config()
         data = json.load(open(DEVICES, encoding="utf-8"))
-        self.plugs = [Plug(d) for d in data["devices"] if d.get("category") not in SKIP_CATEGORIES]
+        self.gone = load_deleted()
+        self.plugs = [Plug(d) for d in data["devices"]
+                      if d.get("category") not in SKIP_CATEGORIES and d.get("id") not in self.gone]
         # Addresses of the account's other devices (the camera): never tried as a plug.
         self.other_ips = {d.get("ip") for d in data["devices"]
                           if d.get("category") in SKIP_CATEGORIES and d.get("ip")}
@@ -218,6 +232,11 @@ class Poller:
         self.cam_codes = None        # data point -> cloud code, for commands through the cloud
         self.cam_refresh_at = 0.0
         self.cam_cmds = queue.Queue()
+        # 12.12 (user: "sterowanie kamery nie dziala od strzala"): the camera's LAN port is often unreachable for
+        # minutes. While it is, commands go straight through the cloud (no 3 s LAN timeout first) and the LAN
+        # is tried again in the background every CAM_LAN_RETRY s; None = not known yet (tried first).
+        self.cam_lan_ok = None
+        self.cam_probing = False   # a background LAN try is running
         self.state_lock = threading.Lock()   # tuya-stan.json is written by both threads
         self.devices_dirty = False           # an address heard (announce) to be saved in urzadzenia.json
         self.load_cam(data)
@@ -230,6 +249,8 @@ class Poller:
             self.energy = json.load(open(ENERGY, encoding="utf-8"))
         except (OSError, ValueError):
             self.energy = {}
+        for k in self.gone:
+            self.energy.pop(k, None)
         self.lock = threading.Lock()
         self.next_cloud = self.next_online = self.next_rescan = 0.0
         self.next_energy_save = time.time() + 60
@@ -425,6 +446,7 @@ class Poller:
                     elif p is None and cam and gid == cam.get("id") and cam.get("ip") != ip:
                         self.cam = {**cam, "ip": ip}
                         self.cam_dev = None
+                        self.cam_lan_ok = None
                         log(f"kamera pod nowym adresem: {ip}")
                         self.devices_dirty = True
             except Exception:
@@ -738,12 +760,17 @@ class Poller:
                     self.commands.put((parts[1], parts[2] == "1", addr))
                 elif len(parts) == 3 and parts[0] == "kamera" and parts[1].isdigit():
                     self.cam_cmds.put((parts[1], json.loads(parts[2]), addr))
+                elif parts == ["kamera_sprawdz"]:
+                    self.cam_cmds.put(("sprawdz", None, addr))
                 elif parts and parts[0] == "ustaw" and len(text.split(None, 3)) == 4:
                     _, pid, code, value = text.split(None, 3)
                     self.commands.put((pid, ("ustaw", code, json.loads(value)), addr))
                 elif len(parts) == 2 and parts[0] == "odswiez":
                     # A dehumidifier's card opened on the panel: read it whole now (its mode is not in the batch).
                     self.commands.put((parts[1], ("odswiez",), addr))
+                elif len(parts) == 2 and parts[0] == "usun":
+                    # A plug deleted on the panel (12.12): noted in usuniete.json, then as 'przeladuj'.
+                    self.commands.put(("usun", parts[1], addr))
                 elif parts == ["przeladuj"]:
                     # A new device list (the web page's "Szukaj nowych urzadzen"): the plugs are
                     # built at start, so this copy saves its data and ends; the server starts the next.
@@ -766,6 +793,7 @@ class Poller:
         if cam is None or cam.get("id") != old.get("id") or cam.get("key") != old.get("key") or cam.get("ip") != old.get("ip"):
             self.cam_dev = None
             self.cam_codes = None
+            self.cam_lan_ok = None
             if self.cam is not None:
                 log(f"kamera: nowe dane z urzadzenia.json ({cam.get('name') if cam else 'brak kamery'})")
         self.cam = cam
@@ -828,8 +856,55 @@ class Poller:
             self.cam_dps = {**self.cam_dps, **st["dps"]}
             self.cam_at = time.time()
             self.cam_ok()
+            self.cam_lan_up()
         else:
             self.cam_failed("stan", st)
+            self.cam_lan_down()
+
+    def cam_lan_up(self):
+        if self.cam_lan_ok is False:
+            log("kamera: siec lokalna znowu odpowiada - polecenia znowu lokalnie")
+        self.cam_lan_ok = True
+
+    def cam_lan_down(self):
+        """The LAN did not answer: commands through the cloud from now on, the LAN tried again in the background."""
+        if self.cam_lan_ok is not False:
+            log(f"kamera: siec lokalna nie odpowiada - polecenia przez chmure, proba lokalnie co {CAM_LAN_RETRY} s")
+        self.cam_lan_ok = False
+        self.next_cam = time.time() + CAM_LAN_RETRY
+
+    def cam_probe_start(self):
+        """One LAN try in its own thread, so a command meanwhile is not held up by its 3 s timeout (while the LAN
+        is down only this thread talks to the camera locally; commands go to the cloud)."""
+        if self.cam_probing or self.cam is None:
+            return
+        self.cam_probing = True
+        threading.Thread(target=self.cam_probe, args=(dict(self.cam),), daemon=True, name="kamera-proba").start()
+
+    def cam_probe(self, cam):
+        try:
+            dev = tinytuya.Device(cam["id"], cam["ip"], cam["key"], version=float(cam.get("version") or 3.4))
+            dev.set_socketTimeout(3)
+            dev.set_socketRetryLimit(1)
+            try:
+                st = dev.status()
+            except Exception as e:
+                st = {"Error": str(e)}
+            finally:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+            if isinstance(st, dict) and "dps" in st and self.cam is not None and self.cam.get("id") == cam.get("id"):
+                self.cam_dps = {**self.cam_dps, **st["dps"]}
+                self.cam_at = time.time()
+                self.cam_dev = None   # a fresh connection for the next local command
+                self.cam_ok()
+                self.cam_lan_up()
+        except Exception:
+            log("kamera proba: " + traceback.format_exc().replace("\n", " | "))
+        finally:
+            self.cam_probing = False
 
     def cam_code(self, dp):
         """The cloud's code of a data point (the camera's thing model; asked once per camera)."""
@@ -848,10 +923,13 @@ class Poller:
         return self.cam_codes.get(str(dp))
 
     def cam_set(self, dp, value):
-        """A command for the camera: over the LAN, else through the cloud. 'ok' or 'blad'."""
+        """A command for the camera: over the LAN, else through the cloud - straight through the cloud while the
+        LAN is known to be down (12.12). Returns ('ok' or 'blad', the way it went)."""
         d = self.cam_device()
         if d is None:
-            return "nie ma kamery"
+            return "nie ma kamery", "-"
+        if self.cam_lan_ok is False:
+            return self.cam_cloud(dp, value), "chmura"
         try:
             r = d.set_value(int(dp), value, nowait=True)
         except Exception as e:
@@ -859,8 +937,13 @@ class Poller:
         if not (isinstance(r, dict) and r.get("Error")):
             self.cam_dps = {**self.cam_dps, str(dp): value}
             self.cam_ok()
-            return "ok"
+            self.cam_lan_up()
+            return "ok", "lokalnie"
         self.cam_failed(f"{dp}={value} lokalnie", r)
+        self.cam_lan_down()
+        return self.cam_cloud(dp, value), "chmura po bledzie lokalnym"
+
+    def cam_cloud(self, dp, value):
         code = self.cam_code(dp) if self.cam else None
         if not code:
             return "blad"
@@ -887,10 +970,29 @@ class Poller:
                     except OSError:
                         pass
                     if self.cam is not None and time.time() >= self.next_cam:
+                        if self.cam_lan_ok is False:
+                            self.next_cam = time.time() + CAM_LAN_RETRY
+                            self.cam_probe_start()
+                        else:
+                            self.next_cam = time.time() + 30
+                            self.read_cam()
+                    continue
+                if dp == "sprawdz":
+                    # The camera screen opened on the panel (12.12): which way the first press goes is known
+                    # before it comes; the cloud's codes fetched now if the cloud is the way.
+                    if self.cam is None:
+                        continue
+                    if self.cam_lan_ok is False:
+                        self.cam_probe_start()
+                    else:
                         self.next_cam = time.time() + 30
                         self.read_cam()
+                    if self.cam_lan_ok is False:
+                        self.cam_code("119")
                     continue
-                answer = self.cam_set(dp, value)
+                t0 = time.time()
+                answer, way = self.cam_set(dp, value)
+                log(f"kamera {dp}={value}: {way}, {int((time.time() - t0) * 1000)} ms, {answer}")
                 # The new value in the file BEFORE the answer: the server reads the file on it
                 # (otherwise the switch on the panel showed the old value for a few seconds).
                 try:
@@ -911,6 +1013,22 @@ class Poller:
                 pid, on, addr = self.commands.get_nowait()
             except queue.Empty:
                 return
+            if pid == "usun":
+                p = next((x for x in self.plugs if x.id == on), None)
+                if p is None:
+                    try:
+                        sock.sendto("nie ma takiego urzadzenia".encode("utf-8"), addr)
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    self.forget(p)
+                finally:
+                    try:
+                        sock.sendto(b"ok", addr)
+                    except OSError:
+                        pass
+                    os._exit(0)
             if pid == "przeladuj":
                 try:
                     self.save_histories()
@@ -945,6 +1063,17 @@ class Poller:
                 pass
             self.write_state()
 
+    def forget(self, p):
+        """'usun <id>' (12.12): the device into usuniete.json with its energy and 24 h, out of this copy's
+        files (saved now); the next copy, started by the server, leaves it out."""
+        gone = load_deleted()
+        hist = (self.hhist if p.dehum else self.hist).pop(p.id, None)
+        gone[p.id] = {"name": p.name, "mac": p.mac, "when": time.strftime("%Y-%m-%d %H:%M"),
+                      "energy": self.energy.pop(p.id, {}), "history": list(hist or [])}
+        save_json(DELETED, gone)
+        self.save_histories()
+        log(f"usuniete z panelu: {p.name} ({p.mac or p.id})")
+
     # ---------------------------------------------------------------- output
     def write_state(self):
         out, dehums = [], []
@@ -957,7 +1086,7 @@ class Poller:
                 continue
             d, m = self.kwh(p)
             out.append({"id": p.id, "name": p.name, "online": p.online, "src": p.src, "on": p.on,
-                        "w": p.w, "a": p.a, "v": p.v, "age": age,
+                        "w": p.w, "a": p.a, "v": p.v, "age": age, "relay_status": p.relay_status,
                         "today_kwh": round(d, 3), "month_kwh": round(m, 3)})
         cam = self.cam
         state = {"t": int(time.time()), "since": min((min(v.keys()) for v in self.energy.values() if v), default=""),
@@ -1043,6 +1172,14 @@ class Poller:
             end = t0 + LAN_S
             while time.time() < end and self.commands.empty():
                 time.sleep(0.1)
+
+def load_deleted():
+    """The devices deleted on the panel (usuniete.json): id -> what was kept of them."""
+    try:
+        gone = json.load(open(DELETED, encoding="utf-8"))
+        return gone if isinstance(gone, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 def main():
     lock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

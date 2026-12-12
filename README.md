@@ -16,7 +16,8 @@
 **A Waveshare ESP32-S3-Touch-LCD-7 (7", 800×480) as a wireless touch monitor and control panel for a Windows PC.**
 The desktop goes over Wi-Fi, scaled down from full resolution on the GPU; a finger on the glass is a real Windows
 touch; a video in a window plays at about 30 fps. Next to the mirror the panel has its own screens: the SDR Oxide
-scanner with its I/Q buffer, weather, the power use of Tuya smart plugs, a Tuya camera and settings. It grew out of
+scanner with its I/Q buffer, weather, the power use of Tuya smart plugs with a UPS and a 3D printer among them, two
+cameras and settings. It grew out of
 [CYD-Monitor](https://github.com/SP9TKN/cyd-monitor) (a 2.8" panel) and took over its jobs at the author's station on
 28 November 2026.
 
@@ -38,7 +39,10 @@ screenshot (<code>/api/screen.bmp</code>).</sub></p>
 | **FILM mode** | finds a window with a video by itself and sends it as JPEG bands that the panel decodes on both cores: ~30 fps on half the screen, no tearing (three frame buffers) |
 | **Scanner** | SDR Oxide: both radios with spectrum and waterfall in SDR Oxide's own palette, START / STOP / NEXT / MUTE by SDR Oxide's real scanner state, the digital-voice line (DMR talk group, D-Star) from SDR Oxide's decoder; a double tap opens the **lupa** — one radio over the whole screen (waterfall, spectrum or both), a levels bar, a BW slider, CENTER and the frequency set by finger; the I/Q buffer with a coloured timeline and the list of transmissions; a bubble with the channel on every transmission, on every screen but settings |
 | **Power** | Tuya smart plugs read on the home network every 5 s (the Tuya cloud only as a fallback): W, A, V, kWh and cost today and this month, 24 h and 30-day charts, switching on and off |
-| **Camera** | a Tuya camera over RTSP without a login; pan / tilt, night vision, privacy and the other switches |
+| **UPS** | an APC Smart-UPS read through a NUT server on the router: runtime, battery, load, mains and output, charts of the session, 24 h, 7 and 30 days, a battery assessment, tests, commands and settings; it sleeps at 0 W when its Tuya plug is switched off and wakes with it |
+| **3D printer** | a Prusa MK3S+ through a small bridge on the router: progress, time left, temperatures, the files on its card (a tap prints one), heating, homing, pause / resume / cancel, the console and charts |
+| **Cameras** | a Tuya camera over RTSP (pan / tilt, night vision, privacy and the other switches) and a small battery camera (PPRPC): live picture and sound, its SD card played back on a timeline, and **motion recording done by the server** — MP4 clips with 5 s before the motion |
+| **Panel in a browser** | `http://<server>:7804/ekran` shows exactly what the panel shows and passes clicks, holds, drags and the mouse wheel to the panel as a finger |
 | **Weather** | the weather pages of a [BresserWX](https://github.com/SP9TKN/bresser-weather-receiver) station on the home network |
 | **Settings** | on the panel, on the panel's web page and on the server's own page; light or dark theme for every screen; 180° or portrait |
 | **Shared services** | the Ulanzi D100H dial bridge and the scanner web page, taken over from CYD-Monitor |
@@ -64,6 +68,46 @@ both). Two fingers zoom up to 10×.</sub></p>
 | <img src="docs/images/power-card-light.png" width="400" alt="One plug's card"><br>**One plug** — readings, 24 h and 30-day charts, switching on and off (light theme; name and readings blurred) | <img src="docs/images/settings-light.png" width="400" alt="Settings screen, light theme"><br>**Settings** — sliders take the value when the finger lifts; the list scrolls |
 
 The camera screen is not shown here: it looks into the author's home.
+
+### UPS and 3D printer
+
+Both sit on the power screen as two more tiles, next to the plugs that feed them; a tap opens a card laid out like a
+plug's: the readings on the left, tabs on the right. The same two control panels are on the panel's web page.
+
+<p align="center"><img src="docs/images/power-ups-printer.png" width="80%" alt="The power screen with the UPS tile and the printer tile; the other plugs blurred"></p>
+<p align="center"><sub>The power screen: top right the UPS (charge, runtime, its own load), bottom the printer's tile
+(progress, nozzle and bed, time left). The other plugs, the sums and the file's name are blurred.</sub></p>
+
+| | |
+|---|---|
+| <img src="docs/images/ups-card-charts.png" width="400" alt="UPS card, charts"><br>**UPS — charts**: mains voltage, the printer's power next to the power taken from the plug (the difference is the UPS's own loss), battery charge, voltage and temperature, for the session, 24 h, 7 or 30 days | <img src="docs/images/ups-card-history.png" width="400" alt="UPS card, history"><br>**UPS — history**: the print sessions, what the UPS itself used, the battery's assessment (from its tests and runtime over time) and the events |
+| <img src="docs/images/ups-card-commands.png" width="400" alt="UPS card, commands"><br>**UPS — commands**: battery tests, the LED and beeper test, the printer's power (the UPS's output) on, off or restarted, sleep now; the risky ones need a second tap | <img src="docs/images/printer-card.png" width="400" alt="Printer card, the print"><br>**Printer — the print**: progress, time left and the end, the temperatures, the power; pause and cancel |
+| <img src="docs/images/printer-card-charts.png" width="400" alt="Printer card, charts"><br>**Printer — charts**: nozzle and bed (dashed: the set temperature) and the plug's power, for the session, the print or 24 h | <img src="docs/images/web-panel-mirror.png" width="400" alt="The panel in a browser"><br>**The panel in a browser** (`/ekran`): the panel's bar and picture; a click is a tap on the panel |
+
+<p align="center">
+  <img src="docs/images/web-ups.png" width="45%" alt="The UPS control panel on the web page">
+  <img src="docs/images/web-printer.png" width="45%" alt="The printer control panel on the web page">
+</p>
+<p align="center"><sub>The same on the panel's web page: the UPS (left) and the printer (right), each folded into one status
+line until opened.</sub></p>
+
+How the UPS is kept: it stays off most of the time (it draws about 30 W itself) and its Tuya plug switches it on only
+for printing. While the plug is on, `ups\ups.py` reads it every 5 s; when the plug goes off, the UPS goes onto its
+battery, the script measures the battery's voltage drop under load for a moment and then sends the UPS to sleep
+(`shutdown.return`): 0 W, the battery is not drained, and the output comes back by itself when the plug is switched on
+again. It only ever does that when the plug was just switched off on the home network **and** the UPS is on battery —
+a power cut with the plug on is an event, never a reason to sleep.
+
+### Mini camera: motion recording on the server
+
+The small battery camera records to its own card all the time (a ring of about two hours) and reports motion only
+to its vendor's cloud. So the server watches the live picture itself: every 0.4 s a frame shrunk to 80×60 grey is
+compared with a slowly following background (a change of the whole picture's brightness, as when the night vision
+switches, is taken out), and when more than 1.2 % of it changed twice in a row an MP4 clip starts — with the 5 s before
+the motion and until 30 s after the last one, at most 10 minutes. The clips are kept for 30 days. Every number is in a
+plain text file next to the recordings (`ustawienia kamery.txt`, read again within 5 s of a change), and the motion
+times show as orange marks on the panel's timeline of the card's recordings. The camera stays on its charger: on
+battery it sleeps and wakes only for its app.
 
 ## Quick start — ready-made files
 
@@ -247,8 +291,16 @@ the choice is remembered.
 3. `py -3 -m pip install tinytuya`, then `py -3 tuya\urzadzenia.py` fetches the devices and their local keys into
    `tuya\urzadzenia.json` (later the **Szukaj nowych urządzeń** button on the server's page does the same).
 4. The server starts `tuya\poller.py` by itself. For the camera screen put `ffmpeg.exe` into `tools\ffmpeg\`.
+5. **UPS** (optional): a NUT server that sees the UPS (for example on an OpenWrt router with the UPS on its USB); copy
+   `ups\ups.txt.przyklad` to `ups\ups.txt` and fill in its address, the UPS's name, the logins and `gniazdko` — the
+   Tuya plug that feeds the UPS (its name in the app or its id). Put the same plug into `tuya.txt` as `ups_gniazdko`.
+   The server starts `ups\ups.py` by itself.
+6. **3D printer** (optional): `prusa_adres` in `tuya.txt` — the address of the prusa-wifi bridge the printer is
+   plugged into (a separate program, not in this repository) — and `prusa_gniazdko`, the printer's plug.
+7. **Mini camera** (optional): `mini_kamera_ip` in `tuya.txt`; the motion recording's settings are made on the first
+   start in `Documents\Nagrania mini kamery\ustawienia kamery.txt`, with an explanation of every line.
 
-`tuya.txt` and `urzadzenia.json` hold the keys to your devices: both are in `.gitignore`.
+`tuya.txt`, `ups\ups.txt` and `urzadzenia.json` hold the keys to your devices: all three are in `.gitignore`.
 
 ## Settings
 
@@ -288,7 +340,9 @@ backlight, scaling, two-finger mode and Wi-Fi to the panel.
 | UDP 7797 | discovery (`WSMON?` / `WSMON!`) |
 | TCP 7798 | control: settings, touches, frames when UDP is down |
 | UDP 7799 / 7800 | pixels (server / panel) |
-| TCP 7804 | the server's settings page and its API |
+| TCP 7804 | the server's settings page and its API; `/ekran` — the panel in a browser |
+| TCP 7807 | the UPS's page and its API (`ups\ups.py`) |
+| UDP 127.0.0.1:7806 | `ups.py`'s lock and command channel |
 | TCP 7793 | the scanner web page (with `--uslugi`) |
 | 127.0.0.1:7792 | the Ulanzi dial bridge (with `--uslugi`) |
 | UDP 127.0.0.1:7801 | the Tuya poller's lock and command channel |

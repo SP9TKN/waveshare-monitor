@@ -66,6 +66,11 @@ internal sealed class FileTeeWriter : System.IO.TextWriter
             var writer = new System.IO.StreamWriter(stream) { AutoFlush = false };
             writer.WriteLine($"--- start {DateTime.Now:yyyy-MM-dd HH:mm:ss} ---");
             writer.Flush();
+            // 12.12 (user: beeping from the PC speaker every ~18 s on the camera screen): the hidden console
+            // used the Polish OEM code page 852, where "…" (U+2026) and "•" best-fit to 0x07 = BEL, so every
+            // "szukam kamery…" line rang Windows' Default Beep. UTF-8 has no such mapping.
+            try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); }
+            catch (Exception e) when (e is System.IO.IOException or System.Security.SecurityException) { }
             Console.SetOut(new FileTeeWriter(Console.Out, writer));
         }
         catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
@@ -81,6 +86,12 @@ internal sealed class Options
 {
     public string MonitorSpec { get; set; } = "primary";
     public int    TargetFps   { get; set; } = 30;
+    /// <summary>
+    /// The mirror's frame rate while nobody is there: no keyboard or mouse on the computer and no touch
+    /// on the panel for 2 minutes. Any input brings TargetFps back at once. 0 = off. (7.12: at night a
+    /// waterfall or a clock on the desktop kept the mirror at 20 frames a second for nobody.)
+    /// </summary>
+    public int    IdleFps     { get; set; } = 15;
     // Tuning knobs, not preferences: take effect for the run they are passed
     // on and are never written to settings.json — otherwise one measurement
     // (a 40 KB frame test) quietly became every later run's behaviour.
@@ -239,6 +250,8 @@ internal static class Program
           --monitor <spec>   numer (1,2,...), \\.\DISPLAYn, albo fragment nazwy
                              sterownika, np. "virtual". Domyslnie: glowny ekran.
           --fps <n>          docelowa liczba klatek (domyslnie 30)
+          --fps-bezczynny <n> klatki lustra, gdy 2 min nikt nie rusza komputera ani panelu
+                             (domyslnie 15, 0 = zawsze --fps); zapamietywane
           --inflight <1..8>  ile klatek naraz czeka na potwierdzenie panelu, gdy piksele
                              ida przez TCP (domyslnie 2)
           --frame-kb <8..128> najwiekszy rozmiar jednej klatki w kB (domyslnie 40)
@@ -329,6 +342,7 @@ internal static class Program
                     opt.Virtual = false;
                     break;
                 case "--fps": if (int.TryParse(Next(), out int f)) opt.TargetFps = Math.Clamp(f, 1, 60); break;
+                case "--fps-bezczynny": if (int.TryParse(Next(), out int fi)) opt.IdleFps = Math.Clamp(fi, 0, 60); break;
                 case "--inflight": if (int.TryParse(Next(), out int inf)) opt.InFlight = Math.Clamp(inf, 1, 8); break;
                 case "--frame-kb": if (int.TryParse(Next(), out int fkb)) opt.FrameKb = Math.Clamp(fkb, 8, 128); break;
                 case "--jpeg": if (int.TryParse(Next(), out int jq)) opt.JpegQuality = Math.Clamp(jq, 0, 100); break;
@@ -437,6 +451,8 @@ internal static class Program
         // The weather templates' photos kept fresh from now on, so the weather screen opens on current ones (4.12).
         WeatherHistory.Start();
         WeatherPages.Start();
+        // The mini camera is watched for motion from the start, panel or not (9.12, CameraScreen.Ruch.cs).
+        CameraScreen.StartMini();
         // The Tuya plugs are read whether a panel is connected or not (28.11, user): the energy
         // counted per day and month must not stop while the panel is off. A panel session asks too;
         // KeepRunning checks at most every 30 s and the program runs one copy only.

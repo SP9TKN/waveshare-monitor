@@ -73,6 +73,7 @@ internal sealed class DeviceSession : IDisposable
     // effect -- and a skipped frame would never be retried.
     private volatile ScaleMode _scale;
     private volatile bool _paused;
+    private volatile bool _holdPause;   // OPT_PAUSE: a firmware upload, or the panel's screen out
     private volatile bool _forceFull = true;
     private bool _wasBlack;   // frame loop only; edge-detects the probe above
     private int _refreshRequests;   // OPT_REFRESH received since the last stats line
@@ -240,8 +241,7 @@ internal sealed class DeviceSession : IDisposable
             foreach (var (ch, _, cv) in CopyCanvas())
                 if (cpx >= cv.Left && cpx < cv.Right && cpy >= cv.Top && cpy < cv.Bottom) return ch;
             var (x, y) = PanelToDesktop(cpx, cpy);
-            IntPtr h = Native.WindowFromPoint(new Native.POINT { X = (int)x, Y = (int)y });
-            return h == IntPtr.Zero ? 0 : Native.GetAncestor(h, Native.GA_ROOT);
+            return TopWindowAt((int)x, (int)y);
         };
         // SDR Oxide's windows stay lossless, never film (2.12, see TileEncoder.NoFilmWindow).
         _enc.NoFilmWindow = IsOxideWindow;
@@ -564,11 +564,28 @@ internal sealed class DeviceSession : IDisposable
 
     // unsafe only here: the capture surface is handed over as a raw pointer, and
     // `await` is not allowed in an unsafe context, so the class itself must not be.
+    // Two minutes with no keyboard or mouse on the computer and no touch on the panel; looked up four
+    // times a second, not every frame.
+    private const long NobodyAfterMs = 120_000;
+    private long _idleCheckAt;
+    private bool _idleNow;
+
+    private bool NobodyThere()
+    {
+        if (_opt.IdleFps <= 0 || _opt.IdleFps >= _opt.TargetFps) return _idleNow = false;
+        long t = Environment.TickCount64;
+        if (t - _idleCheckAt < 250) return _idleNow;
+        _idleCheckAt = t;
+        long touchAgo = t - Volatile.Read(ref _lastTouchTick);
+        return _idleNow = touchAgo >= NobodyAfterMs && Native.InputIdleMs() >= NobodyAfterMs;
+    }
+
     private unsafe void FrameLoop(CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
         double frameMs = 1000.0 / _opt.TargetFps;
         double next = 0;
+        using var hiRes = new HiResTimer();
 
         // Going quiet for 4s trips the device's own inbound-read timeout (see
         // readExact in the firmware), which tears the TCP link down and
@@ -673,6 +690,8 @@ internal sealed class DeviceSession : IDisposable
             // for as long as the scanner page is open.
             if (_paused)
             {
+                // The plugs' day and month are counted while the screen is out too (it can stay out all night).
+                PowerScreen.KeepRunning();
                 // Nothing is being captured, but the device's timeout doesn't
                 // know that — it only sees a socket that stopped talking.
                 if (now - lastSentMs >= IdleKeepaliveMs && !Send(0, 0, now)) break;
@@ -683,13 +702,17 @@ internal sealed class DeviceSession : IDisposable
 
             if (now < next)
             {
-                // Sleep in whole milliseconds and spin the remainder: Thread
-                // Sleep's resolution is a scheduler tick, and rounding a 33 ms
-                // period up to the next tick is what turns a steady 30 fps into
-                // a visibly uneven 25.
-                int ms = (int)(next - now) - 1;
-                if (ms > 0) Thread.Sleep(ms);
-                while (sw.Elapsed.TotalMilliseconds < next) Thread.SpinWait(60);
+                // Slept to the frame's time on the high-resolution timer (6.12: the spin below took a
+                // third of this loop's processor time - every wait at the flow-control gate is one).
+                // Without that timer, as before: sleep in whole milliseconds and spin the remainder,
+                // since Thread.Sleep's resolution is a scheduler tick, and rounding a 33 ms period up
+                // to the next tick is what turns a steady 30 fps into a visibly uneven 25.
+                if (!hiRes.Sleep((long)((next - now) * 1000)))
+                {
+                    int ms = (int)(next - now) - 1;
+                    if (ms > 0) Thread.Sleep(ms);
+                    while (sw.Elapsed.TotalMilliseconds < next) Thread.SpinWait(60);
+                }
                 now = sw.Elapsed.TotalMilliseconds;
             }
             // A repaint still owing rows goes out as fast as the device will
@@ -709,7 +732,9 @@ internal sealed class DeviceSession : IDisposable
             if (_enc.RepaintPending) next = now;
             else
             {
-                next = Math.Max(next, now - frameMs) + frameMs;
+                // Nobody at the computer or the panel: the mirror at Options.IdleFps (7.12).
+                double periodMs = _screen == PanelScreens.Monitor && NobodyThere() ? 1000.0 / _opt.IdleFps : frameMs;
+                next = Math.Max(next, now - periodMs) + periodMs;
             }
 
             // The OSD closing (or any setting that invalidates the reference
@@ -809,6 +834,7 @@ internal sealed class DeviceSession : IDisposable
                 // One of the panel's own screens, drawn here instead of the monitor.
                 if (screen == PanelScreens.Weather) WeatherPages.Want(_opt.WeatherIndex);
                 if (screen == PanelScreens.Camera) CameraScreen.Want();
+                if (screen == PanelScreens.Power) PowerScreen.Want();   // a finger held on the Prusa card's list (12.12)
                 if (screen == PanelScreens.Scanner)
                 {
                     ScannerScreen.Want();
@@ -870,12 +896,18 @@ internal sealed class DeviceSession : IDisposable
                     : screen == PanelScreens.Scanner ? (_panelOverlay || !ScannerScreen.PanelWaterfall ? ScanBubble.Corner : ScanBubble.ScannerRadios)
                     : screen == PanelScreens.Camera ? ScanBubble.TopLeft : ScanBubble.Corner;
                 ScanBubble.Apply(pops, bubbleMode, _cur, _proc.SoftRgb, _proc.Lut);
+                // Drawn over the processed picture: the next frame makes these places again from the source.
+                for (int k = 0; k < ScanBubble.PlacedCount; k++) _proc.Redo(ScanBubble.Placed(k));
             }
+
+            // The panel in a browser (12.12, PanelWeb): the picture as it goes to the panel, before it is turned.
+            PanelWeb.Frame(_cur);
 
             // The panel upside down: the whole picture turned by 180 degrees (the panel turns its bar,
             // its touch and the waterfall rows itself). Standing upright: scaled and turned.
             if (_opt.Rotate90) Portrait(_cur, _proc.SoftRgb);
             else if (_opt.Rotate180) Turn180(_cur, _proc.SoftRgb);
+            if (_opt.Rotate90 || _opt.Rotate180) _proc.Invalidate();   // turned in place, as above
 
             // The scanner cards' bubbles over the panel's own waterfall: taken from the finished picture.
             if (_panelOverlay)
@@ -987,6 +1019,7 @@ internal sealed class DeviceSession : IDisposable
                               $"bez zmian {statNoChange / secs,4:F1}/s  " +
                               $"Windows rysuje {PresentsDelta() / secs,4:F1}/s  " +
                               $"panel gubil {Interlocked.Exchange(ref _refreshRequests, 0)}" +
+                              (_idleNow && _screen == PanelScreens.Monitor ? $"  nikogo nie ma: lustro {_opt.IdleFps} kl./s" : "") +
                               (_enc.FilmActive
                                   ? $"  FILM {statFilm / secs,4:F1}/s [{_enc.FilmTx0},{_enc.FilmTy0} {_enc.FilmTw}x{_enc.FilmTh}] q{_film!.Quality} kod {_film.LastEncodeMs,4:F1} ms (max {_film.MaxEncodeMs,4:F1})"
                                   : "") +
@@ -1500,7 +1533,7 @@ internal sealed class DeviceSession : IDisposable
         10 => (int)Math.Round(_opt.PricePln * 100),
         11 => _opt.WeatherDark ? 1 : 0,
         _ when row >= PanelScreens.PlugRow0 && PowerScreen.AllPlugs is { } all && row - PanelScreens.PlugRow0 < all.Count
-            => PowerScreen.PositionOf(all[row - PanelScreens.PlugRow0].Id),
+            => all[row - PanelScreens.PlugRow0].Id == PanelScreens.PendingDelete ? 0 : PowerScreen.PositionOf(all[row - PanelScreens.PlugRow0].Id),
         _ => 0,
     };
 
@@ -1513,7 +1546,7 @@ internal sealed class DeviceSession : IDisposable
         if (row < 0 || row >= rows.Length) return;
         lock (_webLock)
         {
-            if (rows[row].Options is null) SetSlider(row, Math.Clamp(value, rows[row].Min, rows[row].Max), true);
+            if (rows[row].Options is null) SetSlider(row, Math.Clamp(value, rows[row].Min, rows[row].Max), true, fromPanel: false);
             else if (value >= 0 && value < rows[row].Options!.Length && value != SettingValue(row)) ApplySetting(row, value);
         }
     }
@@ -1537,6 +1570,30 @@ internal sealed class DeviceSession : IDisposable
         _opt.PlugOrder = order;
         PowerScreen.Hidden = new HashSet<string>(_opt.HiddenPlugs);
         PowerScreen.Order = new List<string>(order);
+    }
+
+    /// <summary>
+    /// "usuń" below a plug's places (12.12, user: "do ws serwer dobuduj usuwanie gniazdek, jak są pozycje - to
+    /// na dole na liście pozycji daj usuń"): the plug off the power screen and out of the options (its place,
+    /// hidden, what hangs on it goes to the wall); the poller puts it in usuniete.json - its energy and 24 h kept
+    /// there, so it can be brought back - and is started anew without it ('usun &lt;id&gt;').
+    /// </summary>
+    private void DeletePlug(string id, string name)
+    {
+        if (id is PowerScreen.UpsId or PowerScreen.PrusaId) return;   // the UPS's tile: no Tuya plug to delete (12.12), only hidden
+        _opt.HiddenPlugs.Remove(id);
+        _opt.PlugOrder.Remove(id);
+        var parents = new Dictionary<string, string>(_opt.PlugParents);
+        parents.Remove(id);
+        foreach (var k in parents.Where(kv => kv.Value == id).Select(kv => kv.Key).ToList()) parents.Remove(k);
+        _opt.PlugParents = parents;
+        _opt.Save();
+        PowerScreen.Hidden = new HashSet<string>(_opt.HiddenPlugs);
+        PowerScreen.Order = new List<string>(_opt.PlugOrder);
+        PowerScreen.Parents = new Dictionary<string, string>(parents);
+        PowerScreen.Forget(id);
+        Task.Run(() => PowerScreen.RestartPoller("usun " + id));
+        Console.WriteLine($"\n  [ustawienia] usunięte gniazdko: {name}");
     }
 
     /// <summary>A button on the panel's settings screen: applied here, and the panel told what changed.</summary>
@@ -1583,7 +1640,7 @@ internal sealed class DeviceSession : IDisposable
     /// changes once, when the finger lifts (commit) - 27.11 every step repainted the whole picture
     /// and the bar, dozens of times a second ("artefakty, ekran mruga").
     /// </summary>
-    private void SetSlider(int row, int v, bool commit)
+    private void SetSlider(int row, int v, bool commit, bool fromPanel = true)
     {
         if (!commit)
         {
@@ -1591,6 +1648,15 @@ internal sealed class DeviceSession : IDisposable
             return;
         }
         _slideShown = int.MinValue;
+        // A plug's "Usunąć …?" answered (12.12): "tak, usuń" deletes it, "nie, zostaw" leaves it as it was.
+        if (row >= PanelScreens.PlugRow0 && PowerScreen.AllPlugs is { } pa && row - PanelScreens.PlugRow0 < pa.Count
+            && pa[row - PanelScreens.PlugRow0].Id == PanelScreens.PendingDelete)
+        {
+            var (pid, pname) = pa[row - PanelScreens.PlugRow0];
+            PanelScreens.PendingDelete = null;
+            if (v == 1) DeletePlug(pid, pname);
+            return;
+        }
         if (v == SettingValue(row)) return;
         switch (row)
         {
@@ -1602,9 +1668,19 @@ internal sealed class DeviceSession : IDisposable
             case 8: _opt.ScanPopS = v; break;
             case 10: _opt.PricePln = v / 100.0; PowerScreen.Price = _opt.PricePln; break;
             default:
-                // A plug's place on the power screen (0 = hidden).
+                // A plug's place on the power screen (0 = hidden), or "usuń" below the places (12.12).
                 if (row >= PanelScreens.PlugRow0 && PowerScreen.AllPlugs is { } all && row - PanelScreens.PlugRow0 < all.Count)
-                    PlacePlug(all[row - PanelScreens.PlugRow0].Id, v);
+                {
+                    var (id, name) = all[row - PanelScreens.PlugRow0];
+                    if (v >= PanelScreens.PlugDeleteValue(all.Count))
+                    {
+                        // Not yet: the row asks "Usunąć …?" - on the panel with its list open at once.
+                        PanelScreens.PendingDelete = id;
+                        if (fromPanel) PanelScreens.OpenListAt(row, 0);
+                        return;
+                    }
+                    PlacePlug(id, v);
+                }
                 else return;
                 break;
         }
@@ -1694,14 +1770,20 @@ internal sealed class DeviceSession : IDisposable
         }
     }
 
+    private System.Drawing.Rectangle[] _exactDone = Array.Empty<System.Drawing.Rectangle>();
+
     private unsafe void ProcessScreen(int[] px)
     {
+        // Process redoes only rows whose source changed; pixels written past it in areas that moved
+        // since would otherwise stay in their exact colours (6.12).
+        var exact = _screen == PanelScreens.Scanner ? ScannerScreen.ExactAreas : Array.Empty<System.Drawing.Rectangle>();
+        if (!exact.AsSpan().SequenceEqual(_exactDone)) { _proc.Invalidate(); _exactDone = exact; }
         fixed (int* p = px) _proc.Process((uint*)p, _cur);
         // Areas in their exact colours, past the picture's curve (3.12): the scanner's waterfall legend is
         // the waterfall's own palette, which the panel draws without the curve too.
         if (_screen != PanelScreens.Scanner) return;
         double k = _proc.Brightness / 100.0;   // the panel's one brightness, as the waterfall's colours take it
-        foreach (var r in ScannerScreen.ExactAreas)
+        foreach (var r in exact)
             for (int y = Math.Max(0, r.Top); y < Math.Min(Proto.H, r.Bottom); y++)
                 for (int x = Math.Max(0, r.Left); x < Math.Min(Proto.W, r.Right); x++)
                 {
@@ -1737,6 +1819,8 @@ internal sealed class DeviceSession : IDisposable
                 if (_screen == PanelScreens.Scanner) ScannerScreen.PressDown(x, y);
                 _scrolling = false;
                 if (_screen == PanelScreens.Camera) CameraScreen.Down(x, y);
+                // A finger held still on a file of the Prusa card's list asks to delete it (12.12, PowerScreen.Want).
+                if (_screen == PanelScreens.Power) PowerScreen.HoldDown(x, y);
                 _scrollBar = (_screen == PanelScreens.Settings && PanelScreens.OnScrollBar(x, y))
                           || (_screen == PanelScreens.Power && PowerScreen.OnViewScrollBar(x, y))
                           || (_screen == PanelScreens.Scanner && ScannerScreen.OnBufScrollBar(x, y));
@@ -1745,8 +1829,13 @@ internal sealed class DeviceSession : IDisposable
                 // An open drop-down list takes every finger: nothing under it moves or scrolls.
                 _listTouch = _screen == PanelScreens.Settings && PanelScreens.OpenList >= 0;
                 if (_listTouch) { _slideRow = -1; _scrollBar = false; _scroll0 = PanelScreens.ListScroll; }
+                // The button under the finger lit blue while it holds it (12.12, PressLight; the scanner lights its own).
+                if (_screen is PanelScreens.Power or PanelScreens.Settings or PanelScreens.Weather or PanelScreens.Camera
+                    && _slideRow < 0 && !_priceSlide && !_listTouch && !_scrollBar) PressLight.Down(x, y);
             }
             _stX = x; _stY = y;
+            PressLight.Move(x, y);
+            PowerScreen.HoldMove(x, y);
             if (_scanSlide >= 0)
             {
                 ScannerScreen.Slide(_scanSlide, x, y, false);
@@ -1799,6 +1888,7 @@ internal sealed class DeviceSession : IDisposable
                 int dyNow = y - _stY0;
                 ScannerScreen.BufScroll = _scrollBar ? _scroll0 + (int)(dyNow * ScannerScreen.BufScrollRatio) : _scroll0 - dyNow;
             }
+            if (_scrolling) PressLight.Cancel();
             return;
         }
         if (!_stDown) return;
@@ -1806,6 +1896,9 @@ internal sealed class DeviceSession : IDisposable
         // The camera stops when the finger lifts, whatever else the touch turns out to be; a lit button goes out.
         CameraScreen.Up();
         ScannerScreen.PressUp();
+        PowerScreen.HoldUp();
+        // A tap keeps its button lit a moment; anything else (a scroll, a cancel, a hold too long for a tap) puts it out.
+        if (cancel || _scrolling || now - _stT0 >= 800) PressLight.Cancel(); else PressLight.Up();
         if (_scanSlide >= 0)
         {
             // Where the finger was last is what it chose, even when the touch got cancelled.
@@ -1835,7 +1928,7 @@ internal sealed class DeviceSession : IDisposable
                     PanelScreens.OpenListAt(-1, 0);
                     SetSlider(listRow, v, true);
                 }
-                else if (!PanelScreens.InList(_stX0, _stY0)) PanelScreens.OpenListAt(-1, 0);
+                else if (!PanelScreens.InList(_stX0, _stY0)) { PanelScreens.OpenListAt(-1, 0); PanelScreens.PendingDelete = null; }
             }
             return;
         }
@@ -1890,6 +1983,38 @@ internal sealed class DeviceSession : IDisposable
             }
         }
     }
+
+    /// <summary>For the panel in a browser (PanelWeb, 12.12): what the panel's bar shows, and where the panel is.</summary>
+    internal (int Screen, bool Off, bool ScannerPage, bool Dark, bool Muted, bool Zoomed, int Turn, string? Ip) WebState
+    {
+        get
+        {
+            double z;
+            lock (_viewLock) z = _zoom;
+            string? ip = null;
+            try { ip = (_client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString(); }
+            catch (ObjectDisposedException) { }
+            int screen = _screen;
+            return (screen, _holdPause, _scannerOpen, _opt.DarkTheme, _muteShown,
+                    z > 1.0001 || (screen == PanelScreens.Scanner && ScannerScreen.WaterZoom),
+                    _opt.Rotate90 ? 90 : _opt.Rotate180 ? 180 : 0, ip);
+        }
+    }
+
+    /// <summary>The picture's brightness in % (PanelWeb: the panel's exact colours - waterfalls, spectrum lines - take it too).</summary>
+    internal int WebBright => _proc.Brightness;
+
+    /// <summary>PanelWeb's mouse (12.12): on the monitor screen only; x, y = the picture's pixels (800 x 448, as the page shows it).</summary>
+    internal bool WebMouse(string kind, double px, double py, int wheel)
+    {
+        if (_screen != PanelScreens.Monitor || _holdPause) return false;
+        var (dx, dy) = PanelToDesktop(px, py);
+        TouchInjector.WebMouse(kind, dx, dy, wheel);
+        return true;
+    }
+
+    /// <summary>The picture's curve (PanelWeb's bar: the firmware draws its bar through it, barLutBuild).</summary>
+    internal (int Bright, int Contrast, int Gamma) WebCurve => (_proc.Brightness, _proc.Contrast, _proc.Gamma);
 
     private (double X, double Y) PanelToDesktop(double px, double py)
     {
@@ -2111,6 +2236,40 @@ internal sealed class DeviceSession : IDisposable
     private volatile bool _glideCancel;        // two fingers or LUPA moved the view themselves
     private static double Mid(double v, double lo, double hi) => lo > hi ? (lo + hi) / 2 : Math.Clamp(v, lo, hi);
     private (int, int, int) _lastView = (int.MinValue, 0, 0);
+
+    // The top-level window shown at a desktop point, for the film's rules (TileEncoder.WindowAt): looked
+    // up in a list of the visible top-level windows, front to back, read again at most every 250 ms
+    // (~0.3 ms). Asking WindowFromPoint instead sends a hit-test message to the window's own thread:
+    // 0.24 ms a call, and the rules ask for a row of 50 tiles every frame - a quarter of the frame
+    // loop's time (6.12, measured; the list gave the same window as WindowFromPoint for all 1400 tiles).
+    private readonly List<(nint H, Native.RECT R)> _zWins = new();
+    private long _zWinsAt = long.MinValue;
+    private Native.EnumWindowsProc? _zWinsProc;
+
+    private nint TopWindowAt(int x, int y)
+    {
+        long now = Environment.TickCount64;
+        if (now - _zWinsAt >= 250)
+        {
+            _zWinsAt = now;
+            _zWins.Clear();
+            _zWinsProc ??= (h, _) =>
+            {
+                if (!Native.IsWindowVisible(h) || Native.IsIconic(h)) return true;
+                // On another virtual desktop, or an app's hidden window: not on the screen.
+                if (Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out int cloaked, 4) == 0 && cloaked != 0) return true;
+                // Click-through overlays: WindowFromPoint looks past them too.
+                long ex = (long)Native.GetWindowLongPtr(h, Native.GWL_EXSTYLE);
+                if ((ex & Native.WS_EX_TRANSPARENT) != 0 && (ex & Native.WS_EX_LAYERED) != 0) return true;
+                if (Native.GetWindowRect(h, out var r) && r.Right > r.Left && r.Bottom > r.Top) _zWins.Add((h, r));
+                return true;
+            };
+            Native.EnumWindows(_zWinsProc, IntPtr.Zero);
+        }
+        foreach (var (h, r) in _zWins)
+            if (x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom) return h;
+        return 0;
+    }
 
     // Whether a window is SDR Oxide's (TileEncoder.NoFilmWindow), by its process; each process's
     // name is looked up once (the capture loop asks for a row of tiles every frame).
@@ -2574,7 +2733,11 @@ internal sealed class DeviceSession : IDisposable
                 return;   // ApplyResolution confirms and saves itself
 
             case Proto.OptPause:
-                _paused = value != 0;
+                // The panel's own hold: a firmware upload, or its screen put out (6.12) - kept apart
+                // from the scanner page, so the page closing by itself does not start the pictures
+                // again for a dark screen.
+                _holdPause = value != 0;
+                _paused = _holdPause || _scannerOpen;
                 if (!_paused) { _forceFull = true; _resumeAckReset = true; }
                 return;
 
@@ -2583,9 +2746,9 @@ internal sealed class DeviceSession : IDisposable
                 // and no finger may stay down in Windows under it.
                 _scannerOpen = value != 0;
                 if (_scannerOpen) TouchInjector.ReleaseAll(cancel: true);
-                _paused = value != 0;
-                _scanner?.PageOpened(_paused);
-                ScannerWeb.PanelPage(_paused);
+                _paused = _holdPause || _scannerOpen;
+                _scanner?.PageOpened(_scannerOpen);
+                ScannerWeb.PanelPage(_scannerOpen);
                 if (!_paused) { _forceFull = true; _resumeAckReset = true; }
                 return;
 
@@ -2634,6 +2797,7 @@ internal sealed class DeviceSession : IDisposable
                 PanelScreens.OpenListAt(-1, 0);   // an open drop-down list does not wait for the next visit
                 ScannerScreen.ZoomOff();          // nor the lupa's waterfall
                 ScannerScreen.ResetTouch();       // nor a finger
+                PressLight.Cancel();              // nor a lit button
                 // Off the scanner the panel's stores of the lupa get no rows: a picture of their own next time
                 // (3.12, review: the old store came back joined to the new rows, a hidden jump in time).
                 if (_screen != PanelScreens.Scanner) ScannerScreen.StoresReset();

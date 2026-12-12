@@ -424,10 +424,10 @@ internal sealed class TileEncoder
             // tile's change is noted - the bands that go are picked by it (FilmBandChanged); 27.11
             // without it only a band or two went a frame, the rest stayed old ("masakra").
             bool any = false;
+            DiffTiles(cur, _lastCap, _movedNow);
             for (int t = 0; t < _fhist.Length; t++)
             {
-                bool moved = TileDiffers(cur, _lastCap, t % Proto.TilesX, (t / Proto.TilesX) * Proto.TileH);
-                _movedNow[t] = moved;
+                bool moved = _movedNow[t];
                 if (moved) { _lastMove[t] = _frameNo; any = true; }
             }
             Array.Copy(cur, _lastCap, cur.Length);
@@ -454,11 +454,11 @@ internal sealed class TileEncoder
         RefreshNoFilm();
         int x0 = Proto.TilesX, y0 = Proto.TilesY, x1 = -1, y1 = -1, n = 0, nIn = 0;
         bool movedIn = false;
+        DiffTiles(cur, _lastCap, _movedNow);
         for (int t = 0; t < _fhist.Length; t++)
         {
             int tx = t % Proto.TilesX, ty = t / Proto.TilesX;
-            bool moved = TileDiffers(cur, _lastCap, tx, ty * Proto.TileH);
-            _movedNow[t] = moved;
+            bool moved = _movedNow[t];
             if (moved) _lastMove[t] = _frameNo;
             _fhist[t] = (ushort)((_fhist[t] << 1) | (moved ? 1 : 0));
             bool inRect = InFilm(tx, ty);
@@ -698,14 +698,16 @@ internal sealed class TileEncoder
         // The tiles' own history moves only on frames that send tiles (at most 30 a second):
         // its counts (RefineAfterFrames, MotionMinFrames, video mode) mean what they always did.
         if (tiles)
+        {
+            DiffTiles(cur, prev, _changedAll);
             for (int t = 0; t < _changedAll.Length; t++)
             {
-                bool changed = TileDiffers(cur, prev, t % Proto.TilesX, (t / Proto.TilesX) * Proto.TileH);
-                _changedAll[t] = changed;
+                bool changed = _changedAll[t];
                 if (changed) _still[t] = 0;
                 else if (_still[t] < byte.MaxValue) _still[t]++;
                 _history[t] = (byte)((_history[t] << 1) | (changed ? 1 : 0));
             }
+        }
         UpdateFilm(cur);
         if (forceFull && FilmActive) FilmMoved = FilmFull = true;
         if (!tiles) { PayloadLength = 0; return; }
@@ -884,9 +886,58 @@ internal sealed class TileEncoder
         }
     }
 
+    /// <summary>
+    /// For every tile, whether <paramref name="a"/> and <paramref name="b"/> differ inside it - the same
+    /// answer as <see cref="TileDiffers"/> tile by tile, found a pixel row at a time: a row the same in
+    /// both (most rows, on a desktop) is one vectorised compare of 1600 bytes instead of fifty 32-byte
+    /// pieces 1600 bytes apart (7.12: tile by tile it was two passes of 1400 tiles a frame).
+    /// </summary>
+    internal static void DiffTiles(ushort[] a, ushort[] b, bool[] diff)
+    {
+        if (Proto.TileW != 16 || !System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated
+            || Proto.TilesX * Proto.TileW != Proto.W || Proto.TilesY * Proto.TileH != Proto.H)
+        {
+            for (int t = 0; t < diff.Length; t++)
+                diff[t] = TileDiffers(a, b, t % Proto.TilesX, (t / Proto.TilesX) * Proto.TileH);
+            return;
+        }
+        Array.Clear(diff);
+        ref ushort ra = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(a);
+        ref ushort rb = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(b);
+        for (int y = 0; y < Proto.H; y++)
+        {
+            int lo = new ReadOnlySpan<ushort>(a, y * Proto.W, Proto.W).CommonPrefixLength(new ReadOnlySpan<ushort>(b, y * Proto.W, Proto.W));
+            if (lo == Proto.W) continue;
+            int row = (y / Proto.TileH) * Proto.TilesX;
+            int t0 = lo / Proto.TileW;
+            diff[row + t0] = true;
+            for (int tx = t0 + 1; tx < Proto.TilesX; tx++)
+            {
+                if (diff[row + tx]) continue;
+                nuint i = (nuint)(y * Proto.W + tx * Proto.TileW);
+                if (System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref ra, i) != System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref rb, i))
+                    diff[row + tx] = true;
+            }
+        }
+    }
+
     private static bool TileDiffers(ushort[] cur, ushort[] prev, int tx, int y0)
     {
         int x0 = tx * Proto.TileW;
+        // A tile row is 16 pixels, 32 bytes: one 256-bit compare (6.12 - pixel by pixel this was a tenth
+        // of the frame loop, most tiles being the same and so read to the end).
+        if (Proto.TileW == 16 && System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated)
+        {
+            ref ushort c = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(cur);
+            ref ushort p = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(prev);
+            for (int y = 0; y < Proto.TileH; y++)
+            {
+                nuint i = (nuint)((y0 + y) * Proto.W + x0);
+                if (System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref c, i) != System.Runtime.Intrinsics.Vector256.LoadUnsafe(ref p, i))
+                    return true;
+            }
+            return false;
+        }
         for (int y = 0; y < Proto.TileH; y++)
         {
             int i = (y0 + y) * Proto.W + x0;

@@ -117,6 +117,10 @@ rejestr `HKLM\SOFTWARE\Parsec\vdd`). Rozdzielczości prawdziwego monitora serwer
 zmienia. Ekran wirtualny istnieje tylko, gdy serwer działa: po restarcie serwera okna z niego
 wracają na główny monitor.
 
+Konsola serwera pisze w UTF-8 (od 12.12.2026). Wcześniej była w stronie kodowej 852, w której „…” zamienia się
+w znak 0x07 (BEL): każdy wiersz logu z wielokropkiem (np. ponowne łączenie z kamerą co kilkanaście sekund) dawał
+pikanie z głośnika komputera.
+
 ### 4. Usługi wspólne (dawniej serwer CYD)
 
 Od **28.11.2026 serwer CYD jest wyłączony** (zadanie `CYD-Watchdog` usunięte, folder
@@ -150,6 +154,7 @@ palcem są od 28.11 tylko w sekcji serwera (zakresy jak na ekranie). Do testów 
 | `GET /api/screen.bmp` | zrzut tego, co jest na ekranie (BMP 800×480) |
 | `POST /api/touch` `x=..&y=..[&ms=..][&x2=..&y2=..]` | udawany palec (ms = czas, x2/y2 = przeciągnięcie) przez tę samą drogę co prawdziwy; na lustrze **klika w Windows** (w trybie gładzika: klik tam, gdzie jest kursor). Nie używać, gdy ktoś korzysta z panelu: ekran mógł się zmienić. |
 | `POST /api/set` `key=scan&value=1` | otwiera stronę skanera |
+| `POST /api/set` `key=screenoff&value=1` / `0` | wygasza / zapala ekran jak ikona włącznika (do testów zużycia; `GET /api/state` podaje `screen` i `screenOff`) |
 
 ## Testy bez płytki
 
@@ -326,6 +331,26 @@ i najwyżej co 60 s, sam proponuje UDP ponownie. Panel trzyma gniazdo UDP i przy
   `pakuj=0|1`): średnio ok. 1190 B zamiast ok. 1000 B, łącze z kolejką +13-22 %, straty bez zmian. Odstęp
   przełączany (`odstep=us`): 700 µs dało +29 %, ale straty ok. 2 % zamiast 1 %; domyślnie 800 µs.
 
+### Zużycie procesora (od 7.12.2026)
+
+Przed 7.12 serwer brał ok. 22 % procesora całego 710q (prawie cały rdzeń) przy samym lustrze. Zmiany:
+
+* Obróbka obrazu (`FrameProcessor`) tylko w zmienionych fragmentach wierszy względem zapamiętanej
+  poprzedniej klatki; wynik piksel w piksel ten sam (test równoważności: 800 klatek, 0 różnic).
+* Okno pod kaflem: jedna lista okien (`EnumWindows`) co 250 ms zamiast `WindowFromPoint` (0,24 ms każde, 50 na klatkę).
+* Odmierzanie czasu precyzyjnym timerem Windows (`HiResTimer`, `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+  zamiast kręcenia się w pętli: pętla klatek i wysyłka UDP. Wysyłka prosi o rozdzielczość zegara 0,5 ms
+  (`NtSetTimerResolution`, tylko dla tego procesu) i kręci się tylko ostatnie 500 µs przed datagramem;
+  bez kolejki śpi do następnego datagramu (`UdpEngine.Kick`), z pełnym oknem do potwierdzenia.
+* Porównanie kafli wierszami (`TileEncoder.DiffTiles`), bez mipmap na GPU.
+* Wygaszony ekran panelu wstrzymuje serwer (`OPT_PAUSE`): 0,3 % procesora.
+* **Lustro, gdy nikogo nie ma**: 2 min bez klawiatury i myszy na komputerze i bez dotyku panelu, lustro
+  idzie 15 kl./s zamiast 30; każdy ruch od razu przywraca 30. `--fps-bezczynny N` (zapamiętuje się
+  w `settings.json` jako `IdleFps`; `0` wyłącza). Licznik pokazuje wtedy `nikogo nie ma: lustro 15 kl./s`.
+
+Zmierzone 7.12 (cały komputer, 4 rdzenie): lustro przy ruchliwym pulpicie ok. 7-8 %, przy spokojnym
+3,5-3,8 %, gdy nikogo nie ma 2,4-2,7 %, ekran skanera ok. 7 %, wygaszony ekran 0,3 %.
+
 ## Lupa skanera: panel rozszerzony (od 3.12.2026)
 
 Strona kart 2 m / 70 cm to panel podstawowy, lupa (solo 2 m / 70 cm) to rozszerzony z ustawieniami:
@@ -447,7 +472,7 @@ Strona kart 2 m / 70 cm to panel podstawowy, lupa (solo 2 m / 70 cm) to rozszerz
 | głośnik (MUTE ALL) | wyciszenie całego dźwięku: karta dźwiękowa PC, jak MUTE na stronie skanera (`OPT_MUTEALL 19`, serwer: `POST 127.0.0.1:7793/api/karta/0` lub `1`); czerwona i przekreślona, gdy wyciszone |
 | lupa | powiększenie 1:1 wokół kursora / cały ekran |
 | księżyc | **tryb jasny/ciemny całego panelu** (`OPT_DARK 17`, od 28.11; pogoda ma swój) |
-| włącznik | wygaszenie ekranu; dotyk budzi |
+| włącznik | wygaszenie ekranu; dotyk budzi. Wygaszony ekran (też samoczynnie, po czasie z ustawień) wstrzymuje serwer (`OPT_PAUSE`, od 7.12): nic nie jest przechwytywane ani wysyłane, po dotyku od razu cały obraz |
 
 Kolory paska idą przez tę samą krzywą co obraz (jasność, kontrast, gamma; `barCol`) i przez tryb
 jasny/ciemny (`BAR_BG/BAR_BTN/BAR_FG/BAR_ZOOM`). Przy powiększeniu zamiast IP stoi `zoom NNN%`.
@@ -630,6 +655,13 @@ przyciskiem „przedłużone +6 mies.” (pyta jeszcze raz, pokazując nową dat
 razu. Przycisk jest tylko, gdy pasek się pokazuje - drugie dotknięcie nie doda kolejnego pół roku.
 Inna data na stronie Tuya: wpisać ją w `tuya-plan.json` (serwer czyta plik przy starcie).
 
+**Usuwanie gniazdka** (od 12.12.2026): na ekranie ustawień, na liście miejsc gniazdka na ekranie prądu, pod
+ostatnim miejscem jest „usuń”. Najpierw pyta („Usunąć …?”: „nie, zostaw” / „tak, usuń”; bez odpowiedzi przez
+60 s albo po stuknięciu obok listy nic się nie dzieje). Po „tak” gniazdko znika z ekranów od razu (jego karta się
+zamyka, gniazdka wpięte w nie przechodzą „ze ściany”), a `poller.py` dostaje `usun <id>`: zapisuje urządzenie
+w `usuniete.json` razem z jego energią i historią 24 h (da się je przywrócić) i uruchamia się od nowa bez niego.
+Kafelka UPS-a ani drukarki nie da się usunąć (to nie gniazdka konta Tuya), można je tylko ukryć.
+
 Odczyty robi `tuya\poller.py` (uruchamiany przez serwer, **także gdy panel jest wyłączony**, od
 28.11; jedna kopia, blokada UDP 127.0.0.1:7801, która jest też kanałem poleceń):
 
@@ -655,12 +687,57 @@ Pomocnicze skrypty w `tuya\`: `nasluch.py` (kto się ogłasza w sieci), `sonda.p
 ## Kamera, od 27.11.2026
 
 Ekran **kamera** (ikona kamery): obraz z kamery Tuya (192.168.0.46) przez RTSP
-**bez loginu** `rtsp://<ip>:8554/profile1` (640×360; `/profile0` = 1280×720), dekodowany przez
-`tools\ffmpeg\ffmpeg.exe` tylko wtedy, gdy ekran jest otwarty (opóźnienie ok. 0,3 s). ONVIF (6688)
-wymaga loginu, którego aplikacja nie ustawia, więc nie jest używany. Strzałki (przytrzymaj =
+`rtsp://<ip>:8554/profile1` (640×360; `/profile0` = 1280×720), dekodowany przez
+`tools\ffmpeg\ffmpeg.exe` tylko wtedy, gdy ekran jest otwarty (opóźnienie ok. 0,3 s). Jeśli kamera
+żąda loginu (zależnie od firmware i ustawienia ONVIF w aplikacji), wpisz `kamera_login`
+i `kamera_haslo` w `tuya.txt`; bez nich adres jest bez loginu. ffmpeg ma limit 5 s na odpowiedź,
+więc po zaniku sieci sam kończy i serwer łączy się ponownie. ONVIF (6688) wymaga loginu i nie jest
+używany do obrazu. Strzałki (przytrzymaj =
 obrót, puść = stop; DP 119/116) i przełączniki: prywatność 105, noktowizja 108 (auto/wył./wł.),
 dioda 101, śledzenie 161, obrót obrazu 103 - przez `poller.py` (sieć lokalna, a gdy nie odpowiada,
 chmura).
+
+**Sterowanie „od pierwszego dotknięcia”** (od 12.12.2026): kamera po dłuższej ciszy w sieci domowej przestaje
+odpowiadać na pierwsze polecenia, a pierwsza próba czekała na odpowiedź tak długo, że strzałki ruszały dopiero
+po kilku stuknięciach. Teraz `poller.py` pamięta, czy kamera odpowiada w sieci domowej: gdy nie, polecenie idzie
+od razu przez chmurę, a w tle (osobne połączenie, nie wstrzymuje poleceń) najwyżej co 10 s sprawdza, czy sieć
+domowa wróciła. Wejście na ekran kamery (po co najmniej 5 s poza nim) wysyła `kamera_sprawdz`, więc sprawdzenie
+jest gotowe, zanim padnie pierwsze stuknięcie. W `tuya.log`: `kamera <dp>=<wartość>: lan|chmura, N ms, odpowiedź`.
+
+## Mini kamera, od 7.12.2026
+
+Druga kamera: mała kamera Wi-Fi na baterii (typu „A9”, aplikacja Linklemo, platforma XC Things, 640×480 MJPEG,
+ok. 8 kl./s). Obraz i dźwięk idą prosto z niej w sieci domowej, bez aplikacji, konta i chmury (`MiniCam.cs`,
+protokół PPRPC na porcie 20190, opisany na podstawie otwartych projektów DevLn/aiopprpc i
+IvanFogel/ino-a9-local-bridge; ta kamera dzieli każdą klatkę na ok. 7 pakietów, które serwer skleja). Router
+nie wpuszcza jej do internetu. Adres: `mini_kamera_ip` w `tuya.txt` albo w `ustawienia kamery.txt`.
+
+Na ekranie kamery mała kamera jest dużym obrazem 4:3, a kamera Tuya małym obrazem z prawej (stuknięcie zamienia
+je miejscami). Pod małym obrazem: obrót o 180° i noktowizja (zawsze / wyłączona / automatycznie) tej kamery oraz
+**nagrania z jej karty SD**: oś czasu z przewijaniem (skok o 5 min), odtwarzanie od wybranej chwili. Kamera
+obsługuje jednego widza naraz. Od 9.12 serwer trzyma połączenie z nią przez cały czas, gdy jest włączona (pilnuje
+ruchu, niżej), a ekran z niego korzysta. „Wyłącz” na jej ekranie wyłącza szukanie jej w sieci (wtedy dostaje ją
+aplikacja w telefonie), a jej mały obraz staje się przyciskiem, który ją włącza z powrotem (`mini-kamera.txt`). Kamera stoi na ładowarce: na baterii śpi i budzi się tylko dla swojej aplikacji.
+
+### Nagrywanie ruchu przez serwer (od 9.12.2026)
+
+Sama kamera nie umie nagrywać tylko ruchu: jej karta nagrywa cały czas (w kółko, ok. dwie godziny), plan
+nagrywania i nagrania „po zdarzeniu” ignoruje, a jej alarm ruchu idzie tylko do chmury producenta. Dlatego ruchu
+pilnuje serwer (`CameraScreen.Ruch.cs`), cały czas, gdy kamera jest włączona (także przy zgaszonym panelu):
+
+* ok. 2,5 razy na sekundę najnowsza klatka, zmniejszona do 80×60 w odcieniach szarości, jest porównywana z tłem,
+  które wolno nadąża za obrazem; zmiana jasności całego obrazu (naświetlanie, przygasająca lampa, przełączenie
+  noktowizji) jest najpierw odejmowana;
+* ruch = piksele zmienione o ponad 16 poziomów szarości na co najmniej 1,2 % obrazu, dwa razy z rzędu (zmierzone
+  9.12: spokojny obraz do 0,08 %, machnięcie ręką 15–29 %);
+* wtedy zaczyna się klip z dźwiękiem: 5 s sprzed ruchu (trzymane w pamięci) i do 30 s po ostatnim ruchu,
+  najwyżej 10 min na plik — `ruch yyyy-MM-dd HH.mm.ss.mp4` w `Documents\Nagrania mini kamery\ruch` (ffmpeg);
+* chwile ruchu idą do `mini-ruch.txt`: pomarańczowe znaczniki na osi czasu nagrań z karty i wiersz „ruch: dziś”
+  na panelu; klipy starsze niż 30 dni są kasowane.
+
+Wszystkie te liczby (włączone / wyłączone, próg %, różnica poziomów, sekundy przed i po, najdłuższy klip, dni
+trzymania, adres kamery) są w zwykłym pliku tekstowym obok nagrań, `ustawienia kamery.txt`, z objaśnieniem przy
+każdej linii. Brakujący plik serwer tworzy sam, a zmiany czyta do 5 s po zapisaniu.
 
 ## Strona ustawień serwera (port 7804), od 27.11.2026
 
@@ -669,7 +746,102 @@ dotknięcie na panelu), lista urządzeń Tuya z miejscem na ekranie prądu i sk�
 **„Szukaj nowych urządzeń”**: pobiera z chmury urządzenia dodane w aplikacji Tuya (z kluczami),
 uruchamia `poller.py` od nowa, a ten sam znajduje je w sieci domowej. API: `GET /api/ustawienia`,
 `POST /api/ustaw` (`row`, `value`), `POST /api/szukaj`. Bez logowania, jak strona panelu - tylko
-sieć lokalna (reguła zapory programu: LocalSubnet).
+sieć lokalna (reguła zapory programu: LocalSubnet). Od 12.12.2026 strona (i strona samego panelu) stoi na
+środku okna przeglądarki na komputerze; na telefonie wypełnia ekran jak dotąd.
+
+## Panel w przeglądarce (`/ekran`), od 12.12.2026
+
+![Panel w przeglądarce](images/web-panel-mirror.png)
+
+`http://<serwer>:7804/ekran` pokazuje panel w przeglądarce i pozwala go obsługiwać myszą (`PanelWeb.cs`):
+
+* u góry pasek panelu, rysowany przez stronę tak jak rysuje go firmware (ikony ekranów, który ekran jest
+  otwarty, tryb ciemny, dźwięk, lupa);
+* pod nim obraz dokładnie taki, jaki serwer wysyła panelowi (JPEG, najwyżej ok. 11 na sekundę, i tylko wtedy,
+  gdy jakaś strona patrzy: po 6 s bez pytań serwer przestaje je robić);
+* gdy panel pokazuje swój własny ekran skanera na całą szerokość (serwer niczego wtedy nie wysyła), zrzut
+  z samego panelu (jego `/api/screen.bmp`, ok. co 0,8 s).
+
+Kliknięcie, przytrzymanie, przeciągnięcie i kółko myszy idą do panelu jako palec testowy (jego
+`POST /api/touch`), więc przechodzą przez całą jego obsługę dotyku: pasek (ekrany, księżyc, dźwięk, lupa,
+wygaszenie) działa jak na szybie, zgaszony ekran się budzi, a ekrany panelu i lustro Windows biorą to za
+palec. Firmware nie trzeba było zmieniać.
+
+## Podświetlenie wciskanych przycisków, od 12.12.2026
+
+Przycisk, który trzyma palec, świeci na niebiesko, jak NEXT skanera i przełączniki kamery: na ekranie prądu
+(przyciski wszystkich kart, nie kafelki), na ekranie ustawień, na pasku pogody i przy przełącznikach kamery
+(`PressLight.cs`). Pod palcem może leżeć kilka przycisków naraz (np. pytanie nad przyciskami karty): świeci ten
+narysowany ostatni, czyli widoczny na wierzchu. Po puszczeniu świeci jeszcze 250 ms, żeby było widać też krótkie
+stuknięcie; gaśnie, gdy palec odjedzie o 30 px, przewinie listę albo trzyma za długo jak na stuknięcie.
+
+## UPS, od 12.12.2026
+
+![Ekran prądu z kafelkiem UPS-a i drukarki](images/power-ups-printer.png)
+
+UPS (APC Smart-UPS) stoi przed drukarką 3D, za gniazdkiem Tuya, które włącza go tylko na czas druku (sam bierze
+ok. 30 W). Czyta go `ups\ups.py` przez serwer NUT na routerze (UPS na USB routera), uruchamiany przez serwer jak
+`poller.py`; jedna kopia naraz (blokada i kanał poleceń: UDP 127.0.0.1:7806), strona i API na porcie 7807.
+
+* Gniazdko wyłączone: UPS-a nie odpytuje wcale (czyta tylko `tuya-stan.json`, który `poller.py` pisze co 5 s).
+* Gniazdko włączone: szuka UPS-a i potem co 5 s zapisuje stan, minuty historii, statystyki sesji i zdarzenia
+  (`ups-stan.json`, `ups-historia.json` — 30 dni, `ups-sesje.json`, `ups-zdarzenia.json`, `ups.log`; wszystko
+  w `%LOCALAPPDATA%\ws-monitor-serwer`).
+* Gniazdko wyłączone, UPS na baterii: przez chwilę mierzy spadek napięcia baterii pod obciążeniem (do oceny
+  baterii) i wysyła `shutdown.return` — UPS usypia (0 W, bateria się nie rozładowuje) i sam włącza wyjście po
+  ponownym włączeniu gniazdka. **Tylko** gdy gniazdko świeżo (w sieci domowej) wyłączono **i** UPS jest na
+  baterii; zanik prądu przy włączonym gniazdku to zdarzenie, nigdy powód do usypiania, a nieznany stan gniazdka
+  też nie. Gniazdko włączone w trakcie usypiania = `shutdown.stop` (drukarka nie dostaje cyklu wył./wł.).
+
+Na ekranie prądu UPS ma swój kafelek obok swojego gniazdka (naładowanie, zapas czasu, jego obciążenie; miejsce
+i ukrycie jak u gniazdka). Karta: z lewej odczyty (sieć, wyjście A / V / Hz, bateria: naładowanie, napięcie,
+temperatura, zapas czasu, ostatnia przyczyna przejścia na baterię) i włącz / wyłącz gniazdka, z prawej cztery
+zakładki:
+
+| | |
+|---|---|
+| ![Wykresy](images/ups-card-charts.png) | ![Historia](images/ups-card-history.png) |
+| **Wykresy**: napięcie sieci, moc drukarki obok mocy pobieranej z gniazdka (różnica = straty samego UPS-a), naładowanie, napięcie i temperatura baterii; sesja, 24 h, 7 albo 30 dni | **Historia**: sesje druku, ile zużył sam UPS, ocena baterii (z jej testów i z czasu pracy) i zdarzenia |
+| ![Polecenia](images/ups-card-commands.png) | |
+| **Polecenia**: testy baterii (szybki, głęboki), test diod i brzęczyka, wyjście wł. / wył. / restart, uśpij; ryzykowne pytają drugi raz, jak wyłączenie gniazdka | **Ustawienia**: czułość na zakłócenia sieci, alarm dźwiękowy (wł. / wył. / wycisz), wyciszanie alarmu przy zamierzonym usypianiu, niska bateria (zostało sekund, poziom %) i poziom ostrzeżenia |
+
+Polecenia i ustawienia są sprawdzane z tym, co UPS sam zgłasza (`LIST CMD`, `LIST RW`, `LIST ENUM`,
+`LIST RANGE`); testy tylko przy zasilaniu z sieci. Bez powiadomień i bez wstrzymywania druku (decyzja autora).
+To samo jest na stronie panelu (sekcja UPS, zwinięta do jednego wiersza stanu) i na `http://<serwer>:7807/`.
+
+![UPS na stronie www](images/web-ups.png)
+
+Ustawienia: `ups\ups.txt` (wzór `ups\ups.txt.przyklad`: adres i port serwera NUT, nazwa UPS-a, loginy
+`monitor` i `admin`, `gniazdko` = nazwa gniazdka z aplikacji Tuya albo jego id; **nie udostępniać**) oraz
+`ups_gniazdko` w `tuya.txt` (to samo gniazdko, dla serwera). Testy: `python -X utf8 ups\test_ups.py`.
+
+## Drukarka 3D (Prusa), od 12.12.2026
+
+| | |
+|---|---|
+| ![Karta drukarki](images/printer-card.png) | ![Wykresy drukarki](images/printer-card-charts.png) |
+
+Prusa MK3S+ podłączona do USB routera, obsługiwana przez most prusa-wifi na routerze (osobny program, nie ma go
+w tym repozytorium: przyjmuje pliki z PrusaSlicera, kopiuje je na kartę drukarki i drukuje z niej albo przez
+USB). Na ekranie prądu kafelek „Prusa — wydruk” obok gniazdka drukarki: postęp, czas do końca, dysza i stół.
+Odczyt tylko wtedy, gdy widać ekran prądu (albo ustawienia): co 3 s, a przy otwartej karcie co 1,5 s.
+
+Karta: z lewej odczyty (stan, temperatury z zadanymi, moc gniazdka), z prawej zakładki:
+
+* **Wydruk**: plik, postęp, czas do końca i godzina końca; pauza / wznów i anulowanie (pyta), a w czasie
+  kopiowania pliku na kartę drukarki — przerwanie kopiowania;
+* **Sterowanie**: pauza / wznów / anuluj, grzanie pod materiał (PLA, PET, FLEX, ASA, ABS) i wyłączenie grzania,
+  bazowanie osi, wyłączenie silników, rozłączenie drukarki;
+* **Karta SD**: pliki z karty drukarki, najnowsze u góry, przewijane palcem; stuknięcie drukuje (po pytaniu);
+* **Wykresy**: dysza i stół (przerywana linia = temperatura zadana) i moc gniazdka — sesja, wydruk albo 24 h;
+* **Konsola**: ostatnie wiersze, które drukarka wysłała.
+
+To samo na stronie panelu (sekcja drukarki, `PrusaWeb.cs`: `/prusa.js` i `/api/prusa/*` na porcie 7804).
+
+![Drukarka na stronie www](images/web-printer.png)
+
+Ustawienia w `tuya.txt`: `prusa_adres` (adres mostu) i `prusa_gniazdko` (nazwa gniazdka drukarki z aplikacji
+Tuya albo jego id).
 
 ## Kopia zapasowa
 

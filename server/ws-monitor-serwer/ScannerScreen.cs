@@ -297,6 +297,7 @@ internal static class ScannerScreen
             }
             d.FlatZoom = flat;
             _storeRows[r] = rect.Height;
+            WebZoomImage(r, image, w, rect.Height);
         }
         lock (_streams) { _streams[ZoomStreamOf(radio)].Q.Clear(); _streams[ZoomStreamOf(radio)].LastOut = 0; }
         return true;
@@ -912,6 +913,95 @@ internal static class ScannerScreen
     /// <summary>The waterfall of radio n on the canvas: the panel draws there, the canvas stays black.</summary>
     public static Rectangle WaterRect(int n) => new(LeftW, n * PanelH + WaterTop, WaterW, WaterH);
 
+    // ---- the panel in a browser (PanelWeb, 12.12, user: "zrób mi waterfalle w lustrze panelu web") ----
+    // The panel draws the waterfalls (rows of codes, MSG_WFLINE) and the spectrum lines (MSG_SPECLINE) itself, so the
+    // picture the server sends is black there. For the browser they are drawn here from what the server keeps: the
+    // cards' from Radio.Water, the lupa's from its rows and whole pictures (TakeImage) kept below, the lines as the
+    // server draws them when the panel does not (_selfDraw).
+    [ThreadStatic] private static bool _selfDraw;
+    private static volatile int _webRows;
+    private static readonly int[][] _webZoom = { new int[ZoomW * ZoomH], new int[ZoomW * ZoomH] };
+    private static readonly int[] _webZoomW = new int[Radios], _webZoomH = new int[Radios], _webZoomTop = new int[Radios];
+
+    /// <summary>Changes with every waterfall row (any radio): the browser's picture is due again.</summary>
+    public static int WebRows => _webRows;
+
+    /// <summary>A row of the lupa of radio r (codes), the newest on top (under Lock).</summary>
+    private static void WebZoomRow(int r, byte[] codes)
+    {
+        int w = codes.Length, h = ZoomRect.Height;
+        if (w <= 0 || h <= 0 || w > ZoomW || h > ZoomH) return;
+        if (_webZoomW[r] != w || _webZoomH[r] != h) { _webZoomW[r] = w; _webZoomH[r] = h; _webZoomTop[r] = 0; Array.Clear(_webZoom[r]); }
+        int top = _webZoomTop[r] = (_webZoomTop[r] + h - 1) % h;
+        var la = OxideLook.LutArgb(r);
+        var ring = _webZoom[r];
+        for (int x = 0; x < w; x++) ring[top * w + x] = la[codes[x]];
+    }
+
+    /// <summary>The lupa's whole picture of radio r (codes, w x h, the newest row first), as the panel got it (under Lock).</summary>
+    private static void WebZoomImage(int r, byte[] image, int w, int h)
+    {
+        if (w <= 0 || h <= 0 || w > ZoomW || h > ZoomH || image.Length < w * h) return;
+        _webZoomW[r] = w; _webZoomH[r] = h; _webZoomTop[r] = 0;
+        var la = OxideLook.LutArgb(r);
+        var ring = _webZoom[r];
+        for (int i = 0; i < w * h; i++) ring[i] = la[image[i]];
+        _webRows++;
+    }
+
+    /// <summary>
+    /// For the browser: what the panel draws itself on the scanner screen, drawn into g (nothing else is touched);
+    /// the rectangles drawn. None on the buffer page, or when the server draws them into the picture anyway (portrait).
+    /// </summary>
+    public static Rectangle[] DrawPanelParts(Graphics g)
+    {
+        if (_bufMode || !PanelWaterfall) return Array.Empty<Rectangle>();
+        var list = new List<Rectangle>(4);
+        lock (Lock)
+        {
+            _selfDraw = true;
+            try
+            {
+                if (_zoom)
+                {
+                    int r = _zoomRadio;
+                    var zr = ZoomRect;
+                    int w = _webZoomW[r], h = Math.Min(_webZoomH[r], zr.Height);
+                    if (!zr.IsEmpty && w > 0 && h > 0)
+                    {
+                        using var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+                        var data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                        try
+                        {
+                            for (int y = 0; y < h; y++)
+                                Marshal.Copy(_webZoom[r], ((_webZoomTop[r] + y) % _webZoomH[r]) * w, data.Scan0 + y * data.Stride, w);
+                        }
+                        finally { bmp.UnlockBits(data); }
+                        g.DrawImageUnscaled(bmp, zr.X, zr.Y);
+                        list.Add(new Rectangle(zr.X, zr.Y, w, h));
+                    }
+                    var sr = SpecZoomRect;
+                    if (!sr.IsEmpty && PanelSpec) { DrawZoomSpectrum(g, _r[r], r, sr); list.Add(sr); }
+                }
+                else
+                    for (int n = 0; n < Radios; n++)
+                    {
+                        var wr = WaterRect(n);
+                        DrawWaterfall(g, _r[n], wr.X, wr.Y);
+                        list.Add(wr);
+                        if (PanelSpec)
+                        {
+                            var sr = CardSpecRect(n);
+                            DrawSpectrum(g, _r[n], n, sr.X, sr.Y, sr.Width, sr.Height);
+                            list.Add(sr);
+                        }
+                    }
+            }
+            finally { _selfDraw = false; }
+        }
+        return list.ToArray();
+    }
+
     /// <summary>
     /// The next waterfall row due (see "rows to the panel at an even pace"), its rectangle, and whether
     /// the panel is to clear the rectangle first. None on the buffer page.
@@ -1257,6 +1347,7 @@ internal static class ScannerScreen
                 d.WaterTop = (d.WaterTop + WaterH - 1) % WaterH;
                 var la = OxideLook.LutArgb(r);
                 for (int x = 0; x < WaterW; x++) d.Water[d.WaterTop * WaterW + x] = la[codes[x]];
+                _webRows++;   // the browser's picture has a new row (PanelWeb)
                 // The card: on show, or kept current on a panel that keeps it while the lupa is open.
                 if (!_zoom || PanelStores) Enqueue(r, codes, false);
                 d.Hist[d.HistNext] = (bins, d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, seq, d.Mode);
@@ -1276,6 +1367,7 @@ internal static class ScannerScreen
                     var zc = OxideLook.Codes(r, zcols, ref d.FlatZoom);
                     MarkEdges(zc, d.SpecCenter, d.SpecVfo, d.SpecSpan, d.Bw, d.Mode, lo, hi, seq);
                     Enqueue(ZoomStreamOf(r), zc, false);
+                    WebZoomRow(r, zc);
                 }
             }
             // The screen is drawn again only where a row changes it: with the lines on the panel (3.12) that is a
@@ -1596,10 +1688,11 @@ internal static class ScannerScreen
                 for (int b = 0; b < BtnText.Length; b++)
                 {
                     var r = Btn(n, b);
-                    var col = b == 3 && d.Muted ? Color.FromArgb(200, 40, 40)
+                    // 12.12 (user: every button, not NEXT alone): whichever button a finger holds is blue.
+                    var col = _pressed == (n, b) ? Color.FromArgb(0, 120, 190)
+                            : b == 3 && d.Muted ? Color.FromArgb(200, 40, 40)
                             : b == 0 && runs ? Color.FromArgb(30, 150, 70)
                             : b == 1 && online && !runs ? Color.FromArgb(190, 45, 40)
-                            : b == 2 && _pressed == (n, 2) ? Color.FromArgb(0, 120, 190)
                             : b == 4 ? Color.FromArgb(90, 70, 140)
                             : Color.FromArgb(70, 74, 82);
                     using var bb = new SolidBrush(col);
@@ -1811,7 +1904,7 @@ internal static class ScannerScreen
     /// </summary>
     private static void DrawZoomSpectrum(Graphics g, Radio d, int r, Rectangle sr)
     {
-        if (PanelSpec && PanelWaterfall) { g.FillRectangle(Brushes.Black, sr); return; }   // the panel draws it (MSG_SPECLINE)
+        if (PanelSpec && PanelWaterfall && !_selfDraw) { g.FillRectangle(Brushes.Black, sr); return; }   // the panel draws it (MSG_SPECLINE)
         SpectrumBack(g, sr);
         var (fl, rg) = OxideLook.Levels(r);
         double lo = _zc[r] - 0.5 / _zf[r], hi = _zc[r] + 0.5 / _zf[r];
@@ -1985,7 +2078,7 @@ internal static class ScannerScreen
 
     private static void DrawSpectrum(Graphics g, Radio d, int r, int x, int y, int w, int h)
     {
-        if (PanelSpec && PanelWaterfall) { g.FillRectangle(Brushes.Black, x, y, w, h); return; }   // the panel draws it
+        if (PanelSpec && PanelWaterfall && !_selfDraw) { g.FillRectangle(Brushes.Black, x, y, w, h); return; }   // the panel draws it
         SpectrumBack(g, new Rectangle(x, y, w, h));
         // The filter's width, as on the waterfall under it: two thin edges, nothing lit between
         // (3.12: brighter than the dim grey of 2.12, not as bright as the white tried first).
@@ -2257,7 +2350,7 @@ internal static class ScannerScreen
     }
 
     // Oxide's own sound output (config.toml audio_output), read as the scanner's server reads it.
-    private static string? OxideOutput()
+    internal static string? OxideOutput()
     {
         try
         {

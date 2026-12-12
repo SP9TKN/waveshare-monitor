@@ -11,7 +11,8 @@
 **Waveshare ESP32-S3-Touch-LCD-7 (7", 800×480) jako bezprzewodowy dotykowy monitor i panel sterowania dla komputera
 z Windows.** Pulpit idzie przez WiFi, pomniejszany z pełnej rozdzielczości na karcie graficznej; palec na szybie to
 prawdziwy dotyk w Windows; film w oknie gra w ok. 30 kl./s. Obok lustra panel ma własne ekrany: skaner SDR Oxide
-z buforem I/Q, pogodę, zużycie prądu z gniazdek Tuya, kamerę Tuya i ustawienia. Wyrósł z
+z buforem I/Q, pogodę, zużycie prądu z gniazdek Tuya (a wśród nich UPS i drukarkę 3D), dwie kamery i ustawienia.
+Wyrósł z
 [CYD-Monitor](https://github.com/SP9TKN/cyd-monitor) (panel 2,8") i 28 listopada 2026 przejął jego zadania na stacji
 autora. Pełny opis techniczny: [docs/WAVESHARE-MONITOR.md](docs/WAVESHARE-MONITOR.md).
 
@@ -33,7 +34,10 @@ zrzut (<code>/api/screen.bmp</code>).</sub></p>
 | **Tryb FILM** | sam znajduje okno z filmem i wysyła je jako pasy JPEG, które panel dekoduje na obu rdzeniach: ok. 30 kl./s na połowie ekranu, bez rwania obrazu (trzy bufory ekranu) |
 | **Skaner** | SDR Oxide: oba radia z widmem i wodospadem w palecie samego SDR Oxide, START / STOP / NEXT / MUTE według prawdziwego stanu skanera SDR Oxide, linia emisji cyfrowej (grupa DMR, D-Star) z dekodera SDR Oxide; podwójne stuknięcie otwiera **lupę** — jedno radio na cały ekran (wodospad, widmo albo oba), pasek poziomów, suwak BW, CENTER i częstotliwość palcem; bufor I/Q z kolorowym paskiem czasu i listą transmisji; dymek z kanałem przy każdej transmisji, na każdym ekranie oprócz ustawień |
 | **Prąd** | gniazdka Tuya odczytywane w sieci domowej co 5 s (chmura Tuya tylko jako zapas): W, A, V, kWh i koszt dziś i w miesiącu, wykresy 24 h i 30 dni, włączanie i wyłączanie |
-| **Kamera** | kamera Tuya przez RTSP bez loginu; obrót, noktowizja, prywatność i pozostałe przełączniki |
+| **UPS** | APC Smart-UPS odczytywany przez serwer NUT na routerze: czas pracy, bateria, obciążenie, sieć i wyjście, wykresy sesji, 24 h, 7 i 30 dni, ocena baterii, testy, polecenia i ustawienia; po wyłączeniu jego gniazdka Tuya zasypia (0 W) i budzi się razem z nim |
+| **Drukarka 3D** | Prusa MK3S+ przez mały most na routerze: postęp, czas do końca, temperatury, pliki na jej karcie (stuknięcie drukuje), grzanie, bazowanie, pauza / wznów / anuluj, konsola i wykresy |
+| **Kamery** | kamera Tuya przez RTSP (obrót, noktowizja, prywatność i pozostałe przełączniki) i mała kamera na baterii (PPRPC): obraz i dźwięk na żywo, jej karta SD odtwarzana z osią czasu oraz **nagrywanie ruchu przez serwer** — klipy MP4 z 5 s sprzed ruchu |
+| **Panel w przeglądarce** | `http://<serwer>:7804/ekran` pokazuje dokładnie to, co panel, a kliknięcia, przytrzymania, przeciągnięcia i kółko myszy przekazuje panelowi jako palec |
 | **Pogoda** | strony pogodowe stacji [BresserWX](https://github.com/SP9TKN/bresser-weather-receiver) w sieci domowej |
 | **Ustawienia** | na panelu, na stronie www panelu i na stronie serwera; tryb jasny albo ciemny dla wszystkich ekranów; obrót o 180° albo do pionu |
 | **Usługi wspólne** | mostek pokrętła Ulanzi D100H i strona www skanera, przejęte od CYD-Monitor |
@@ -59,6 +63,45 @@ palce przybliżają do 10×.</sub></p>
 | <img src="docs/images/power-card-light.png" width="400" alt="Karta jednego gniazdka"><br>**Jedno gniazdko** — odczyty, wykresy 24 h i 30 dni, włączanie i wyłączanie (tryb jasny; nazwa i odczyty zamazane) | <img src="docs/images/settings-light.png" width="400" alt="Ekran ustawień, tryb jasny"><br>**Ustawienia** — suwaki przyjmują wartość po podniesieniu palca; lista się przewija |
 
 Ekranu kamery tu nie ma: widać na nim dom autora.
+
+### UPS i drukarka 3D
+
+Oba są na ekranie prądu jako dwa kolejne kafelki, obok gniazdek, które je zasilają; stuknięcie otwiera kartę ułożoną
+jak karta gniazdka: odczyty z lewej, zakładki z prawej. Te same dwa panele sterowania są na stronie www panelu.
+
+<p align="center"><img src="docs/images/power-ups-printer.png" width="80%" alt="Ekran prądu z kafelkiem UPS-a i kafelkiem drukarki; pozostałe gniazdka zamazane"></p>
+<p align="center"><sub>Ekran prądu: u góry z prawej UPS (naładowanie, zapas czasu, jego obciążenie), na dole kafelek
+drukarki (postęp, dysza i stół, czas do końca). Pozostałe gniazdka, sumy i nazwa pliku są zamazane.</sub></p>
+
+| | |
+|---|---|
+| <img src="docs/images/ups-card-charts.png" width="400" alt="Karta UPS-a, wykresy"><br>**UPS — wykresy**: napięcie sieci, moc drukarki obok mocy pobieranej z gniazdka (różnica to straty samego UPS-a), naładowanie, napięcie i temperatura baterii — dla sesji, 24 h, 7 albo 30 dni | <img src="docs/images/ups-card-history.png" width="400" alt="Karta UPS-a, historia"><br>**UPS — historia**: sesje druku, ile zużył sam UPS, ocena baterii (z jej testów i czasu pracy w czasie) i zdarzenia |
+| <img src="docs/images/ups-card-commands.png" width="400" alt="Karta UPS-a, polecenia"><br>**UPS — polecenia**: testy baterii, test diod i brzęczyka, zasilanie drukarki (wyjście UPS-a) wł. / wył. / restart, uśpij teraz; ryzykowne wymagają drugiego stuknięcia | <img src="docs/images/printer-card.png" width="400" alt="Karta drukarki, wydruk"><br>**Drukarka — wydruk**: postęp, czas do końca i godzina końca, temperatury, moc; pauza i anulowanie |
+| <img src="docs/images/printer-card-charts.png" width="400" alt="Karta drukarki, wykresy"><br>**Drukarka — wykresy**: dysza i stół (przerywana: temperatura zadana) i moc gniazdka — dla sesji, wydruku albo 24 h | <img src="docs/images/web-panel-mirror.png" width="400" alt="Panel w przeglądarce"><br>**Panel w przeglądarce** (`/ekran`): pasek i obraz panelu; kliknięcie to stuknięcie w panel |
+
+<p align="center">
+  <img src="docs/images/web-ups.png" width="45%" alt="Panel sterowania UPS-a na stronie www">
+  <img src="docs/images/web-printer.png" width="45%" alt="Panel sterowania drukarki na stronie www">
+</p>
+<p align="center"><sub>To samo na stronie www panelu: UPS (z lewej) i drukarka (z prawej), każde zwinięte do jednej linii
+stanu, dopóki się go nie rozwinie.</sub></p>
+
+Jak pilnowany jest UPS: przez większość czasu jest wyłączony (sam bierze ok. 30 W), a jego gniazdko Tuya włącza go
+tylko na czas druku. Gdy gniazdko jest włączone, `ups\ups.py` czyta go co 5 s; po wyłączeniu gniazdka UPS przechodzi
+na baterię, skrypt przez chwilę mierzy spadek napięcia baterii pod obciążeniem i usypia UPS-a (`shutdown.return`):
+0 W, bateria się nie rozładowuje, a wyjście wraca samo po ponownym włączeniu gniazdka. Robi to wyłącznie wtedy, gdy
+gniazdko właśnie wyłączono w sieci domowej **i** UPS jest na baterii — zanik prądu przy włączonym gniazdku to
+zdarzenie, nigdy powód do usypiania.
+
+### Mini kamera: nagrywanie ruchu przez serwer
+
+Mała kamera na baterii nagrywa na swoją kartę cały czas (w kółko, ok. dwie godziny), a ruch zgłasza tylko do chmury
+producenta. Dlatego ruchu pilnuje serwer: co 0,4 s klatka zmniejszona do 80×60 w odcieniach szarości jest porównywana
+z wolno nadążającym tłem (zmiana jasności całego obrazu, np. przy przełączeniu noktowizji, jest odejmowana), a gdy
+ponad 1,2 % obrazu zmieni się dwa razy z rzędu, zaczyna się klip MP4 — z 5 s sprzed ruchu i do 30 s po ostatnim
+ruchu, najwyżej 10 minut. Klipy są trzymane 30 dni. Wszystkie liczby są w zwykłym pliku tekstowym obok nagrań
+(`ustawienia kamery.txt`, czytany ponownie do 5 s po zmianie), a chwile ruchu widać jako pomarańczowe znaczniki na osi
+czasu nagrań z karty na panelu. Kamera stoi na ładowarce: na baterii śpi i budzi się tylko dla swojej aplikacji.
 
 ## Szybki start — gotowe pliki
 
@@ -244,8 +287,16 @@ zapamiętuje.
 3. `py -3 -m pip install tinytuya`, potem `py -3 tuya\urzadzenia.py` pobiera urządzenia z kluczami lokalnymi do
    `tuya\urzadzenia.json` (później to samo robi przycisk **Szukaj nowych urządzeń** na stronie serwera).
 4. Serwer sam uruchamia `tuya\poller.py`. Do ekranu kamery włóż `ffmpeg.exe` do `tools\ffmpeg\`.
+5. **UPS** (opcjonalnie): serwer NUT, który widzi UPS-a (np. na routerze z OpenWrt, z UPS-em na jego USB); skopiuj
+   `ups\ups.txt.przyklad` jako `ups\ups.txt` i wpisz jego adres, nazwę UPS-a, loginy i `gniazdko` — gniazdko Tuya,
+   które zasila UPS-a (nazwa z aplikacji albo id). To samo gniazdko wpisz do `tuya.txt` jako `ups_gniazdko`. Serwer
+   sam uruchamia `ups\ups.py`.
+6. **Drukarka 3D** (opcjonalnie): `prusa_adres` w `tuya.txt` — adres mostu prusa-wifi, do którego drukarka jest
+   podłączona (osobny program, nie ma go w tym repozytorium) — i `prusa_gniazdko`, gniazdko drukarki.
+7. **Mini kamera** (opcjonalnie): `mini_kamera_ip` w `tuya.txt`; ustawienia nagrywania ruchu serwer tworzy przy
+   pierwszym starcie w `Documents\Nagrania mini kamery\ustawienia kamery.txt`, z objaśnieniem każdej linii.
 
-`tuya.txt` i `urzadzenia.json` mają klucze do Twoich urządzeń: oba są w `.gitignore`.
+`tuya.txt`, `ups\ups.txt` i `urzadzenia.json` mają klucze do Twoich urządzeń: wszystkie trzy są w `.gitignore`.
 
 ## Ustawienia
 
@@ -285,7 +336,9 @@ skalowanie, tryb dwóch palców i WiFi do panelu.
 | UDP 7797 | wykrywanie (`WSMON?` / `WSMON!`) |
 | TCP 7798 | sterowanie: ustawienia, dotyk, obraz, gdy UDP nie działa |
 | UDP 7799 / 7800 | piksele (serwer / panel) |
-| TCP 7804 | strona ustawień serwera i jej API |
+| TCP 7804 | strona ustawień serwera i jej API; `/ekran` — panel w przeglądarce |
+| TCP 7807 | strona UPS-a i jej API (`ups\ups.py`) |
+| UDP 127.0.0.1:7806 | blokada i kanał poleceń `ups.py` |
 | TCP 7793 | strona www skanera (z `--uslugi`) |
 | 127.0.0.1:7792 | mostek pokrętła Ulanzi (z `--uslugi`) |
 | UDP 127.0.0.1:7801 | blokada i kanał poleceń odczytu gniazdek Tuya |

@@ -138,7 +138,17 @@ static WfCodes g_wc[4] = {};   // (the type: wfcodes.h): the two cards and the l
 static uint16_t g_wcRgb[WS_W];
 static uint8_t  g_wcCodes[WS_W];   // the two cards and the lupa
 static uint8_t g_wcNext = 0;
+// wfForget's count (any task): the scanner's overlay goes with the rectangles (ovCheck, the net task, 4.12).
+static volatile uint32_t g_ovForget = 0;
+// The count when the net task began the server message it is handling (5.12, user: switching to the weather screen
+// sometimes left patches of the scanner's waterfall there for minutes). The screen changes in another task, which
+// forgets the rectangles; a row being drawn at that moment then made its rectangle live again (wfNote), the weather
+// picture's tiles there were kept out for 3 s, and the server, which had sent them, did not send them again. What a
+// message would draw after a forget is neither drawn nor kept as the panel's own (wfGone).
+static uint32_t g_wfGen = 0;
+static inline bool wfGone() { return g_wfGen != g_ovForget; }
 static void wfNote(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+  if (wfGone()) return;   // a new screen, layout or session meanwhile: the tiles paint there
   // Its own slot when it has one, else the one left longest.
   uint32_t now = millis();
   int k = -1;
@@ -150,8 +160,6 @@ static void wfNote(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
   g_wf[k] = { x, y, w, h, now };
 }
 static void specInvalidate();
-// wfForget's count (any task): the scanner's overlay goes with the rectangles (ovCheck, the net task, 4.12).
-static volatile uint32_t g_ovForget = 0;
 // Every panel-drawn rectangle forgotten: the tiles paint there again (a new layout, screen or session).
 static void wfForget() {
   for (int i = 0; i < WF_SLOTS; i++) g_wf[i].lastMs = 0;
@@ -295,6 +303,7 @@ static volatile int16_t  g_brightPct = 100;      // OPTACK OPT_BRIGHTNESS: the p
 static volatile uint32_t g_setDirtyMs = 0;       // a setting changed from the server: kept (NVS) 3 s after the last change
 static volatile uint16_t g_autoOffMin = 0;       // OPT_AUTOOFF: backlight out after this long without a touch
 static volatile uint32_t g_lastTouchMs = 0;      // the last finger on the glass
+static volatile bool     g_screenOff = false;    // the power icon (or auto-off) put the backlight out; a touch wakes it
 static uint8_t           g_screen = 0;           // the screen on show (OPT_SCREEN; the top bar picks it)
 static volatile uint32_t g_touchesSent = 0;      // MSG_TOUCHES and MSG_VIEW sent, for /api/state
 
@@ -376,6 +385,8 @@ static void sendHello() {
   linkSendOpt(OPT_WFCODES, 6);   // 2: also MSG_WFVIEW / MSG_WFRESET; 3: also stores (tag in x, store-only rows); 4: MSG_SPECLINE; 5: dashed marks; 6: MSG_OVERLAY
   if (g_scanMode && g_scanAuto) g_scanToggle = true;
   else if (g_scanMode) linkSendOpt(OPT_SCANNER, 1);
+  // A new session starts with pictures on: a screen that is out says so again (see screenOffSet).
+  if (g_screenOff) linkSendOpt(OPT_PAUSE, 1);
 }
 
 static void sendDiag(uint8_t wifiReason, uint32_t downtimeMs) {
@@ -796,6 +807,7 @@ static void wcRedraw(const WfCodes& c) {
   // (the strip, the bar) must not wait that long for it.
   for (uint16_t r0 = 0; r0 < c.h; r0 += 16) {
     xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    if (wfGone()) { xSemaphoreGive(g_fbLock); return; }   // the screen changed meanwhile (5.12)
     uint8_t bs[2] = { s_fbShown, s_fbAsked };
     for (uint16_t r = r0; r < c.h && r < r0 + 16; r++) {
       wcRow(c, c.buf + (uint32_t)((c.top + r) % c.h) * c.w, rgb, up);
@@ -824,6 +836,7 @@ static void wfScrollIn(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool clea
   const int ia = o.y > (int)y ? o.y - y : 0, ib = o.y + o.h < (int)(y + h) ? o.y + o.h - y : h;
   const int ja = o.x > (int)x ? o.x - x : 0, jb = o.x + o.w < (int)(x + w) ? o.x + o.w - x : w;
   xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  if (wfGone()) { xSemaphoreGive(g_fbLock); return; }   // the screen changed meanwhile (5.12): not drawn
   uint8_t bs[2] = { s_fbShown, s_fbAsked };
   // The first row after a pause: from now on the tiles stay out of the rectangle, so whatever
   // the screen had there before (27.11: the desktop) is cleared first.
@@ -937,6 +950,7 @@ static void specDraw(SpecLine& s, const uint16_t* ly, bool full) {
     for (uint16_t i = 0; i < s.w; i++) specSpan(s, ly, i, s.lo[i], s.hi[i]);
     for (uint16_t r0 = 0; r0 < s.h; r0 += 16) {
       xSemaphoreTake(g_fbLock, portMAX_DELAY);
+      if (wfGone()) { xSemaphoreGive(g_fbLock); return; }   // the screen changed meanwhile (5.12)
       uint8_t bs[2] = { s_fbShown, s_fbAsked };
       for (uint16_t r = r0; r < s.h && r < r0 + 16; r++)
         for (uint16_t i = 0; i < s.w; i++) {
@@ -950,6 +964,7 @@ static void specDraw(SpecLine& s, const uint16_t* ly, bool full) {
   }
   // Only what moved: the old rows the line left back to their background, the new ones in its colour.
   xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  if (wfGone()) { xSemaphoreGive(g_fbLock); return; }   // the screen changed meanwhile (5.12; drawn whole next time)
   uint8_t bs[2] = { s_fbShown, s_fbAsked };
   for (uint16_t i = 0; i < s.w; i++) {
     int16_t a, b;
@@ -983,6 +998,7 @@ static void specMarkCols(SpecLine& s, const uint16_t* oldX, const uint8_t* oldW,
   uint16_t markPx[SPEC_MAX_MARKS];
   for (uint8_t m = 0; m < s.nMarks; m++) markPx[m] = specPx(s.mrgb[m]);
   xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  if (wfGone()) { xSemaphoreGive(g_fbLock); return; }   // the screen changed meanwhile (5.12)
   uint8_t bs[2] = { s_fbShown, s_fbAsked };
   for (int pass = 0; pass < 2; pass++) {
     const uint8_t n = pass == 0 ? oldN : s.nMarks;
@@ -1217,6 +1233,7 @@ static void ovSet(int16_t x, int16_t y, uint16_t w, uint16_t h, uint32_t len) {
 static bool handleServerMessage() {
   uint8_t type;
   if (!readExact(&type, 1)) return false;
+  g_wfGen = g_ovForget;   // a forget from now on: this message's drawing is off (wfGone, 5.12)
   ovCheck();   // the overlay goes when the rectangles were forgotten (4.12)
   switch (type) {
     case MSG_FRAME:
@@ -1410,7 +1427,7 @@ static bool handleServerMessage() {
         g_dropReason = DROP_BAD_STRIP;
         return false;
       }
-      const bool show = !(g_scanMode || g_screen != 1 || g_rot90);
+      bool show = !(g_scanMode || g_screen != 1 || g_rot90);
       const bool up = g_rot180;
       const uint16_t rx = up ? WS_W - x - w : x, ry = up ? WS_H - y - h : y;
       for (uint16_t r = 0; r < h; r++) {
@@ -1420,6 +1437,8 @@ static bool handleServerMessage() {
           for (int i = 0, j = w - 1; i < j; i++, j--) { uint16_t t = irow[i]; irow[i] = irow[j]; irow[j] = t; }
         const uint16_t dy = up ? h - 1 - r : r;
         xSemaphoreTake(g_fbLock, portMAX_DELAY);
+        // The screen changed meanwhile (5.12): the rest is only read past.
+        if (wfGone()) { xSemaphoreGive(g_fbLock); show = false; continue; }
         uint8_t bs[2] = { s_fbShown, s_fbAsked };
         for (int k = 0; k < (bs[1] != bs[0] ? 2 : 1); k++)
           ovRow(s_fbs[bs[k]], rx, ry + dy, w, irow);   // under the scanner's bubble, if one is there (4.12)
@@ -2198,7 +2217,20 @@ static void scanLeave() {
 #define BAR_ICONS      10         // 5 screens, 5 = magnifier, 6 = dark mode (moon), 7 = screen off, 8 = all sound off, 9 = camera
 #define BAR_RIGHT_ICONS 4
 static int8_t  g_barBtn = -1;
-static volatile bool g_screenOff = false;   // the power icon put the backlight out; a touch wakes it
+
+// The backlight out (the power icon, or no touch for the time set) also stops the server's pictures:
+// it went on making them for a dark screen, most of the processor time it took (6.12). A touch lights
+// the screen and the server repaints all of it. The message waits for room in the uplink instead of
+// being dropped: a lost "go on" would leave the picture standing still.
+static void screenOffSet(bool off) {
+  g_screenOff = off;
+  backlightSet(!off);
+  if (!upQ) return;
+  UpMsg m;
+  m.len = 4;
+  m.data[0] = MSG_OPT; m.data[1] = OPT_PAUSE; m.data[2] = off ? 1 : 0; m.data[3] = 0;
+  xQueueSend(upQ, &m, pdMS_TO_TICKS(200));
+}
 
 // The left-hand icons, left to right (27.11: the camera between power and settings).
 static const int8_t BAR_LEFT_ORDER[BAR_LEFT_SLOTS] = { 0, 1, 2, 3, BAR_CAM, 4 };
@@ -2606,12 +2638,10 @@ static void touchTask(void*) {
     if (count) g_lastTouchMs = now;
     else if (g_autoOffMin && !g_screenOff && !g_scanMode && now - g_lastTouchMs > (uint32_t)g_autoOffMin * 60000UL) {
       // Nobody touched it for the time set on the settings screen: the backlight goes out.
-      g_screenOff = true;
-      backlightSet(false);
+      screenOffSet(true);
     }
     if (g_screenOff && count && st == T_IDLE) {
-      g_screenOff = false;
-      backlightSet(true);
+      screenOffSet(false);
       st = T_DEAD;
     }
 
@@ -3275,8 +3305,7 @@ static void handleUi(const UiEvt& e) {
     } else if (b == 8) {
       linkSendOpt(OPT_MUTEALL, 1);                         // all sound on / off (the server confirms)
     } else {
-      g_screenOff = true;
-      backlightSet(false);
+      screenOffSet(true);
     }
   }
 }
@@ -3696,6 +3725,7 @@ static String settingsStateJson() {
     "\"touchChip\":\"%s\",\"touchAddr\":%u,\"touchMax\":[%u,%u],"
     "\"cpu0\":%u,\"cpu1\":%u,\"heapFree\":%u,\"heapMin\":%u,\"psramFree\":%u,\"uptime\":%lu,"
     "\"scan\":%s,\"touchX\":%u,\"touchY\":%u,\"serverIp\":\"%s\",\"ip\":\"%s\","
+    "\"screen\":%u,\"screenOff\":%s,"
     "\"perf\":[%lu,%lu,%lu,%lu,%lu]%s%s%s%s}",
     g_stats.connected ? "true" : "false",
     g_set.contrast, g_set.gamma, g_set.sharpen, g_set.dither ? "true" : "false", g_set.scaleMode,
@@ -3707,6 +3737,7 @@ static String settingsStateJson() {
     (unsigned)g_cpuLoad[0], (unsigned)g_cpuLoad[1], (unsigned)ESP.getFreeHeap(),
     (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram(), (unsigned long)(millis() / 1000),
     g_scanMode ? "true" : "false", (unsigned)g_touchX, (unsigned)g_touchY, g_serverIp, g_ipStr,
+    (unsigned)g_screen, g_screenOff ? "true" : "false",
     (unsigned long)g_perfJpegUs, (unsigned long)g_perfJpegN, (unsigned long)g_perfJpegPx,
     (unsigned long)g_perfBlitUs, (unsigned long)g_perfOpenUs,
     udp, lcd, fbs, heal);
@@ -3771,6 +3802,11 @@ static void handleApiSet() {
     return;
   } else if (key == "view") {
     sendView(VIEW_RESET, 0, 0, 0);
+    portal.send(200, "application/json", settingsStateJson());
+    return;
+  } else if (key == "screenoff") {
+    // As the power icon (1) or a touch (0) - for a script, or a test without a finger on the glass.
+    screenOffSet(value != 0);
     portal.send(200, "application/json", settingsStateJson());
     return;
   } else if (key == "scan") {
@@ -3875,7 +3911,7 @@ static void handleUpdateDone() {
     snprintf(g_restartMsg, sizeof(g_restartMsg), "Nowy firmware");
     g_restartPending = true;
   } else {
-    linkSendOpt(OPT_PAUSE, 0);
+    linkSendOpt(OPT_PAUSE, g_screenOff ? 1 : 0);   // a screen that is out stays held (screenOffSet)
   }
   g_otaActive = false;
 }
@@ -3916,7 +3952,7 @@ static void handleUpdateUpload() {
     s_otaOk = false;
     g_otaActive = false;
     Serial.println("[ota] przerwane");
-    linkSendOpt(OPT_PAUSE, 0);
+    linkSendOpt(OPT_PAUSE, g_screenOff ? 1 : 0);   // a screen that is out stays held (screenOffSet)
     lcdResync();
   }
 }
@@ -4108,7 +4144,7 @@ static void handleBenchDone() {
   if (blk2) heap_caps_free(blk2);
   if (efb) heap_caps_free(efb);
   if (efb2) heap_caps_free(efb2);
-  linkSendOpt(OPT_PAUSE, 0);
+  linkSendOpt(OPT_PAUSE, g_screenOff ? 1 : 0);   // a screen that is out stays held (screenOffSet)
 
   double px = (double)w * h;
   char buf[1100];
@@ -4138,7 +4174,7 @@ static const char SETTINGS_HTML[] PROGMEM = R"HTML(
 <meta name=viewport content="width=device-width, initial-scale=1">
 <title>Waveshare Monitor</title>
 <style>
-body{font:15px system-ui,sans-serif;background:#111;color:#eee;margin:0;padding:20px;max-width:520px}
+body{font:15px system-ui,sans-serif;background:#111;color:#eee;margin:0 auto;padding:20px;max-width:520px}
 h1{font-size:18px;margin:0 0 4px}
 h2{font-size:15px;margin-top:28px}
 .sub{color:#999;font-size:13px;margin-bottom:18px}

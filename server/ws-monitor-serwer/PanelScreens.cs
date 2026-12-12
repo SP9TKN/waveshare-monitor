@@ -32,10 +32,12 @@ internal sealed class PanelScreens
             Scanner => $"k{ScannerScreen.Version}",
             Power => $"p{PowerScreen.Key}",
             Camera => $"c{CameraScreen.Version}",
-            Settings => $"u{_scroll}:{OpenList}:{_listScroll}:{string.Join(',', Enumerable.Range(0, SettingRows.Length).Select(r => SettingValue?.Invoke(r) ?? 0))}",
+            Settings => $"u{_scroll}:{OpenList}:{_listScroll}:{PendingDelete}:{string.Join(',', Enumerable.Range(0, SettingRows.Length).Select(r => SettingValue?.Invoke(r) ?? 0))}",
             Weather => $"w{_opt.WeatherIndex}{_opt.WeatherDark}{WeatherPages.Stamp(_opt.WeatherIndex)}{WeatherPages.Busy}{WeatherBar}",
             _ => $"s{screen}",
         };
+        // A button lit while a finger holds it (12.12, PressLight): every screen but the scanner (it lights its own).
+        if (screen != Scanner) key += $"|b{PressLight.Key}";
         if (key == _drawnKey) return false;
         _drawnKey = key;
         using var bmp = new Bitmap(Proto.W, Proto.H, PixelFormat.Format32bppArgb);
@@ -53,6 +55,7 @@ internal sealed class PanelScreens
                 default: DrawSettings(g); break;
             }
         }
+        if (screen != Scanner) PressLight.FrameDone();
         var data = bmp.LockBits(new Rectangle(0, 0, Proto.W, Proto.H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try { Marshal.Copy(data.Scan0, _pixels, 0, _pixels.Length); }
         finally { bmp.UnlockBits(data); }
@@ -60,7 +63,7 @@ internal sealed class PanelScreens
             Lighten(_pixels, screen switch
             {
                 Scanner => ScannerScreen.DarkAreas,
-                Camera => new[] { CameraScreen.VideoArea },
+                Camera => CameraScreen.VideoAreas,
                 _ => Array.Empty<Rectangle>(),
             });
         return true;
@@ -142,12 +145,34 @@ internal sealed class PanelScreens
             if (plugs.Count == 0) return BaseRows;
             var rows = new SettingRow[BaseRows.Length + plugs.Count];
             BaseRows.CopyTo(rows, 0);
-            for (int i = 0; i < plugs.Count; i++)
-                rows[BaseRows.Length + i] = new SettingRow("Prąd: " + plugs[i].Name, null, 0, plugs.Count, PlugPlace, List: true);
+            // Below the places "usuń" (12.12, user: "dobuduj usuwanie gniazdek ... na dole na liście pozycji
+            // daj usuń"): its value is one past the last place (DeviceSession.SetSlider, PlugDeleteValue).
+            // A plug whose "usuń" waits for its answer: the row asks (PendingDelete).
+            int n = plugs.Count;
+            var pend = PendingDelete;
+            // The UPS's tile (12.12) is no plug of the Tuya account: placed or hidden, never deleted - no "usuń".
+            for (int i = 0; i < n; i++)
+                rows[BaseRows.Length + i] = plugs[i].Id == pend
+                    ? new SettingRow($"Usunąć {plugs[i].Name}?", null, 0, 1, v => v == 1 ? "tak, usuń" : "nie, zostaw", List: true)
+                    : new SettingRow("Prąd: " + plugs[i].Name, null, 0, plugs[i].Id is PowerScreen.UpsId or PowerScreen.PrusaId ? n : n + 1, v => PlugPlace(v, n), List: true);
             return rows;
         }
     }
-    private static string PlugPlace(int v) => v == 0 ? "ukryte" : $"poz. {v}";
+
+    // "usuń" asks first (12.12, user: "Nie ma pytania „na pewno?” ... dodaj"): the plug's row turns into
+    // "Usunąć …?" with "nie, zostaw" (0) / "tak, usuń" (1); unanswered for 60 s, or a tap beside the list,
+    // and it is the plug's row again, nothing deleted.
+    private static string? _pendingDelete;
+    private static long _pendingUntil;
+    /// <summary>The plug (id) whose deletion waits for "tak, usuń", or null.</summary>
+    public static string? PendingDelete
+    {
+        get => _pendingDelete is { } id && Environment.TickCount64 < _pendingUntil ? id : null;
+        set { _pendingDelete = value; _pendingUntil = Environment.TickCount64 + 60_000; }
+    }
+    private static string PlugPlace(int v, int n) => v == 0 ? "ukryte" : v > n ? "usuń" : $"poz. {v}";
+    /// <summary>A plug row's value meaning "usuń": one past the last place.</summary>
+    public static int PlugDeleteValue(int plugs) => plugs + 1;
     /// <summary>Set by the session: a row's value (a slider's own value, a button row's option).</summary>
     public Func<int, int>? SettingValue;
     /// <summary>Set by the session: a line about the link, at the bottom.</summary>
@@ -285,7 +310,7 @@ internal sealed class PanelScreens
             {
                 // The field: the value and a down arrow; lit while its list is open.
                 var fr = FieldRect(r);
-                g.FillRectangle(r == OpenList ? on : off, fr);
+                PressLight.Fill(g, r == OpenList ? on : off, fr, dy: _scroll);
                 g.DrawString(row.Show(val), fo, Brushes.White, new RectangleF(fr.X + 14, fr.Y, fr.Width - 50, fr.Height),
                              new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center });
                 int ax = fr.Right - 26, ay = fr.Y + fr.Height / 2 - 3;
@@ -310,7 +335,7 @@ internal sealed class PanelScreens
             for (int o = 0; o < opts.Length; o++)
             {
                 var rc = OptRect(r, o, opts.Length);
-                g.FillRectangle(o == val ? on : off, rc);
+                PressLight.Fill(g, o == val ? on : off, rc, dy: _scroll);
                 g.DrawString(opts[o], fo, Brushes.White, rc, center);
             }
         }
@@ -516,7 +541,7 @@ internal sealed class PanelScreens
         var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
         foreach (var (r, label) in new[] { (BtnPrev, "\u25C0"), (BtnNext, "\u25B6"), (BtnMode, dark ? "Tryb: ciemny" : "Tryb: jasny") })
         {
-            g.FillRectangle(fill, r);
+            PressLight.Fill(g, fill, r);
             g.DrawRectangle(pen, r);
             g.DrawString(label, font, text, r, fmt);
         }

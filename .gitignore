@@ -5,6 +5,12 @@ tuya/urzadzenia.json
 tuya/urzadzenia.json.*
 *.przed-*
 
+# UPS: hasla serwera NUT (wzor: ups/ups.txt.przyklad) i kopie robocze
+ups/ups.txt
+ups/kopia-*/
+ups/v1-kopia/
+ups/serwer-zmiany/
+
 # Notatki robocze z przenosin (adresy, sciezki innego komputera)
 PRZENIESIENIE-710q.md
 NOC-FILM-POSTEP.md

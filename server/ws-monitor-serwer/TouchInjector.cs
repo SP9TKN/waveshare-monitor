@@ -267,6 +267,35 @@ internal static class TouchInjector
         }
     }
 
+    /// <summary>
+    /// The web mirror's own mouse (12.12, PanelWeb): a computer's browser on the monitor screen moves the desktop's cursor,
+    /// presses and releases its buttons and turns its wheel - one cursor, the one the picture draws. x, y: desktop pixels;
+    /// wheel: WHEEL_DELTA units (120 a notch, up positive).
+    /// </summary>
+    public static void WebMouse(string kind, double x, double y, int wheel)
+    {
+        uint buttons = kind switch
+        {
+            "lewy_dol" => Native.MOUSEEVENTF_LEFTDOWN, "lewy_gora" => Native.MOUSEEVENTF_LEFTUP,
+            "prawy_dol" => Native.MOUSEEVENTF_RIGHTDOWN, "prawy_gora" => Native.MOUSEEVENTF_RIGHTUP,
+            _ => 0,
+        };
+        lock (Lock)
+        {
+            SendMouseAt(x, y, buttons);
+            if (kind == "kolko" && wheel != 0)
+            {
+                const uint MOUSEEVENTF_WHEEL = 0x0800;
+                var input = new Native.INPUT
+                {
+                    type = Native.INPUT_MOUSE,
+                    mi = new Native.MOUSEINPUT { dwFlags = MOUSEEVENTF_WHEEL, mouseData = unchecked((uint)wheel) },
+                };
+                Native.SendInput(1, [input], Marshal.SizeOf<Native.INPUT>());
+            }
+        }
+    }
+
     /// <summary>A press and release where the pointer is now.</summary>
     private static void Click(uint down, uint up)
     {

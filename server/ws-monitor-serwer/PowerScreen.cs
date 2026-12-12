@@ -22,7 +22,7 @@ namespace CydMonitor;
 /// running: the day's and month's sums are only counted while it runs. From 7 days before the
 /// Tuya cloud's free plan ends (tuya-plan.json), a bar over the tiles and its card remind to extend it.
 /// </summary>
-internal static class PowerScreen
+internal static partial class PowerScreen
 {
     private static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Options.DataFolder);
     private static readonly string StateFile = Path.Combine(Dir, "tuya-stan.json");
@@ -45,9 +45,31 @@ internal static class PowerScreen
         get
         {
             var order = _order;
-            return _all.Where(p => !_hidden.Contains(p.Id))
-                       .OrderBy(p => order.IndexOf(p.Id) is int k and >= 0 ? k : int.MaxValue)
-                       .ToList();
+            var list = _all.Where(p => !_hidden.Contains(p.Id))
+                           .OrderBy(p => order.IndexOf(p.Id) is int k and >= 0 ? k : int.MaxValue)
+                           .ToList();
+            // The UPS's tile (12.12, user: right of the UPS's own plug, tuya.txt: ups_gniazdko): until
+            // it is placed in the settings, right after its plug's tile - the ones after it one place on.
+            int u = order.Contains(UpsId) ? -1 : list.FindIndex(p => p.Id == UpsId);
+            if (u >= 0)
+            {
+                var ups = list[u];
+                list.RemoveAt(u);
+                string? upsPlugId = UpsPlug?.Id;
+                int k = upsPlugId is null ? -1 : list.FindIndex(p => p.Id == upsPlugId);
+                list.Insert(k >= 0 ? k + 1 : list.Count, ups);
+            }
+            // The printer's tile (12.12, prusa-wifi on the router): likewise right after the printer's plug (prusa_gniazdko) until placed.
+            int q = order.Contains(PrusaId) ? -1 : list.FindIndex(p => p.Id == PrusaId);
+            if (q >= 0)
+            {
+                var pr = list[q];
+                list.RemoveAt(q);
+                string? prPlugId = PrusaPlug?.Id;
+                int k = prPlugId is null ? -1 : list.FindIndex(p => p.Id == prPlugId);
+                list.Insert(k >= 0 ? k + 1 : list.Count, pr);
+            }
+            return list;
         }
     }
     /// <summary>Every plug of the account (the settings list them, to place or hide).</summary>
@@ -58,6 +80,17 @@ internal static class PowerScreen
     public static List<string> Order { get => _order; set { _order = value; _version++; } }
     /// <summary>The plugs on show, as ids in their order on the screen.</summary>
     public static List<string> ShownIds => Shown.Select(p => p.Id).ToList();
+    // Plugs deleted on the panel (12.12): left out of the state at once - the poller's file still has them
+    // until its next copy writes it.
+    private static readonly HashSet<string> _deleted = new();
+    /// <summary>A plug deleted on the panel: off the screens now (its card closed if open).</summary>
+    public static void Forget(string id)
+    {
+        lock (_deleted) _deleted.Add(id);
+        _all = _all.Where(p => p.Id != id).ToList();
+        if (_sel == id) _sel = null;
+        _version++;
+    }
     /// <summary>A plug's place on the screen (1 = top left), 0 when hidden.</summary>
     public static int PositionOf(string id) => ShownIds.IndexOf(id) + 1;
 
@@ -68,7 +101,7 @@ internal static class PowerScreen
     public static Dictionary<string, string> Parents { get => _parents; set { _parents = value; _version++; } }
     private static string? ParentOf(string id) => _parents.TryGetValue(id, out var p) ? p : null;
     /// <summary>The metering plugs (not the dehumidifiers), for the settings web page.</summary>
-    public static IReadOnlyList<(string Id, string Name)> Meters => _all.Where(p => p.H is null).Select(p => (p.Id, p.Name)).ToList();
+    public static IReadOnlyList<(string Id, string Name)> Meters => _all.Where(IsMeter).Select(p => (p.Id, p.Name)).ToList();
 
     /// <summary>A plug whose power is already in another's reading: a plug up its chain is among these
     /// (ids) and has its value (has) - then a sum leaves it out; else (the one up offline, hidden) it counts.</summary>
@@ -263,6 +296,7 @@ internal static class PowerScreen
         long now = Environment.TickCount64;
         if (now < _nextCheck) return;
         _nextCheck = now + 30_000;
+        KeepUpsRunning();
         try
         {
             if (File.Exists(StateFile) && DateTime.UtcNow - File.GetLastWriteTimeUtc(StateFile) < TimeSpan.FromSeconds(60)) return;
@@ -324,14 +358,15 @@ internal static class PowerScreen
     /// The program started anew - it builds its list of plugs when it starts: asked to save and
     /// stop ('przeladuj'), then started once its one-copy lock (UDP 127.0.0.1:7801) is free.
     /// </summary>
-    public static void RestartPoller()
+    public static void RestartPoller(string command = "przeladuj")
     {
         try
         {
             using (var u = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
             {
                 u.Client.ReceiveTimeout = 6000;
-                byte[] cmd = Encoding.ASCII.GetBytes("przeladuj");
+                // 'przeladuj', or 'usun <id>' (12.12: a plug deleted on the panel - the poller notes it, saves and stops).
+                byte[] cmd = Encoding.UTF8.GetBytes(command);
                 u.Send(cmd, cmd.Length, new IPEndPoint(IPAddress.Loopback, PollerPort));
                 var from = new IPEndPoint(IPAddress.Any, 0);
                 try { u.Receive(ref from); } catch (SocketException) { }   // not running: just start it
@@ -343,7 +378,8 @@ internal static class PowerScreen
             }
             StartPoller();
             _nextLoad = 0;
-            Console.WriteLine("\n  [prad] odczyt gniazdek Tuya uruchomiony od nowa (nowa lista urzadzen)");
+            Console.WriteLine(command == "przeladuj" ? "\n  [prad] odczyt gniazdek Tuya uruchomiony od nowa (nowa lista urzadzen)"
+                                                     : "\n  [prad] odczyt gniazdek Tuya uruchomiony od nowa (gniazdko usuniete)");
         }
         catch (Exception e) when (e is SocketException or System.ComponentModel.Win32Exception or IOException)
         {
@@ -367,6 +403,8 @@ internal static class PowerScreen
         }
         if (_priceShown != _price) { _priceShown = _price; _version++; }
         PlanCheck();
+        LoadUps();
+        LoadPrusa();
     }
 
     private static void LoadState()
@@ -383,7 +421,10 @@ internal static class PowerScreen
             static double? D(JsonElement e, string k) => e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
             static bool? B(JsonElement e, string k) => e.TryGetProperty(k, out var v) ? v.ValueKind == JsonValueKind.True ? true : v.ValueKind == JsonValueKind.False ? false : null : null;
             static string? S(JsonElement e, string k) => e.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            HashSet<string> deleted;
+            lock (_deleted) deleted = new HashSet<string>(_deleted);
             foreach (var p in doc.RootElement.GetProperty("plugs").EnumerateArray())
+                if (!deleted.Contains(p.GetProperty("id").GetString() ?? ""))
                 list.Add(new Plug(p.GetProperty("id").GetString() ?? "", p.GetProperty("name").GetString() ?? "?", B(p, "online"),
                                   S(p, "src") ?? "", B(p, "on"),
                                   D(p, "w"), D(p, "a"), D(p, "v"), (long?)D(p, "age"),
@@ -392,6 +433,7 @@ internal static class PowerScreen
             if (doc.RootElement.TryGetProperty("dehumidifiers", out var dehums) && dehums.ValueKind == JsonValueKind.Array)
                 foreach (var p in dehums.EnumerateArray())
                 {
+                    if (deleted.Contains(p.GetProperty("id").GetString() ?? "")) continue;
                     var faults = p.TryGetProperty("faults", out var fs) && fs.ValueKind == JsonValueKind.Array
                         ? fs.EnumerateArray().Select(f => f.GetString() ?? "").Where(f => f.Length > 0).ToArray() : Array.Empty<string>();
                     list.Add(new Plug(p.GetProperty("id").GetString() ?? "", p.GetProperty("name").GetString() ?? "?", B(p, "online"),
@@ -399,6 +441,8 @@ internal static class PowerScreen
                                       new Dehum((int?)D(p, "humidity"), (int?)D(p, "temp"), (int?)D(p, "target"),
                                                 S(p, "fan"), S(p, "countdown"), faults, S(p, "mode"))));
                 }
+            list.Add(UpsEntry());   // the UPS's tile (12.12): placed and hidden like a plug's, its readings from ups.py
+            list.Add(PrusaEntry());   // the printer's tile (12.12): the same, its readings from prusa-wifi on the router
             _all = list;
             _cloud = doc.RootElement.TryGetProperty("cloud", out var cl) && cl.ValueKind == JsonValueKind.Object
                 ? (B(cl, "warn") == true, S(cl, "kind") ?? "", S(cl, "msg") ?? "", (long)(D(cl, "since") ?? 0))
@@ -492,16 +536,17 @@ internal static class PowerScreen
     private const int ShareTop = 26, ShareRowMin = 19;
     private static int _shareScroll;
     private static int ShareViewH => ShareBox.Height - ShareTop - 4;
-    private static int ShareCount => Shown.Count(p => p.H is null);
+    private static int ShareCount => Shown.Count(IsMeter);
     private static int ShareRowH(int n) => Math.Max(ShareRowMin, ShareViewH / Math.Max(1, n));
     private static int ShareMaxScroll(int n) => Math.Max(0, n * ShareRowH(n) - ShareViewH);
 
-    /// <summary>What is on show scrolls: the tiles (more than two rows), or the SUMA card's list of devices.</summary>
-    public static bool ViewScrolls => _sel is null ? TilesScroll : _sel == "" && ShareMaxScroll(ShareCount) > 0;
+    /// <summary>What is on show scrolls: the tiles (more than two rows), the SUMA card's list of devices, or the Prusa
+    /// card's list of the printer's card or its console (12.12, PowerScreen.Prusa.cs).</summary>
+    public static bool ViewScrolls => _sel is null ? TilesScroll : _sel == PrusaId ? PrScrolls : _sel == "" && ShareMaxScroll(ShareCount) > 0;
     /// <summary>How far it is scrolled (px).</summary>
     public static int ViewScroll
     {
-        get => _sel is null ? _tileScroll : _shareScroll;
+        get => _sel is null ? _tileScroll : _sel == PrusaId ? PrScroll : _shareScroll;
         set
         {
             if (_sel is null)
@@ -509,6 +554,7 @@ internal static class PowerScreen
                 int v = Math.Clamp(value, 0, TileMaxScroll(Shown.Count));
                 if (v != _tileScroll) { _tileScroll = v; _version++; }
             }
+            else if (_sel == PrusaId) PrScroll = value;
             else if (_sel == "")
             {
                 int v = Math.Clamp(value, 0, ShareMaxScroll(ShareCount));
@@ -517,13 +563,15 @@ internal static class PowerScreen
         }
     }
     /// <summary>Its whole height against what shows of it: a finger on the bar moves it this much faster.</summary>
-    public static double ViewScrollRatio => _sel is null ? TileScrollRatio : ShareCount * ShareRowH(ShareCount) / (double)ShareViewH;
+    public static double ViewScrollRatio => _sel is null ? TileScrollRatio : _sel == PrusaId ? PrScrollRatio
+        : ShareCount * ShareRowH(ShareCount) / (double)ShareViewH;
     /// <summary>A finger came down on its scroll bar.</summary>
     public static bool OnViewScrollBar(int x, int y) => ViewScrolls && (_sel is null
         ? x >= TileBarX - 18 && y >= Top
+        : _sel == PrusaId ? PrOnBar(x, y)
         : x >= ShareBox.Right - 26 && x < ShareBox.Right + 8 && y >= ShareBox.Y + ShareTop && y < ShareBox.Bottom);
     /// <summary>A finger that came down here and goes up or down scrolls it (the tiles: anywhere under the SUMA bar).</summary>
-    public static bool InViewScroll(int x, int y) => _sel is null ? y >= Top : ShareBox.Contains(x, y);
+    public static bool InViewScroll(int x, int y) => _sel is null ? y >= Top : _sel == PrusaId ? PrInView(x, y) : ShareBox.Contains(x, y);
     private static readonly Rectangle SumBar = new(6, 4, Proto.W - 12, 40);
     private static readonly Rectangle BackBtn = new(8, 6, 150, 36);
     private static readonly Rectangle OnOffBtn = new(12, 330, 230, 52);
@@ -562,6 +610,8 @@ internal static class PowerScreen
         if (sel.Length == 0) return;   // the SUMA card: the slider goes through SlideTo
         var p = plugs.FirstOrDefault(q => q.Id == sel);
         if (p is null) return;
+        if (IsUps(p)) { TapUps(x, y); return; }
+        if (IsPrusa(p)) { TapPrusa(x, y); return; }
         if (p.H is not null) { TapDehum(p, x, y); return; }
         if (_confirm)
         {
@@ -586,6 +636,8 @@ internal static class PowerScreen
         _msg = "";
         _nextHist = 0;   // the charts fresh
         if (sel == "") _shareScroll = 0;   // the SUMA card's list from its top (the largest)
+        if (sel == UpsId) UpsOpened();
+        if (sel == PrusaId) PrusaOpened();
         _version++;
         // A dehumidifier's card: the program reads it whole now - its mode is not in the 3-minute reads
         // (4.12, user: the mode read only when the card opens; the program does it at most every 30 s).
@@ -794,9 +846,9 @@ internal static class PowerScreen
         }
         string? sel = _sel;
         if (sel is null) DrawTiles(g, plugs);
-        else if (sel.Length == 0) DrawSum(g, plugs.Where(p => p.H is null).ToList());   // the meters only
+        else if (sel.Length == 0) DrawSum(g, plugs.Where(IsMeter).ToList());   // the meters only
         else if (sel == PlanSel) DrawPlan(g);
-        else if (plugs.FirstOrDefault(p => p.Id == sel) is { } p) { if (p.H is not null) DrawDehum(g, p); else DrawPlug(g, p); }
+        else if (plugs.FirstOrDefault(p => p.Id == sel) is { } p) { if (IsUps(p)) DrawUps(g); else if (IsPrusa(p)) DrawPrusa(g); else if (p.H is not null) DrawDehum(g, p); else DrawPlug(g, p); }
         else DrawTiles(g, plugs);
     }
 
@@ -812,7 +864,7 @@ internal static class PowerScreen
         using var fSum = new Font("Segoe UI", 24, FontStyle.Bold, GraphicsUnit.Pixel);
         // The totals over what reports (offline plugs' last values are not counted as now): a bar
         // of its own, large; a tap on it opens the SUMA card. The meters only (not the dehumidifiers).
-        var meters = plugs.Where(p => p.H is null).ToList();
+        var meters = plugs.Where(IsMeter).ToList();
         var (w, amps, today, month) = Totals(meters);   // a plug behind another once
         using (var bar = new SolidBrush(Color.FromArgb(30, 44, 60))) g.FillRectangle(bar, SumBar);
         using var blue = new SolidBrush(Blue);
@@ -878,6 +930,16 @@ internal static class PowerScreen
             var size = g.MeasureString(tag, fSmall);
             g.DrawString(tag, fSmall, off || cloudBad ? Brushes.IndianRed : Brushes.Gray, x + tw - size.Width - 6, y + 46);
             g.DrawString(p.Name, fNames, off ? Brushes.Gray : Brushes.White, new RectangleF(x + 24, y + 4, nameW, 24), nameFmt);
+            if (IsUps(p))
+            {
+                UpsTileBody(g, r);   // its dot, tag and readings: what ups.py says (12.12)
+                continue;
+            }
+            if (IsPrusa(p))
+            {
+                PrusaTileBody(g, r);   // the print's progress and temperatures: what prusa-wifi says (12.12)
+                continue;
+            }
             if (p.H is { } hd)
             {
                 // A dehumidifier (4.12, user: no watts): the room's humidity and temperature, what it is set to.
@@ -941,14 +1003,14 @@ internal static class PowerScreen
         {
             g.DrawString($"Nowy koniec: {next.ToString("d.MM.yyyy", Inv)} o {next.ToString("HH:mm", Inv)} – zgadza się z Tuya?",
                          fPath, gold, 14, 376);
-            using (var b = new SolidBrush(Color.FromArgb(150, 120, 30))) g.FillRectangle(b, PlanYesBtn);
-            using (var b = new SolidBrush(Color.FromArgb(70, 74, 84))) g.FillRectangle(b, PlanNoBtn);
+            using (var b = new SolidBrush(Color.FromArgb(150, 120, 30))) FillBtn(g, b, PlanYesBtn);
+            using (var b = new SolidBrush(Color.FromArgb(70, 74, 84))) FillBtn(g, b, PlanNoBtn);
             g.DrawString("tak", fBtn, Brushes.White, PlanYesBtn, center);
             g.DrawString("nie", fBtn, Brushes.White, PlanNoBtn, center);
         }
         else if (_planDue)
         {
-            using (var b = new SolidBrush(Color.FromArgb(150, 120, 30))) g.FillRectangle(b, ExtendBtn);
+            using (var b = new SolidBrush(Color.FromArgb(150, 120, 30))) FillBtn(g, b, ExtendBtn);
             g.DrawString("przedłużone +6 mies.", fBtn, Brushes.White, ExtendBtn, center);
         }
         if (_msg.Length > 0)
@@ -1006,7 +1068,7 @@ internal static class PowerScreen
         using var fTitle = new Font("Segoe UI", 24, FontStyle.Bold, GraphicsUnit.Pixel);
         using var fSmall = new Font("Segoe UI", 13, FontStyle.Regular, GraphicsUnit.Pixel);
         var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        using (var b = new SolidBrush(Color.FromArgb(90, 70, 140))) g.FillRectangle(b, BackBtn);
+        using (var b = new SolidBrush(Color.FromArgb(90, 70, 140))) FillBtn(g, b, BackBtn);
         g.DrawString("↩ WSZYSTKIE", fBtn, Brushes.White, BackBtn, center);
         g.DrawString(title, fTitle, Brushes.White, 172, 7);
         if (p is not null)
@@ -1050,15 +1112,15 @@ internal static class PowerScreen
         // On / off, off asked twice.
         if (_confirm)
         {
-            using (var y = new SolidBrush(Color.FromArgb(200, 40, 40))) g.FillRectangle(y, YesBtn);
-            using (var n = new SolidBrush(Color.FromArgb(70, 74, 82))) g.FillRectangle(n, NoBtn);
+            using (var y = new SolidBrush(Color.FromArgb(200, 40, 40))) FillBtn(g, y, YesBtn);
+            using (var n = new SolidBrush(Color.FromArgb(70, 74, 82))) FillBtn(g, n, NoBtn);
             g.DrawString("TAK, wyłącz", fBtn, Brushes.White, YesBtn, center);
             g.DrawString("NIE", fBtn, Brushes.White, NoBtn, center);
         }
         else
         {
             bool on = p.On == true;
-            using (var b = new SolidBrush(on ? Color.FromArgb(40, 150, 70) : Color.FromArgb(70, 74, 82))) g.FillRectangle(b, OnOffBtn);
+            using (var b = new SolidBrush(on ? Color.FromArgb(40, 150, 70) : Color.FromArgb(70, 74, 82))) FillBtn(g, b, OnOffBtn);
             g.DrawString(on ? "WŁĄCZONE — wyłącz" : "WYŁĄCZONE — włącz", fBtn, Brushes.White, OnOffBtn, center);
         }
         if (_msg.Length > 0) g.DrawString(_msg, fMid, Brushes.LightGray, 14, 392);
@@ -1093,25 +1155,25 @@ internal static class PowerScreen
         // The humidity wanted.
         g.DrawString("Wilgotność docelowa", fSmall, Brushes.Gray, 12, 110);
         int? target = ShownTarget(p);
-        g.FillRectangle(btn, MinusBtn);
-        g.FillRectangle(btn, PlusBtn);
+        FillBtn(g, btn, MinusBtn, target > TargetMin);
+        FillBtn(g, btn, PlusBtn, target < TargetMax);
         g.DrawString("−", fVal, target <= TargetMin ? Brushes.DimGray : Brushes.White, MinusBtn, center);
         g.DrawString("+", fVal, target >= TargetMax ? Brushes.DimGray : Brushes.White, PlusBtn, center);
         g.DrawString(target is int t ? $"{t} %" : "–", fVal, Brushes.White, new RectangleF(MinusBtn.Right, MinusBtn.Y, PlusBtn.X - MinusBtn.Right, MinusBtn.Height), center);
         // The fan.
         g.DrawString("Wentylator", fSmall, Brushes.Gray, 12, 190);
         string? fan = Showing(p, "fan_speed_enum", hd.Fan);
-        g.FillRectangle(fan == "low" ? sel : btn, FanLowBtn);
-        g.FillRectangle(fan == "high" ? sel : btn, FanHighBtn);
+        FillBtn(g, fan == "low" ? sel : btn, FanLowBtn);
+        FillBtn(g, fan == "high" ? sel : btn, FanHighBtn);
         g.DrawString("wolno", fBtn, Brushes.White, FanLowBtn, center);
         g.DrawString("szybko", fBtn, Brushes.White, FanHighBtn, center);
         // The timer: off after 1 / 2 / 3 h, or none.
         g.DrawString("Wyłącz po", fSmall, Brushes.Gray, 12, 268);
         int hours = TimerHours(Showing(p, "countdown_set", hd.Countdown));
-        g.FillRectangle(hours == 0 ? sel : btn, TimerOffBtn);
+        FillBtn(g, hours == 0 ? sel : btn, TimerOffBtn);
         g.DrawString("nie", fSmall, Brushes.White, TimerOffBtn, center);
-        g.FillRectangle(btn, TimerMinusBtn);
-        g.FillRectangle(btn, TimerPlusBtn);
+        FillBtn(g, btn, TimerMinusBtn, hours > 0);
+        FillBtn(g, btn, TimerPlusBtn, hours < 24);
         g.DrawString("−", fVal, hours == 0 ? Brushes.DimGray : Brushes.White, TimerMinusBtn, center);
         g.DrawString("+", fVal, hours >= 24 ? Brushes.DimGray : Brushes.White, TimerPlusBtn, center);
         g.DrawString(hours > 0 ? $"{hours} h" : "–", fVal, hours > 0 ? Brushes.White : Brushes.DimGray,
@@ -1120,15 +1182,15 @@ internal static class PowerScreen
         // On / off, off asked twice (user).
         if (_confirm)
         {
-            using (var y = new SolidBrush(Color.FromArgb(200, 40, 40))) g.FillRectangle(y, YesBtn);
-            using (var n = new SolidBrush(Color.FromArgb(70, 74, 82))) g.FillRectangle(n, NoBtn);
+            using (var y = new SolidBrush(Color.FromArgb(200, 40, 40))) FillBtn(g, y, YesBtn);
+            using (var n = new SolidBrush(Color.FromArgb(70, 74, 82))) FillBtn(g, n, NoBtn);
             g.DrawString("TAK, wyłącz", fBtn, Brushes.White, YesBtn, center);
             g.DrawString("NIE", fBtn, Brushes.White, NoBtn, center);
         }
         else
         {
             bool on = ShownOn(p) == true;
-            using (var b = new SolidBrush(on ? Color.FromArgb(40, 150, 70) : Color.FromArgb(70, 74, 82))) g.FillRectangle(b, OnOffBtn);
+            using (var b = new SolidBrush(on ? Color.FromArgb(40, 150, 70) : Color.FromArgb(70, 74, 82))) FillBtn(g, b, OnOffBtn);
             g.DrawString(on ? "WŁĄCZONY — wyłącz" : "WYŁĄCZONY — włącz", fBtn, Brushes.White, OnOffBtn, center);
         }
         if (_msg.Length > 0) g.DrawString(_msg, fMid, Brushes.LightGray, 14, 392);
@@ -1141,7 +1203,7 @@ internal static class PowerScreen
         for (int i = 0; i < ModeCodes.Length; i++)
         {
             var r = ModeBtn(i);
-            g.FillRectangle(mode == ModeCodes[i] ? sel : btn, r);
+            FillBtn(g, mode == ModeCodes[i] ? sel : btn, r);
             g.DrawString(ModeNames[i], fBtn, Brushes.White, r, center);
         }
         int fy = 384;

@@ -132,6 +132,20 @@ internal static partial class Native
     [DllImport("user32.dll")]
     public static extern bool DestroyIcon(IntPtr hIcon);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    /// <summary>Milliseconds since the last keyboard or mouse input in this session; 0 when it can't be told.</summary>
+    public static long InputIdleMs()
+    {
+        var li = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        if (!GetLastInputInfo(ref li)) return 0;
+        return unchecked((uint)Environment.TickCount - li.dwTime);   // both 32-bit ticks: the difference survives the wrap
+    }
+
     [DllImport("user32.dll")]
     public static extern bool DrawIconEx(
         IntPtr hdc, int xLeft, int yTop, IntPtr hIcon,
@@ -410,6 +424,8 @@ internal static partial class Native
     public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
 
     public const int GWL_EXSTYLE = -20;
+    public const long WS_EX_TRANSPARENT = 0x20;
+    public const long WS_EX_LAYERED = 0x80000;
     public const long WS_EX_TOOLWINDOW = 0x80;
     public const long WS_EX_NOACTIVATE = 0x08000000;
     public const uint GW_OWNER = 4;

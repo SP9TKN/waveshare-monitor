@@ -276,6 +276,7 @@ internal sealed class UdpEngine
             body.CopyTo(buf.AsSpan(8));
             _filmQueue.Enqueue((buf, 8 + body.Length, null));
         }
+        Kick?.Invoke();
         return true;
     }
 
@@ -316,16 +317,27 @@ internal sealed class UdpEngine
         Array.Copy(_bTiles, tiles, TileWords);
         _queue.Enqueue((_bBuf, _bN, tiles));
         _bBuf = null;
+        Kick?.Invoke();
     }
 
     /// <summary>
     /// Releases queued datagrams that the window, the rate and the minimum spacing allow; runs the loss timers.
     /// Returns true while datagrams are still waiting, so the caller knows whether to come back soon.
     /// </summary>
+    /// <summary>
+    /// After <see cref="Pump"/>: when the next waiting datagram may go (its spacing, or the tokens it
+    /// needs); long.MaxValue when only an acknowledgement can free it (the window). For the pump's sleep.
+    /// </summary>
+    public long DueUs { get; private set; } = long.MaxValue;
+
+    /// <summary>Called when a datagram is queued: wakes a pump that sleeps while there is nothing to send (UdpLink).</summary>
+    public Action? Kick { get; set; }
+
     public bool Pump(long nowUs)
     {
         lock (_lock)
         {
+            DueUs = long.MaxValue;
             if (_wasBusy) _busyUs += nowUs - _lastPumpUs;
             _lastPumpUs = nowUs;
             if (nowUs - _busyMarkAt >= 1_000_000)
@@ -362,13 +374,14 @@ internal sealed class UdpEngine
             // held a film to ~13 fps at a window of 12 while the panel was receiving everything
             // (27.11); a wider window drew false losses from late acknowledgements. They still
             // keep the spacing and the rate, and their acknowledgements still feed both.
-            while (nowUs >= _nextSendUs)
+            while (true)
             {
+                if (nowUs < _nextSendUs) { DueUs = _nextSendUs; break; }
                 bool film = _filmQueue.Count > 0;
                 if (!film && (_queue.Count == 0 || _inflight >= limit)) break;
                 var q = film ? _filmQueue : _queue;
                 var (buf, len, tiles) = q.Peek();
-                if (_tokens < len) break;
+                if (_tokens < len) { DueUs = nowUs + (long)((len - _tokens) * 1e6 / _rate) + 1; break; }
                 // Room for its record: the oldest unsettled one must not be overwritten.
                 if ((int)(_nextSeq - _oldest) >= Ring - 4) break;
                 q.Dequeue();

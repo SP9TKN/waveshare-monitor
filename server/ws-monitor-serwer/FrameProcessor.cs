@@ -46,7 +46,51 @@ internal sealed unsafe class FrameProcessor
     // the time a neighbour is read it may not have been LUT'd yet).
     private readonly byte[] _lutRgb = new byte[Proto.W * Proto.H * 3];
 
-    public bool Dither { get; set; } = true;
+    // Only what changed is made again (6.12, the user: the server took 30% of the processor). The
+    // last source is kept, and each row is compared with it: the span from its first to its last
+    // changed pixel goes through both passes, the rest of the picture is already right in dst and in
+    // SoftRgb from the frames before. Measured on the mirror: a desktop where only a waterfall and a
+    // clock move, and this was 40% of the frame loop's time with every pixel done every frame.
+    // Anything that alters the output another way - a picture setting, or the session drawing into
+    // dst or SoftRgb after this (bubbles, a turned picture) - calls Invalidate, and the next frame is
+    // made whole.
+    private readonly uint[] _lastSrc = new uint[Proto.W * Proto.H];
+    private readonly int[] _spanLo = new int[Proto.H], _spanHi = new int[Proto.H];
+    private ushort[]? _lastDst;
+    private volatile int _gen;       // bumped by Invalidate (any thread)
+    private int _genDone = -1;       // the _gen the frame in dst was made for
+
+    /// <summary>The next <see cref="Process"/> does every pixel again.</summary>
+    public void Invalidate() => Interlocked.Increment(ref _gen);
+
+    // Areas drawn over after Process (Redo): per row, the span the next Process makes again from the source.
+    private readonly int[] _redoLo = new int[Proto.H], _redoHi = new int[Proto.H];
+    private bool _redoAny;
+
+    /// <summary>
+    /// The next <see cref="Process"/> makes <paramref name="r"/> again from the source, changed or not:
+    /// the session drew into dst and SoftRgb there (a scanner bubble). Frame-loop thread only. A bubble
+    /// on show for seconds every so often had every frame made whole again (6.12).
+    /// </summary>
+    public void Redo(System.Drawing.Rectangle r)
+    {
+        int x0 = Math.Max(0, r.Left), x1 = Math.Min(Proto.W - 1, r.Right - 1);
+        int y0 = Math.Max(0, r.Top), y1 = Math.Min(Proto.H - 1, r.Bottom - 1);
+        if (x0 > x1 || y0 > y1) return;
+        for (int y = y0; y <= y1; y++)
+        {
+            if (x0 < _redoLo[y]) _redoLo[y] = x0;
+            if (x1 > _redoHi[y]) _redoHi[y] = x1;
+        }
+        _redoAny = true;
+    }
+
+    public bool Dither
+    {
+        get => _dither;
+        set { _dither = value; Invalidate(); }
+    }
+    private volatile bool _dither = true;
 
     /// <summary>
     /// The last frame after contrast/gamma but before sharpening, dithering or
@@ -97,10 +141,15 @@ internal sealed unsafe class FrameProcessor
     public int Sharpen
     {
         get => _sharpen;
-        set => _sharpen = Math.Clamp(value, 0, 100);
+        set { _sharpen = Math.Clamp(value, 0, 100); Invalidate(); }
     }
 
-    public FrameProcessor() => BuildLut();
+    public FrameProcessor()
+    {
+        Array.Fill(_redoLo, Proto.W);
+        Array.Fill(_redoHi, -1);
+        BuildLut();
+    }
 
     // Rebuilt from the inbound reader thread while the frame loop may be
     // reading it. A torn read costs at most one frame drawn with a mix of the
@@ -125,6 +174,7 @@ internal sealed unsafe class FrameProcessor
             v = Math.Pow(v, exp) * _bright / 100.0;
             _lut[i] = (byte)Math.Clamp((int)Math.Round(v * 255.0), 0, 255);
         }
+        Invalidate();
     }
 
     /// <param name="src">BGRA, <see cref="Proto.W"/> x <see cref="Proto.H"/>, top row first.</param>
@@ -132,6 +182,43 @@ internal sealed unsafe class FrameProcessor
     public void Process(uint* src, ushort[] dst)
     {
         const int W = Proto.W, H = Proto.H;
+
+        // Which part of each row changed since the frame dst holds: [_spanLo, _spanHi], empty when
+        // lo > hi. Everything, the first time and after Invalidate.
+        int gen = _gen;
+        bool whole = gen != _genDone || !ReferenceEquals(dst, _lastDst);
+        _genDone = gen;
+        _lastDst = dst;
+        bool any = false;
+        bool redo = _redoAny;
+        _redoAny = false;
+        fixed (uint* last = _lastSrc)
+        {
+            for (int y = 0; y < H; y++)
+            {
+                var now = new ReadOnlySpan<uint>(src + y * W, W);
+                var was = new Span<uint>(last + y * W, W);
+                int lo = whole ? 0 : now.CommonPrefixLength(was), hi = -1;
+                if (lo < W)
+                {
+                    hi = W - 1;
+                    if (!whole) while (now[hi] == was[hi]) hi--;
+                    now.Slice(lo, hi - lo + 1).CopyTo(was.Slice(lo));
+                }
+                // Drawn over since the last frame (Redo): made again from the source there as well.
+                if (redo && _redoLo[y] <= _redoHi[y])
+                {
+                    lo = Math.Min(lo, _redoLo[y]);
+                    hi = Math.Max(hi, _redoHi[y]);
+                    _redoLo[y] = W;
+                    _redoHi[y] = -1;
+                }
+                _spanLo[y] = lo;
+                _spanHi[y] = hi;
+                if (lo <= hi) any = true;
+            }
+        }
+        if (!any) return;
 
         // Pass 1: contrast/gamma only, into the 8-bit-per-channel
         // intermediate. Split out from the original single-pass loop
@@ -144,7 +231,7 @@ internal sealed unsafe class FrameProcessor
             {
                 uint* sRow = src + y * W;
                 byte* rgbRow = rgb + y * W * 3;
-                for (int x = 0; x < W; x++)
+                for (int x = _spanLo[y], xEnd = _spanHi[y]; x <= xEnd; x++)
                 {
                     uint p = sRow[x];
                     int o = x * 3;
@@ -170,13 +257,26 @@ internal sealed unsafe class FrameProcessor
 
             for (int y = 0; y < H; y++)
             {
+                // The pixels whose result can have changed: the row's own span, and with sharpening
+                // also the spans of the rows above and below, one pixel wider (the blur's neighbours).
+                int xFrom = _spanLo[y], xTo = _spanHi[y];
+                if (sharpen)
+                {
+                    if (y > 0) { xFrom = Math.Min(xFrom, _spanLo[y - 1]); xTo = Math.Max(xTo, _spanHi[y - 1]); }
+                    if (y < H - 1) { xFrom = Math.Min(xFrom, _spanLo[y + 1]); xTo = Math.Max(xTo, _spanHi[y + 1]); }
+                    if (xFrom > xTo) continue;
+                    xFrom = Math.Max(0, xFrom - 1);
+                    xTo = Math.Min(W - 1, xTo + 1);
+                }
+                if (xFrom > xTo) continue;
+
                 byte* rgbRow = rgb + y * W * 3;
                 byte* rgbUp = rgb + Math.Max(0, y - 1) * W * 3;
                 byte* rgbDown = rgb + Math.Min(H - 1, y + 1) * W * 3;
                 ushort* dRow = dp + y * W;
                 int* bRow = bayer + ((y & 3) << 2);
 
-                for (int x = 0; x < W; x++)
+                for (int x = xFrom; x <= xTo; x++)
                 {
                     int o = x * 3;
                     int r = rgbRow[o], g = rgbRow[o + 1], b = rgbRow[o + 2];
