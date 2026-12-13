@@ -390,7 +390,12 @@ h1{font-size:18px;margin:0 0 4px} h2{font-size:15px;margin-top:28px}
 select,button{width:100%;padding:10px;border-radius:8px;border:1px solid #444;background:#1c1c1c;color:#eee;font-size:15px;box-sizing:border-box}
 button{background:#f5c518;color:#111;font-weight:600;border:0;margin-top:4px} button:disabled{opacity:.6}
 .note{color:#888;font-size:12px;margin-top:6px;line-height:1.5}
+.link{display:block;padding:12px;border-radius:8px;background:#f5c518;color:#111;font-weight:600;text-align:center;text-decoration:none;margin-bottom:10px}
+.link2{background:#2a2a2a;color:#eee}
 </style></head><body>
+<!-- The same link as on the panel's own page (12.12, user: "czemu ekran nie jest pod buttonem jak na .234"):
+     panel.js turns it into "Panel w przeglądarce (klikalny)", and the UPS's and the printer's sections go under it. -->
+<a href="/api/screen.bmp" target=_blank class="link link2">Podgląd ekranu panelu</a>
 <h1>Waveshare Monitor: serwer</h1>
 <div id=serwer></div>
 <script src="/panel.js"></script>

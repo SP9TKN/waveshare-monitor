@@ -1389,8 +1389,9 @@ internal static class ScannerScreen
         Post($"/api/karta/{(mute ? 1 : 0)}");
     }
 
-    /// <summary>A channel found: which radio, the channel, when (TickCount64).</summary>
-    public sealed record PopInfo(int Seq, string Radio, string Chan, long Hz, string Mode, long AtMs);
+    /// <summary>A channel found: which radio, the channel, when (TickCount64). Note: an APRS message's bubble
+    /// (13.12, AprsData.MessagePops) - Radio its title, Chan the sender, Note the text instead of the frequency.</summary>
+    public sealed record PopInfo(int Seq, string Radio, string Chan, long Hz, string Mode, long AtMs, string? Note = null);
     private static readonly PopInfo?[] _pops = new PopInfo?[Radios];   // the last one per radio
     private static int _popSeq;
 

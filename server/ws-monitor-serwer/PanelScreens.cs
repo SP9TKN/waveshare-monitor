@@ -14,7 +14,7 @@ namespace CydMonitor;
 /// </summary>
 internal sealed class PanelScreens
 {
-    public const int Monitor = 0, Scanner = 1, Weather = 2, Power = 3, Settings = 4, Camera = 5;
+    public const int Monitor = 0, Scanner = 1, Weather = 2, Power = 3, Settings = 4, Camera = 5, Aprs = 6;
 
     private readonly Options _opt;
     private readonly int[] _pixels = new int[Proto.W * Proto.H];
@@ -32,6 +32,7 @@ internal sealed class PanelScreens
             Scanner => $"k{ScannerScreen.Version}",
             Power => $"p{PowerScreen.Key}",
             Camera => $"c{CameraScreen.Version}",
+            Aprs => $"a{AprsScreen.Version}",
             Settings => $"u{_scroll}:{OpenList}:{_listScroll}:{PendingDelete}:{string.Join(',', Enumerable.Range(0, SettingRows.Length).Select(r => SettingValue?.Invoke(r) ?? 0))}",
             Weather => $"w{_opt.WeatherIndex}{_opt.WeatherDark}{WeatherPages.Stamp(_opt.WeatherIndex)}{WeatherPages.Busy}{WeatherBar}",
             _ => $"s{screen}",
@@ -52,6 +53,7 @@ internal sealed class PanelScreens
                 case Weather: DrawWeather(g); break;
                 case Power: PowerScreen.Draw(g); break;
                 case Camera: CameraScreen.Draw(g); break;
+                case Aprs: AprsScreen.Draw(g); break;
                 default: DrawSettings(g); break;
             }
         }
@@ -64,6 +66,7 @@ internal sealed class PanelScreens
             {
                 Scanner => ScannerScreen.DarkAreas,
                 Camera => CameraScreen.VideoAreas,
+                Aprs => AprsScreen.KeepAreas,
                 _ => Array.Empty<Rectangle>(),
             });
         return true;

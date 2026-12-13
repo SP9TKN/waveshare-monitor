@@ -32,6 +32,7 @@ zrzut (<code>/api/screen.bmp</code>).</sub></p>
 | **Lustro** | pulpit Windows na panelu przez WiFi: 1920×1080 uśrednione do 800×448 na karcie graficznej; przybliżanie dwoma palcami czyta pulpit w pełnej rozdzielczości, więc tekst robi się ostrzejszy, a nie bardziej rozmyty; lupa 1:1 wokół kursora |
 | **Prawdziwy dotyk** | jeden palec to dotyk w Windows (stuknięcie = klik, przytrzymanie = prawy klik, przeciąganie); albo **tryb gładzika** jak w laptopie |
 | **Tryb FILM** | sam znajduje okno z filmem i wysyła je jako pasy JPEG, które panel dekoduje na obu rdzeniach: ok. 30 kl./s na połowie ekranu, bez rwania obrazu (trzy bufory ekranu) |
+| **APRS** | uproszczony podgląd stacji [APRSBox](https://github.com/SP9TKN/APRSBox) na tym samym komputerze: mapa z warstwami APRSBox i karty stacji (ścieżka, odległość, ruch, pogoda), ślady i ścieżki RF rysowane dokładnie tak jak na mapie APRSBox i z jej ustawieniami; pakiety Direwolfa; wodospad audio z lampkami nasłuchu / nadawania jak w Audio PTT; wiadomości oraz dobowe i miesięczne raporty dziennika APRS do czytania; beacon na żądanie przez kolejkę samego APRSBox (dwa stuknięcia); dymek na każdym ekranie, gdy przyjdzie wiadomość do własnej stacji. Serwer tylko czyta bazę APRSBox |
 | **Skaner** | SDR Oxide: oba radia z widmem i wodospadem w palecie samego SDR Oxide, START / STOP / NEXT / MUTE według prawdziwego stanu skanera SDR Oxide, linia emisji cyfrowej (grupa DMR, D-Star) z dekodera SDR Oxide; podwójne stuknięcie otwiera **lupę** — jedno radio na cały ekran (wodospad, widmo albo oba), pasek poziomów, suwak BW, CENTER i częstotliwość palcem; bufor I/Q z kolorowym paskiem czasu i listą transmisji; dymek z kanałem przy każdej transmisji, na każdym ekranie oprócz ustawień |
 | **Prąd** | gniazdka Tuya odczytywane w sieci domowej co 5 s (chmura Tuya tylko jako zapas): W, A, V, kWh i koszt dziś i w miesiącu, wykresy 24 h i 30 dni, włączanie i wyłączanie |
 | **UPS** | APC Smart-UPS odczytywany przez serwer NUT na routerze: czas pracy, bateria, obciążenie, sieć i wyjście, wykresy sesji, 24 h, 7 i 30 dni, ocena baterii, testy, polecenia i ustawienia; po wyłączeniu jego gniazdka Tuya zasypia (0 W) i budzi się razem z nim |
@@ -44,7 +45,7 @@ zrzut (<code>/api/screen.bmp</code>).</sub></p>
 
 ## Ekrany
 
-Ikony na pasku u góry przełączają ekrany: lustro, skaner, pogoda, prąd, kamera i ustawienia; dalej wyciszenie
+Ikony na pasku u góry przełączają ekrany: lustro, APRS, skaner, pogoda, prąd, kamera i ustawienia; dalej wyciszenie
 wszystkiego, lupa, tryb jasny / ciemny i wygaszenie ekranu.
 
 <p align="center"><img src="docs/images/lupa.png" width="80%" alt="Lupa: radio 70 cm na cały ekran, widmo nad wodospadem, z prawej pasek poziomów"></p>
@@ -298,6 +299,15 @@ zapamiętuje.
 
 `tuya.txt`, `ups\ups.txt` i `urzadzenia.json` mają klucze do Twoich urządzeń: wszystkie trzy są w `.gitignore`.
 
+### 5. Ekran APRS (opcjonalnie)
+
+Potrzebny jest [APRSBox dla Windows](https://github.com/SP9TKN/APRSBox) na tym samym komputerze (z Direwolfem na 2 m).
+Jego folder wpisz do `tuya.txt` jako `aprsbox_folder`. Serwer tylko czyta: bazę APRSBox (`data\aprsbox.db`), jego
+kafelki mapy i symbole APRS, jego `config\desktop.ini` (ustawienia śladów i ścieżek RF mapy) i raporty dziennika APRS.
+Dźwięk idzie z karty wpisanej w `direwolf.conf` Direwolfa (`ADEVICE`); lampka nadawania czyta linię DTR przez uchwyt,
+który Direwolf ma do swojego portu PTT, bez otwierania portu. Nic nie jest nadawane oprócz beaconu, a ten tylko przez
+kolejkę samego APRSBox, po dwóch stuknięciach na panelu.
+
 ## Ustawienia
 
 <p align="center">
@@ -353,6 +363,7 @@ skalowanie, tryb dwóch palców i WiFi do panelu.
 | `http://<IP serwera>:7804/api/diag/lupa0` (`lupa1`) | lupa jednego radia tak, jak serwer narysowałby ją teraz (PNG) |
 | `ws-monitor-serwer --selftest 30` | kodek na własnym pulpicie, sprawdzany niezależnym dekoderem |
 | `ws-monitor-serwer --udpsim 8` | kanał UDP ze stratami na wirtualnym zegarze |
+| `ws-monitor-serwer --aprstest png [folder APRSBox]` | wszystkie zakładki ekranu APRS narysowane do plików PNG z danych APRSBox (tylko odczyt, bez beaconu) |
 | `py -3 tools\fake_panel.py --save test.png` | łączy się jak panel (gdy prawdziwy jest wyłączony) i zapisuje, co by pokazał |
 
 ## Na stacji autora

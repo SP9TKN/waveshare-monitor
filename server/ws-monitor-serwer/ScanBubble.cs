@@ -56,9 +56,13 @@ internal static class ScanBubble
         _ => new Rectangle(Proto.W - w - 10, 10 + k * (H + Gap), w, H),
     };
 
-    private static string TopLine(ScannerScreen.PopInfo p) => $"● {p.Radio} · ODBIÓR";
-    private static string FreqLine(ScannerScreen.PopInfo p) =>
+    private static string TopLine(ScannerScreen.PopInfo p) => p.Note is null ? $"● {p.Radio} · ODBIÓR" : $"● {p.Radio}";
+    private static string FreqLine(ScannerScreen.PopInfo p) => p.Note is { } n ? Cut(n, 50) :
         $"{(p.Hz / 1e6).ToString("0.0000", CultureInfo.InvariantCulture)} MHz  {p.Mode}";
+    private static string Cut(string s, int n) => s.Length > n ? s[..(n - 1)] + "…" : s;
+    // An APRS message's bubble is blue, the scanner's red (13.12).
+    private static Color Edge(ScannerScreen.PopInfo p) => p.Note is null ? Color.FromArgb(230, 60, 50) : Color.FromArgb(70, 160, 255);
+    private static Color Title(ScannerScreen.PopInfo p) => p.Note is null ? Color.FromArgb(245, 90, 80) : Color.FromArgb(110, 185, 255);
 
     /// <summary>As wide as the longest line (the channel at its largest size), between MinW and max.</summary>
     private static int FitWidth(ScannerScreen.PopInfo p, int max)
@@ -106,7 +110,7 @@ internal static class ScanBubble
         return Math.Clamp((int)Math.Ceiling(text) + 14, Math.Min(StripMinW, max), max);
     }
 
-    private static string StripFreq(ScannerScreen.PopInfo p) => (p.Hz / 1e6).ToString("0.0000", CultureInfo.InvariantCulture);
+    private static string StripFreq(ScannerScreen.PopInfo p) => p.Note is { } n ? Cut(n, 28) : (p.Hz / 1e6).ToString("0.0000", CultureInfo.InvariantCulture);
 
     private static void RenderStrip(ScannerScreen.PopInfo p, int w, int[] px)
     {
@@ -118,14 +122,14 @@ internal static class ScanBubble
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             using var path = Rounded(new RectangleF(0.5f, 0.5f, w - 1, StripH - 1), 6);
             using (var bg = new SolidBrush(Color.FromArgb(245, 26, 30, 38))) g.FillPath(bg, path);
-            using (var edge = new Pen(Color.FromArgb(230, 60, 50), 1.5f)) g.DrawPath(edge, path);
+            using (var edge = new Pen(Edge(p), 1.5f)) g.DrawPath(edge, path);
             using var fTop = StripTop();
             using var fChan = StripChan();
             using var fFreq = StripFreqFont();
             var mid = new StringFormat { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
             float x = 6;
             string top = $"● {StripRadio(p)}";
-            using (var red = new SolidBrush(Color.FromArgb(245, 90, 80))) g.DrawString(top, fTop, red, new RectangleF(x, 0, w - x, StripH), mid);
+            using (var red = new SolidBrush(Title(p))) g.DrawString(top, fTop, red, new RectangleF(x, 0, w - x, StripH), mid);
             x += g.MeasureString(top, fTop).Width + 2;
             float freqW = g.MeasureString(StripFreq(p), fFreq).Width;
             g.DrawString(p.Chan, fChan, Brushes.White, new RectangleF(x, 0, Math.Max(10, w - x - freqW - 8), StripH), mid);
@@ -150,10 +154,10 @@ internal static class ScanBubble
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             using var path = Rounded(new RectangleF(1, 1, w - 2, H - 2), 10);
             using (var bg = new SolidBrush(Color.FromArgb(245, 26, 30, 38))) g.FillPath(bg, path);
-            using (var edge = new Pen(Color.FromArgb(230, 60, 50), 2.5f)) g.DrawPath(edge, path);
+            using (var edge = new Pen(Edge(p), 2.5f)) g.DrawPath(edge, path);
             using var fTop = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel);
             using var fFreq = new Font("Segoe UI", 15, FontStyle.Regular, GraphicsUnit.Pixel);
-            using (var red = new SolidBrush(Color.FromArgb(245, 90, 80)))
+            using (var red = new SolidBrush(Title(p)))
                 g.DrawString(TopLine(p), fTop, red, 10, 5);
             ScannerScreen.DrawFitted(g, p.Chan, new RectangleF(10, 21, w - 20, 34), 27, 15, Color.White);
             g.DrawString(FreqLine(p), fFreq, Brushes.LightGray, 10, 54);

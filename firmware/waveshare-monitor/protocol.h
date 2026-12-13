@@ -165,7 +165,7 @@
 #define OPT_MUTEALL   19  // device -> server: 1 = switch all sound (the PC's card) off/on; server -> device (OPTACK): muted (1) / not (0)
 #define OPT_AUTOOFF   18  // server -> device (OPTACK): backlight out after this many minutes without a touch, 0 = never
 #define OPT_DARK      17  // device -> server: 1 = switch dark mode; server -> device (OPTACK): dark mode on (1) / off (0)
-#define OPT_SCREEN    16  // device -> server: the screen on show: 0 monitor, 1 scanner, 2 weather, 3 power, 4 settings
+#define OPT_SCREEN    16  // device -> server: the screen on show: 0 monitor, 1 scanner, 2 weather, 3 power, 4 settings, 5 camera, 6 APRS
 #define OPT_VIEWMODE  15  // server -> device only, in MSG_OPTACK: 1 = copy of the active window, 0 = whole monitor
 
 #define ENC_SOLID 0

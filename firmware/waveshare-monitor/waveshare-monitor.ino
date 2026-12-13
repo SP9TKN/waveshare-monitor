@@ -2207,14 +2207,15 @@ static void scanLeave() {
 #define BAR_FG     ((uint16_t)(g_dark ? (uint16_t)TFT_WHITE : (uint16_t)BAR_FG_LIGHT))
 #define BAR_ZOOM   ((uint16_t)(g_dark ? 0xFFE0 : 0xCB20))   // the zoom %: yellow, dark orange on light
 
-// The top bar (27.11): the screens as icons on the left - monitor, scanner, weather, power,
+// The top bar (27.11): the screens as icons on the left - monitor, APRS, scanner, weather, power,
 // camera, settings (BAR_LEFT_ORDER) - the link figures in the middle; on the right all sound
 // off, the magnifier, dark mode (moon) and screen off.
 #define BAR_ICON_W     40
 #define BAR_LEFT_ICONS 5          // the screens 0-4: icon b = screen b
 #define BAR_CAM        9          // the camera screen (5, 27.11): between power and settings
-#define BAR_LEFT_SLOTS 6
-#define BAR_ICONS      10         // 5 screens, 5 = magnifier, 6 = dark mode (moon), 7 = screen off, 8 = all sound off, 9 = camera
+#define BAR_APRS       10         // the APRS screen (6, 13.12): between the monitor and the scanner
+#define BAR_LEFT_SLOTS 7
+#define BAR_ICONS      11         // 5 screens, 5 = magnifier, 6 = dark mode (moon), 7 = screen off, 8 = all sound off, 9 = camera, 10 = APRS
 #define BAR_RIGHT_ICONS 4
 static int8_t  g_barBtn = -1;
 
@@ -2232,8 +2233,10 @@ static void screenOffSet(bool off) {
   xQueueSend(upQ, &m, pdMS_TO_TICKS(200));
 }
 
-// The left-hand icons, left to right (27.11: the camera between power and settings).
-static const int8_t BAR_LEFT_ORDER[BAR_LEFT_SLOTS] = { 0, 1, 2, 3, BAR_CAM, 4 };
+// The left-hand icons, left to right (27.11: the camera between power and settings; 13.12, user: "najpierw
+// mirror ekranu, potem aprs, potem skaner, reszta bez zmian").
+static const int8_t BAR_LEFT_ORDER[BAR_LEFT_SLOTS] = { 0, BAR_APRS, 1, 2, 3, BAR_CAM, 4 };
+static bool barIsScreen(int b) { return b < BAR_LEFT_ICONS || b == BAR_CAM || b == BAR_APRS; }
 // The right-hand icons, left to right.
 static const int8_t BAR_RIGHT_ORDER[BAR_RIGHT_ICONS] = { 8, 5, 6, 7 };
 
@@ -2259,7 +2262,7 @@ static uint16_t barCol(uint16_t c) {
 }
 
 static int16_t barButtonX(int b) {
-  if (b < BAR_LEFT_ICONS || b == BAR_CAM) {
+  if (barIsScreen(b)) {
     int s = 0;
     while (s < BAR_LEFT_SLOTS - 1 && BAR_LEFT_ORDER[s] != b) s++;
     return s * BAR_ICON_W;
@@ -2281,7 +2284,7 @@ static int barButtonAt(uint16_t x) {
 // One icon, drawn with lines and fills in its 40 x 32 cell.
 static void barDrawButton(int b, bool pressed) {
   int16_t x = barButtonX(b);
-  bool active = (b < BAR_LEFT_ICONS && b == g_screen) || (b == BAR_CAM && g_screen == 5) ||
+  bool active = (b < BAR_LEFT_ICONS && b == g_screen) || (b == BAR_CAM && g_screen == 5) || (b == BAR_APRS && g_screen == 6) ||
                 (b == 5 && g_zoom100 > 100) || (b == 6 && g_dark);
   bool redMute = !pressed && b == 8 && g_muteAll;
   uint16_t bg = barCol(pressed ? (uint16_t)TFT_LIGHTGREY : redMute ? (uint16_t)0xC945
@@ -2352,6 +2355,15 @@ static void barDrawButton(int b, bool pressed) {
       for (int a = 0; a < 3; a++) dv->drawArc(cx, cy + 1, 10 - a, 9 - a, 300, 240 + 360, fg);
       dv->fillRect(cx - 1, cy - 11, 3, 11, fg);
       break;
+    case BAR_APRS: // APRS (13.12, user: "jako logo zrób celownik GPSa, to kółko"): a ring, a dot, four ticks
+      dv->drawCircle(cx, cy, 8, fg);
+      dv->drawCircle(cx, cy, 7, fg);
+      dv->fillCircle(cx, cy, 3, fg);
+      dv->fillRect(cx - 1, cy - 13, 3, 5, fg);
+      dv->fillRect(cx - 1, cy + 9, 3, 5, fg);
+      dv->fillRect(cx - 13, cy - 1, 5, 3, fg);
+      dv->fillRect(cx + 9, cy - 1, 5, 3, fg);
+      break;
     case BAR_CAM: // the camera: a camcorder
       dv->fillRoundRect(cx - 12, cy - 7, 17, 14, 3, fg);
       dv->fillTriangle(cx + 6, cy, cx + 12, cy - 6, cx + 12, cy + 6, fg);
@@ -2377,7 +2389,7 @@ static void barDrawButton(int b, bool pressed) {
   barMirror(x, BAR_ICON_W);
 }
 
-static int screenIcon(uint8_t s) { return s < BAR_LEFT_ICONS ? s : BAR_CAM; }
+static int screenIcon(uint8_t s) { return s < BAR_LEFT_ICONS ? s : s == 6 ? BAR_APRS : BAR_CAM; }
 
 // The screen on show changes: the server is told (it draws the picture for it) and the icons follow.
 static void screenSet(uint8_t s) {
@@ -3287,10 +3299,10 @@ static void handleUi(const UiEvt& e) {
     if (g_scanMode) return;
     barDrawButton(b, false);
     if (barButtonAt(e.x) != b || e.y > BAR_SY + BAR_H + 20) return;
-    if (b < BAR_LEFT_ICONS || b == BAR_CAM) {
+    if (barIsScreen(b)) {
       // 1 is the server's scanner screen (waterfall, the top bar stays); the panel's own full-screen
       // scanner page now only opens by itself on a transmission (scanPop), if that is on.
-      screenSet(b == BAR_CAM ? 5 : (uint8_t)b);
+      screenSet(b == BAR_CAM ? 5 : b == BAR_APRS ? 6 : (uint8_t)b);
     } else if (b == 5) {
       if (g_screen == 0) sendView(VIEW_RESET, 0, 0, 0);   // LUPA on / off
       else if (g_screen == 1) {

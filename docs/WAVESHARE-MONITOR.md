@@ -161,6 +161,7 @@ palcem są od 28.11 tylko w sekcji serwera (zakresy jak na ekranie). Do testów 
 ```powershell
 ws-monitor-serwer --selftest 30     # kodek na własnym pulpicie, niezależnym dekoderem
 ws-monitor-serwer --udpsim 8        # kanał UDP ze stratami na wirtualnym zegarze
+ws-monitor-serwer --aprstest png    # ekran APRS do PNG z danych APRSBox (tylko odczyt, bez beaconu)
 py -3 tools\fake_panel.py --port 7798 --zoom 2.5 --save test.png
 ```
 
@@ -468,7 +469,7 @@ Strona kart 2 m / 70 cm to panel podstawowy, lupa (solo 2 m / 70 cm) to rozszerz
 
 | ikona (od lewej) | działanie |
 |---|---|
-| monitor, skaner, pogoda, prąd, **kamera**, ustawienia | ekrany 0, 1, 2, 3, 5, 4 (`OPT_SCREEN 16`; kolejność `BAR_LEFT_ORDER`) |
+| monitor, **APRS** (celownik GPS), skaner, pogoda, prąd, kamera, ustawienia | ekrany 0, 6, 1, 2, 3, 5, 4 (`OPT_SCREEN 16`; kolejność `BAR_LEFT_ORDER`, ikona APRS `BAR_APRS`) |
 | głośnik (MUTE ALL) | wyciszenie całego dźwięku: karta dźwiękowa PC, jak MUTE na stronie skanera (`OPT_MUTEALL 19`, serwer: `POST 127.0.0.1:7793/api/karta/0` lub `1`); czerwona i przekreślona, gdy wyciszone |
 | lupa | powiększenie 1:1 wokół kursora / cały ekran |
 | księżyc | **tryb jasny/ciemny całego panelu** (`OPT_DARK 17`, od 28.11; pogoda ma swój) |
@@ -747,7 +748,8 @@ dotknięcie na panelu), lista urządzeń Tuya z miejscem na ekranie prądu i sk�
 uruchamia `poller.py` od nowa, a ten sam znajduje je w sieci domowej. API: `GET /api/ustawienia`,
 `POST /api/ustaw` (`row`, `value`), `POST /api/szukaj`. Bez logowania, jak strona panelu - tylko
 sieć lokalna (reguła zapory programu: LocalSubnet). Od 12.12.2026 strona (i strona samego panelu) stoi na
-środku okna przeglądarki na komputerze; na telefonie wypełnia ekran jak dotąd.
+środku okna przeglądarki na komputerze; na telefonie wypełnia ekran jak dotąd. U góry strony serwera jest, jak na
+stronie panelu, link **„Podgląd ekranu panelu”** (prowadzi do `/ekran`), a pod nim sekcje UPS i drukarki.
 
 ## Panel w przeglądarce (`/ekran`), od 12.12.2026
 
@@ -766,6 +768,10 @@ Kliknięcie, przytrzymanie, przeciągnięcie i kółko myszy idą do panelu jako
 `POST /api/touch`), więc przechodzą przez całą jego obsługę dotyku: pasek (ekrany, księżyc, dźwięk, lupa,
 wygaszenie) działa jak na szybie, zgaszony ekran się budzi, a ekrany panelu i lustro Windows biorą to za
 palec. Firmware nie trzeba było zmieniać.
+
+Na telefonie trzymanym pionowo strona wygląda jak dotąd. Obrócony poziomo pokazuje tylko panel (bez suwaka jasności
+i stopki); pierwsze dotknięcie w poziomie włącza pełny ekran i nie idzie do panelu. Po obróceniu z powrotem do pionu
+pełny ekran się wyłącza.
 
 ## Podświetlenie wciskanych przycisków, od 12.12.2026
 
@@ -842,6 +848,40 @@ To samo na stronie panelu (sekcja drukarki, `PrusaWeb.cs`: `/prusa.js` i `/api/p
 
 Ustawienia w `tuya.txt`: `prusa_adres` (adres mostu) i `prusa_gniazdko` (nazwa gniazdka drukarki z aplikacji
 Tuya albo jego id).
+
+## Ekran APRS, od 13.12.2026
+
+Uproszczony podgląd stacji APRS z tego samego komputera, tak jak ekran skanera jest uproszczonym SDR Oxide.
+Programem stacji zostaje APRSBox: serwer tylko czyta jego bazę (`data\aprsbox.db`, SQLite przez `winsqlite3.dll`,
+tylko do odczytu) i jego pliki (`AprsData.cs`, `AprsDb.cs`). Folder APRSBox: `aprsbox_folder` w `tuya.txt`.
+
+| zakładka | co pokazuje |
+|---|---|
+| Mapa | warstwy włączone w APRSBox (kafelki najpierw z jego pamięci na dysku, potem z pamięci serwera `%LOCALAPPDATA%\ws-monitor-serwer\aprs-kafelki`, na końcu pobrane); + / −, ⌖ = widok domyślny jak w APRSBox (własna stacja, zoom 12), przełącznik warstw, filtr źródła (wszystko / 2 m / LoRa / APRS-IS); stuknięcie stacji otwiera kartę: którędy doszła, ścieżka, odległość i kierunek, ruch, pogoda, QSY, komentarz, status. Obok mapy: łącza Direwolf / LoRa / APRS-IS, lampki nasłuch / nadawanie, mały wodospad, echo ostatniego beaconu, liczniki, ostatnie pakiety i **Beacon teraz** |
+| Pakiety | ramki jak w oknie Direwolfa (RX, TX, powtórzone przez digi, LoRa, APRS-IS) z filtrem źródła; stuknięcie wiersza otwiera kartę stacji na mapie |
+| Widmo | duże lampki NASŁUCH / NADAWANIE i wodospad 0–3000 Hz z pasmem 1200/2200 Hz, jak w Audio PTT |
+| Wiadomości | rozmowy i wiadomości z APRSBox, tylko do czytania; nieprzeczytane liczone tak jak w APRSBox |
+| Raporty | dobowe i miesięczne raporty dziennika APRS (`data\dziennik`), ◀ ▶ między nimi |
+
+**Ślady i ścieżki RF** są przeniesione z mapy APRSBox (jej `map_service`, `map_page`, `rf_paths`) i biorą jej ustawienia
+z `config\desktop.ini` (sekcja `[map]`): ślady i ich okres („Historia ruchu”), godzinę obiektów (na mapie są stacje
+słyszane w tym czasie), ścieżki RF, ich okno i RF / APRS-IS. Zmiana w APRSBox jest na panelu po około 20 s. Ślad: ostatnie
+8000 ramek, najwyżej 60 miejsc na stację i interfejs, kolor stacji jak w APRSBox, kropka w każdym miejscu. Ikona stacji ze
+śladem stoi na najnowszym miejscu śladu; stacja niesłyszana od 30 min jest szara. Ścieżki: zielona — ostatni odcinek do
+własnej stacji, bursztynowa — odcinek do digi, turkusowa — stacja usłyszana przez iGate (APRS-IS); przerywana — przez digi
+o nieznanym położeniu. Stuknięta stacja ma swoją grubszą linię z cieniem. Sprawdzone na kopii bazy z kodem samego
+APRSBox: te same ślady, odcinki ścieżek i położenia stacji.
+
+**Dźwięk i PTT**: karta z `ADEVICE` w `direwolf.conf` (obok działającego `direwolf.exe`), 12 kHz, FFT i paleta jak w
+Audio PTT (`AprsAudio.cs`); stan nadawania to linia DTR portu z `PTT` w `direwolf.conf`, odczytana przez kopię uchwytu
+Direwolfa do tego portu — portu nie otwiera (`AprsPtt.cs`). Dźwięk, PTT i odczyt bazy działają tylko przy widocznym
+ekranie (i 5–10 s po nim). Poza nim serwer co 10 s sprawdza tylko nowe wiadomości do własnej stacji: taka wiadomość
+pokazuje na innych ekranach niebieski dymek (nadawca i treść) przez 30 s.
+
+**Beacon teraz**: pierwsze stuknięcie pyta (czerwony przycisk przez 5 s), drugie wkłada beacon do kolejki APRSBox
+(`enqueue_beacon_job` przez Pythona z `.venv` APRSBox, `AprsBeacon.cs`); potem 10 s przerwy. Serwer niczego nie nadaje sam.
+
+Zużycie: mapa APRS kosztuje około 1 punktu procentowego procesora więcej niż lustro.
 
 ## Kopia zapasowa
 

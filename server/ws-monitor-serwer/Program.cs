@@ -302,6 +302,10 @@ internal static class Program
         // automatically when the process exits.
         Native.timeBeginPeriod(1);
 
+        // The APRS screen drawn into PNGs, offline (13.12) - before the log: the running server's log stays its own.
+        if (args.Length > 0 && args[0] == "--aprstest")
+            return AprsScreen.Test(args.Length > 1 ? args[1] : "aprs-test", args.Length > 2 ? args[2] : null);
+
         FileTeeWriter.Install(System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             Options.DataFolder, "log.txt"));

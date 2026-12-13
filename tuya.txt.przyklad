@@ -16,3 +16,6 @@ ups_gniazdko=UPS
 prusa_gniazdko=Drukarka
 # Drukarka: adres mostu prusa-wifi (np. na routerze z OpenWrt, do ktorego drukarka jest podlaczona przez USB).
 prusa_adres=http://192.168.1.1:8080
+# Ekran APRS: folder programu APRSBox (jego baza data\aprsbox.db, kafelki mapy i symbole APRS).
+# Serwer tylko czyta baze; beacon idzie przez kolejke APRSBox.
+aprsbox_folder=C:\APRSBox

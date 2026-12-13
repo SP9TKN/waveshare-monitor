@@ -367,6 +367,14 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
 #jas input{width:min(260px,50vw);accent-color:#0078be}
 #jasv{min-width:46px;cursor:pointer;color:#ddd;font-variant-numeric:tabular-nums}
 #blad{color:#f85149}
+/* A phone turned sideways (12.12, user: "telefon w pionie normal, a w poziomie full screen, bez informacji i suwaka
+   na dole ... wykrycie orientacji"): the panel alone, as big as the window allows. Upright: as before. */
+@media (orientation: landscape) and (pointer: coarse) {
+  html,body{background:#000}
+  #wrap{padding:0;gap:0;min-height:100vh;min-height:100dvh}
+  #panel{width:min(100vw,calc(100vh * 800 / 480));width:min(100vw,calc(100dvh * 800 / 480));box-shadow:none}
+  #jas,#stopka{display:none}
+}
 </style></head><body><div id=wrap>
 <div id=panel><canvas id=bar width=800 height=32></canvas><img id=img alt="" draggable=false><div id=zaslona></div></div>
 <div id=jas>Jasność podglądu (tylko ta strona) <input type=range id=jasnosc min=50 max=300 step=5 value=100> <span id=jasv title="dwuklik: 100%">100%</span></div>
@@ -386,9 +394,9 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
   let st = { polaczony: false }, wersja = '-1', wcisniety = -1, bladDo = 0;
 
   // ---- the bar, as the panel's firmware draws it (40 x 32 cells; screens left, sound / lupa / moon / off right)
-  const LEWE = [0, 1, 2, 3, 9, 4], PRAWE = [8, 5, 6, 7];
+  const LEWE = [0, 10, 1, 2, 3, 9, 4], PRAWE = [8, 5, 6, 7];   // 13.12: APRS (10) after the monitor, as on the panel
   const ikonaX = b => { const s = LEWE.indexOf(b); return s >= 0 ? s * 40 : 800 - (4 - PRAWE.indexOf(b)) * 40; };
-  const ikonaPod = x => x < 240 ? LEWE[Math.floor(x / 40)] : x >= 640 ? PRAWE[Math.min(3, Math.floor((x - 640) / 40))] : -1;
+  const ikonaPod = x => x < 280 ? LEWE[Math.floor(x / 40)] : x >= 640 ? PRAWE[Math.min(3, Math.floor((x - 640) / 40))] : -1;
   function rysujPasek() {
     const ciemny = st.ciemny !== false;
     const BG = ciemny ? 'rgb(16,20,16)' : 'rgb(226,229,234)', BTN = ciemny ? 'rgb(57,65,99)' : 'rgb(190,205,225)';
@@ -396,7 +404,7 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     g.fillStyle = BG; g.fillRect(0, 0, 800, 32);
     for (const b of [...LEWE, ...PRAWE]) {
       const x = ikonaX(b), cx = x + 20, cy = 16;
-      const aktywna = (b < 5 && b === st.ekran) || (b === 9 && st.ekran === 5) || (b === 5 && st.lupa) || (b === 6 && st.ciemny);
+      const aktywna = (b < 5 && b === st.ekran) || (b === 9 && st.ekran === 5) || (b === 10 && st.ekran === 6) || (b === 5 && st.lupa) || (b === 6 && st.ciemny);
       const wcis = b === wcisniety, czerwony = !wcis && b === 8 && st.cisza;
       const bg = wcis ? 'rgb(211,211,211)' : czerwony ? 'rgb(206,40,41)' : aktywna ? BTN : BG;
       const fg = wcis ? '#000' : czerwony ? '#fff' : FG;
@@ -405,7 +413,7 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     }
     // The middle: where the panel is (the panel itself shows its link's figures there).
     g.fillStyle = ciemny ? 'rgb(150,150,150)' : 'rgb(90,94,102)'; g.font = '15px Consolas, monospace'; g.textAlign = 'center';
-    g.fillText(st.polaczony ? 'lustro panelu · ' + (st.ip || '') : 'panel niepołączony', 440, 21);
+    g.fillText(st.polaczony ? 'lustro panelu · ' + (st.ip || '') : 'panel niepołączony', 460, 21);
     krzywa();
   }
   // The panel draws its bar through the picture's own curve (firmware barLutBuild: contrast, gamma,
@@ -452,6 +460,12 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     else if (b === 7) {
       g.lineWidth = 2.5; g.beginPath(); g.arc(cx, cy + 1, 9, -Math.PI / 2 + 0.55, Math.PI * 1.5 - 0.55); g.stroke();
       g.fillRect(cx - 1, cy - 11, 3, 11);
+    }
+    else if (b === 10) {
+      // APRS (13.12): the GPS crosshair, as the firmware draws it
+      g.lineWidth = 2; g.beginPath(); g.arc(cx, cy, 7.5, 0, 7); g.stroke();
+      kolo(cx, cy, 3);
+      g.fillRect(cx - 1, cy - 13, 3, 5); g.fillRect(cx - 1, cy + 9, 3, 5); g.fillRect(cx - 13, cy - 1, 5, 3); g.fillRect(cx + 9, cy - 1, 5, 3);
     }
     else if (b === 9) {
       g.beginPath(); g.roundRect(cx - 12, cy - 7, 17, 14, 3); g.fill();
@@ -510,7 +524,35 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     for (const b of Object.keys(myszDol)) wyslij({ typ: PRZYCISK[b] + '_gora', x: myszDol[b].x, y: myszDol[b].y }, false, MYSZ);
     myszDol = {};
   };
+  // ---- full screen on a phone turned sideways (12.12, user chose: the first touch, no button). A page may hide the
+  // browser's bars only on a touch, so the first touch while sideways asks for it and does not go to the panel; the
+  // next ones do. Turned upright again, the page leaves full screen. A browser without it (or saying no): touches as ever.
+  // The asking is done when the finger LIFTS: a touch's pointerdown gives the page no right to it (the browser said no,
+  // user 12.12 "nie wchodzi pelny ekran"), its pointerup does.
+  const poziomo = matchMedia('(orientation: landscape) and (pointer: coarse)');
+  const pelny = () => document.fullscreenElement || document.webkitFullscreenElement;
+  const umie = () => !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
+  let odmowa = false, czekaPelny = null;   // czekaPelny: the touch that asks for full screen when it lifts
+  const naPelny = () => {
+    const el = document.documentElement, f = el.requestFullscreen || el.webkitRequestFullscreen;
+    try {
+      const r = f.call(el, { navigationUI: 'hide' });
+      if (r && r.catch) r.catch(() => { odmowa = true; });
+    } catch { odmowa = true; }
+  };
+  const obrot = () => {
+    odmowa = false;
+    if (!poziomo.matches && pelny()) {
+      const w = document.exitFullscreen || document.webkitExitFullscreen;
+      try { const r = w.call(document); if (r && r.catch) r.catch(() => {}); } catch { }
+    }
+  };
+  if (poziomo.addEventListener) poziomo.addEventListener('change', obrot); else poziomo.addListener(obrot);
   P.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch' && !palec && czekaPelny === null && poziomo.matches && !pelny() && !odmowa && umie()) {
+      e.preventDefault(); czekaPelny = e.pointerId; return;
+    }
+    if (czekaPelny !== null) return;   // a second finger while the first one waits to lift
     if (!palec) {
       const [mx, my] = xy(e);
       if (myszTu(e, my)) {
@@ -548,6 +590,11 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     wyslij({ x, y, ms: 2500 }, true);
   });
   const pusc = e => {
+    if (czekaPelny !== null && e.pointerId === czekaPelny) {
+      czekaPelny = null;
+      if (e.type === 'pointerup') naPelny();
+      return;
+    }
     if (!palec && e.pointerType === 'mouse') {
       const b = e.type === 'pointerup' ? [e.button] : Object.keys(myszDol);
       for (const k of b) if (myszDol[k]) {

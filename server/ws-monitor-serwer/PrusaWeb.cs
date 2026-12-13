@@ -24,6 +24,7 @@ internal static class PrusaWeb
         switch (method, path)
         {
             case ("GET", "/prusa.js"):
+                PowerScreen.Load();   // the plugs known (the plug's name below) even if nothing has read them since the start
                 if (ScriptPath() is { } p)
                     Respond(ns, 200, "text/javascript; charset=utf-8", Encoding.UTF8.GetBytes(File.ReadAllText(p, Encoding.UTF8)
                         .Replace("\"%GNIAZDKO%\"", JsonSerializer.Serialize(PowerScreen.PrusaPlugLabel))));
@@ -43,6 +44,7 @@ internal static class PrusaWeb
                 break;
             }
             case ("GET", "/api/prusa/moc"):
+                PowerScreen.Load();   // likewise: the plug and its 24 h, whatever screen the panel is on
                 Respond(ns, 200, Json, Encoding.UTF8.GetBytes(PowerScreen.PrusaPowerJson()));
                 break;
             case ("POST", "/api/prusa/polecenie"):

@@ -12,7 +12,7 @@ internal static class LocalSettings
     private static Dictionary<string, string> _values = new();
     private static string? _path;
     private static DateTime _stamp;
-    private static long _checkedAt = long.MinValue;
+    private static long _checkedAt = long.MinValue / 2;   // not MinValue: now - MinValue overflows to below 5000 forever
 
     /// <summary>The value of "key = value", trimmed; null when the key is missing or empty.</summary>
     public static string? Get(string key)

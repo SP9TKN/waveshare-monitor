@@ -834,6 +834,7 @@ internal sealed class DeviceSession : IDisposable
                 // One of the panel's own screens, drawn here instead of the monitor.
                 if (screen == PanelScreens.Weather) WeatherPages.Want(_opt.WeatherIndex);
                 if (screen == PanelScreens.Camera) CameraScreen.Want();
+                if (screen == PanelScreens.Aprs) AprsScreen.Want();   // the APRS screen (13.12): its data and spectrum only while shown
                 if (screen == PanelScreens.Power) PowerScreen.Want();   // a finger held on the Prusa card's list (12.12)
                 if (screen == PanelScreens.Scanner)
                 {
@@ -888,8 +889,11 @@ internal sealed class DeviceSession : IDisposable
             // jak na mirrorze"): the panel keeps them on top of its own spectrum and waterfall (its overlay, below);
             // a panel without that has them top left, where the picture is the server's.
             int bubbleMode = -1;
-            if (_opt.ScanPopS > 0 && screen != PanelScreens.Settings &&
-                ScannerScreen.Pops(_opt.ScanPopS * 1000L) is { Count: > 0 } pops)
+            // A message to the own station in APRSBox (13.12): a blue bubble for 30 s on every screen but settings and
+            // APRS (that one has its own count), first - the scanner's after it.
+            var pops = _opt.ScanPopS > 0 ? ScannerScreen.Pops(_opt.ScanPopS * 1000L) : new List<ScannerScreen.PopInfo>();
+            if (screen != PanelScreens.Aprs && AprsData.MessagePops(30_000) is { Count: > 0 } msgPops) pops = msgPops.Concat(pops).ToList();
+            if (screen != PanelScreens.Settings && pops.Count > 0)
             {
                 bubbleMode = screen == PanelScreens.Scanner && ScannerScreen.WaterZoom ? ScanBubble.LupaStrip
                     : screen == PanelScreens.Scanner && ScannerScreen.BufferMode ? ScanBubble.CornerBelow
@@ -1819,6 +1823,7 @@ internal sealed class DeviceSession : IDisposable
                 if (_screen == PanelScreens.Scanner) ScannerScreen.PressDown(x, y);
                 _scrolling = false;
                 if (_screen == PanelScreens.Camera) CameraScreen.Down(x, y);
+                if (_screen == PanelScreens.Aprs) AprsScreen.Down(x, y);
                 // A finger held still on a file of the Prusa card's list asks to delete it (12.12, PowerScreen.Want).
                 if (_screen == PanelScreens.Power) PowerScreen.HoldDown(x, y);
                 _scrollBar = (_screen == PanelScreens.Settings && PanelScreens.OnScrollBar(x, y))
@@ -1830,7 +1835,7 @@ internal sealed class DeviceSession : IDisposable
                 _listTouch = _screen == PanelScreens.Settings && PanelScreens.OpenList >= 0;
                 if (_listTouch) { _slideRow = -1; _scrollBar = false; _scroll0 = PanelScreens.ListScroll; }
                 // The button under the finger lit blue while it holds it (12.12, PressLight; the scanner lights its own).
-                if (_screen is PanelScreens.Power or PanelScreens.Settings or PanelScreens.Weather or PanelScreens.Camera
+                if (_screen is PanelScreens.Power or PanelScreens.Settings or PanelScreens.Weather or PanelScreens.Camera or PanelScreens.Aprs
                     && _slideRow < 0 && !_priceSlide && !_listTouch && !_scrollBar) PressLight.Down(x, y);
             }
             _stX = x; _stY = y;
@@ -1888,6 +1893,7 @@ internal sealed class DeviceSession : IDisposable
                 int dyNow = y - _stY0;
                 ScannerScreen.BufScroll = _scrollBar ? _scroll0 + (int)(dyNow * ScannerScreen.BufScrollRatio) : _scroll0 - dyNow;
             }
+            else if (_screen == PanelScreens.Aprs && AprsScreen.Move(x, y)) _scrolling = true;   // the map dragged, a list scrolled (13.12)
             if (_scrolling) PressLight.Cancel();
             return;
         }
@@ -1895,6 +1901,7 @@ internal sealed class DeviceSession : IDisposable
         _stDown = false;
         // The camera stops when the finger lifts, whatever else the touch turns out to be; a lit button goes out.
         CameraScreen.Up();
+        AprsScreen.Up();
         ScannerScreen.PressUp();
         PowerScreen.HoldUp();
         // A tap keeps its button lit a moment; anything else (a scroll, a cancel, a hold too long for a tap) puts it out.
@@ -1956,6 +1963,11 @@ internal sealed class DeviceSession : IDisposable
         if (_screen == PanelScreens.Camera)
         {
             if (Math.Abs(dx) < 30 && Math.Abs(dy) < 30 && now - _stT0 < 800) CameraScreen.Tap(_stX0, _stY0);
+            return;
+        }
+        if (_screen == PanelScreens.Aprs)
+        {
+            if (Math.Abs(dx) < 30 && Math.Abs(dy) < 30 && now - _stT0 < 800) AprsScreen.Tap(_stX0, _stY0);
             return;
         }
         if (_screen == PanelScreens.Settings)
@@ -2790,7 +2802,7 @@ internal sealed class DeviceSession : IDisposable
 
             case Proto.OptScreen:
                 // The panel's top bar: what to show. Off the monitor nothing goes to Windows.
-                _screen = Math.Clamp((int)value, 0, PanelScreens.Camera);
+                _screen = Math.Clamp((int)value, 0, PanelScreens.Aprs);
                 if (_screen != PanelScreens.Monitor) TouchInjector.ReleaseAll(cancel: true);
                 _stDown = false;
                 _listTouch = false;
