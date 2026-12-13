@@ -1,5 +1,5 @@
 """Which of the account's devices answers at an address: tries each device's key with protocol 3.3,
-3.4 and 3.5. Usage: sonda.py 192.168.0.52. Prints the match and its readings (no keys)."""
+3.4 and 3.5. Usage: sonda.py <the device's IP address>. Prints the match and its readings (no keys)."""
 import json, os, sys
 import tinytuya
 

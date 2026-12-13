@@ -426,8 +426,10 @@ internal static partial class PowerScreen
     private static readonly string[] UpsTabs = { "Wykresy", "Historia", "Ustawienia", "Polecenia" };
     private static Rectangle UpsTab(int i) => new(262 + i * 134, 50, 128, 38);
     private static volatile int _upsTab;
-    private static volatile int _upsSeries, _upsRange = 1;
+    private static volatile int _upsSeries = 3, _upsRange = 1;
     private static readonly string[] UpsSeriesNames = { "sieć V", "moc W", "bateria %", "bateria V", "temp. °C" };
+    /// <summary>The chips' order on screen (13.12, the user's): battery V, battery %, power W, temperature °C, mains V.</summary>
+    private static readonly int[] UpsSeriesOrder = { 3, 2, 1, 4, 0 };
     private static readonly string[] UpsRangeNames = { "sesja", "24 h", "7 dni", "30 dni" };
     private static Rectangle UpsChip(int i) => new(262 + i * 107, 96, 101, 30);
     private static Rectangle UpsRangeBtn(int i) => new(262 + i * 134, 400, 128, 40);
@@ -464,8 +466,8 @@ internal static partial class PowerScreen
         switch (_upsTab)
         {
             case 0:
-                for (int i = 0; i < UpsSeriesNames.Length; i++)
-                    if (UpsChip(i).Contains(x, y)) { _upsSeries = i; _version++; return; }
+                for (int i = 0; i < UpsSeriesOrder.Length; i++)
+                    if (UpsChip(i).Contains(x, y)) { _upsSeries = UpsSeriesOrder[i]; _version++; return; }
                 for (int i = 0; i < UpsRangeNames.Length; i++)
                     if (UpsRangeBtn(i).Contains(x, y)) { _upsRange = i; _version++; return; }
                 break;
@@ -645,11 +647,11 @@ internal static partial class PowerScreen
         switch (_upsTab)
         {
             case 0:
-                for (int i = 0; i < UpsSeriesNames.Length; i++)
+                for (int i = 0; i < UpsSeriesOrder.Length; i++)
                 {
                     var r = UpsChip(i);
-                    FillBtn(g, i == _upsSeries ? sel : btn, r);
-                    g.DrawString(UpsSeriesNames[i], fVal, Brushes.White, r, Center);
+                    FillBtn(g, UpsSeriesOrder[i] == _upsSeries ? sel : btn, r);
+                    g.DrawString(UpsSeriesNames[UpsSeriesOrder[i]], fVal, Brushes.White, r, Center);
                 }
                 DrawUpsChart(g, new Rectangle(262, 132, Proto.W - 270, 262));
                 for (int i = 0; i < UpsRangeNames.Length; i++)

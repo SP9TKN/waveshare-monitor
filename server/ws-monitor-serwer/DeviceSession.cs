@@ -26,6 +26,15 @@ internal sealed class DeviceSession : IDisposable
     // The screen the panel shows (OPT_SCREEN) and the ones drawn here (PanelScreens).
     private volatile int _screen;
     private int _lastScreen;   // frame loop
+    private int _screenReq;     // OptScreen requests come (the receive thread)
+    private int _screenReqSeen; // ... and taken by the frame loop (MarkScreen)
+    // A switch timed (13.12, user: "z ekranu aprs na inne ekrany coś trochę zacina"): from the panel's request to the new
+    // screen's whole picture queued, one console line ([ekran] a->b). Frame loop only, but _screenAskedTs (receive thread).
+    private long _screenAskedTs;
+    private long _swT0;
+    private int _swFrom = -1, _swBytes, _swFrames;
+    private double _swMarkMs, _swRenderMs = -1, _swFirstMs = -1, _swSkipMs, _skipWasteMs;
+    private static double MsSince(long ts) => (Stopwatch.GetTimestamp() - ts) * 1000.0 / Stopwatch.Frequency;
     private readonly PanelScreens _screens;
     private bool _stDown;
     private int _stX0, _stY0, _stX, _stY;
@@ -800,14 +809,32 @@ internal sealed class DeviceSession : IDisposable
             double t0 = sw.Elapsed.TotalMilliseconds;
 
             var monitorRect = _monitor.Bounds;
+            // The request counted before the screen is read: OptScreen sets the screen first, so the count never runs ahead.
+            int screenReq = Volatile.Read(ref _screenReq);
             int screen = _screen;
-            if (screen != _lastScreen)
+            if (screen != _lastScreen || screenReq != _screenReqSeen)
             {
-                // Another screen: nothing of the old picture is left on the panel, and a film
-                // found in it ends (27.11: a corner of the weather screen stayed on the mirror).
+                // Another screen (or the same one asked for again, the panel having been elsewhere meanwhile): nothing of the
+                // old picture is left on the panel, and a film found in it ends (27.11: a corner of the weather screen stayed
+                // on the mirror).
+                _swFrom = _lastScreen;
                 _lastScreen = screen;
+                _screenReqSeen = screenReq;
+                MarkScreen(screen);
+                _swT0 = Volatile.Read(ref _screenAskedTs);
+                _swMarkMs = _swT0 != 0 ? MsSince(_swT0) : 0;
+                _swRenderMs = -1; _swFirstMs = -1; _swBytes = 0; _swFrames = 0;
+                _swSkipMs = _skipWasteMs; _skipWasteMs = 0;
                 _enc.ResetFilm();
                 _forceFull = true;
+                if (_screens.LupaOn)
+                {
+                    // The lupa of the panel's own screens stays with its screen (13.12): off, the icon as the new one has it.
+                    _screens.LupaOff();
+                    short z;
+                    lock (_viewLock) z = (short)Math.Round(_zoom * 100);
+                    Confirm(Proto.OptZoom, screen == PanelScreens.Monitor ? z : (short)100);
+                }
                 _ovSent = null;   // the panel dropped its bubble overlay with its waterfalls
             }
             // The plugs' readings are counted all the time (the day's and month's energy), shown on screen 3.
@@ -829,12 +856,17 @@ internal sealed class DeviceSession : IDisposable
                 _modeSeen = modeAt;
                 if (screen == PanelScreens.Scanner) _forceFull = true;
             }
+            if (screen != PanelScreens.Aprs) LeaveAprsWaterfall();   // the panel forgot it with its screen
             if (screen >= PanelScreens.Scanner)
             {
                 // One of the panel's own screens, drawn here instead of the monitor.
                 if (screen == PanelScreens.Weather) WeatherPages.Want(_opt.WeatherIndex);
                 if (screen == PanelScreens.Camera) CameraScreen.Want();
-                if (screen == PanelScreens.Aprs) AprsScreen.Want();   // the APRS screen (13.12): its data and spectrum only while shown
+                if (screen == PanelScreens.Aprs)
+                {
+                    AprsScreen.Want();   // the APRS screen (13.12): its data and spectrum only while shown
+                    SendAprsWaterfall();   // before the picture: it is black where the panel draws
+                }
                 if (screen == PanelScreens.Power) PowerScreen.Want();   // a finger held on the Prusa card's list (12.12)
                 if (screen == PanelScreens.Scanner)
                 {
@@ -843,7 +875,9 @@ internal sealed class DeviceSession : IDisposable
                     SendWaterfallRows();
                 }
                 else CheckScannerLayout(now);
+                long renderTs = Stopwatch.GetTimestamp();
                 _screens.Render(screen, out var screenPx);
+                if (_swT0 != 0 && _swRenderMs < 0) _swRenderMs = MsSince(renderTs);
                 // Right after the picture: the mark on the panel's spectrum in the column of the tick just drawn on the
                 // scale, ahead of that picture's tiles by a few milliseconds instead of a frame (3.12).
                 if (screen == PanelScreens.Scanner) SendSpecLines();
@@ -904,7 +938,10 @@ internal sealed class DeviceSession : IDisposable
                 for (int k = 0; k < ScanBubble.PlacedCount; k++) _proc.Redo(ScanBubble.Placed(k));
             }
 
-            // The panel in a browser (12.12, PanelWeb): the picture as it goes to the panel, before it is turned.
+            // The panel in a browser (12.12, PanelWeb): the picture as it goes to the panel, before it is turned; the
+            // bubbles on it now (13.12: the page draws the APRS waterfall itself and leaves them uncovered).
+            PanelWeb.Bubbles = bubbleMode >= 0 ? Enumerable.Range(0, ScanBubble.PlacedCount).Select(ScanBubble.Placed).ToArray()
+                                               : Array.Empty<System.Drawing.Rectangle>();
             PanelWeb.Frame(_cur);
 
             // The panel upside down: the whole picture turned by 180 degrees (the panel turns its bar,
@@ -915,7 +952,8 @@ internal sealed class DeviceSession : IDisposable
 
             // The scanner cards' bubbles over the panel's own waterfall: taken from the finished picture.
             if (_panelOverlay)
-                SendBubbleOverlay(screen == PanelScreens.Scanner && bubbleMode == ScanBubble.Corner && ScannerScreen.PanelWaterfall);
+                SendBubbleOverlay((screen == PanelScreens.Scanner && bubbleMode == ScanBubble.Corner && ScannerScreen.PanelWaterfall)
+                                  || (screen == PanelScreens.Aprs && _aprsWf > 0 && bubbleMode == ScanBubble.Corner));   // over the APRS waterfall too (13.12)
 
             // A wholly black capture is indistinguishable from a real black
             // desktop in the stream, but it reaches the panel as a
@@ -934,6 +972,20 @@ internal sealed class DeviceSession : IDisposable
             _wasBlack = allBlack;
 
             if (gateSince >= 0) { gateMs += now - gateSince; gateSince = -1; }
+
+            // The panel went to another screen while this picture was being drawn for the one before (13.12, user: "zawias to
+            // połowa ekranu w skanerze a połowa w aprs. po przejściu z jednego ekranu na ekran aprs"): it is not sent. It used to
+            // take the new screen's whole-picture flag (_forceFull, set by OptScreen meanwhile) and the panel, the APRS screen's
+            // kept picture just put back, took it for the new screen's picture and painted the scanner over half of it. The next
+            // pass draws the new screen at once. What still slips through (the switch landing during the encode) carries the
+            // old screen's number and the panel drops it (ScreenMark).
+            if (_screen != screen)
+            {
+                _skipWasteMs += sw.Elapsed.TotalMilliseconds - t0;   // drawn for nothing (the switch's timing line)
+                next = sw.Elapsed.TotalMilliseconds;
+                continue;
+            }
+            if (udp) _udp!.Engine.ScreenMark = screen;
 
             bool full = _forceFull;
             _forceFull = false;
@@ -957,6 +1009,10 @@ internal sealed class DeviceSession : IDisposable
             // own screens stay lossless (3.12: the lupa's moving gold tick and the strip's text came out smeared).
             bool lossyScreen = screen is PanelScreens.Monitor or PanelScreens.Camera;
             _enc.LossyAllowed = lossyScreen;
+            // (13.12: film while the APRS map moved and the panel's off-screen composing were tried and taken back at the
+            // user's word - "przywróć pierwotną metodę, nic lepiej nie jest".)
+            // (13.12: a JPEG burst of the map coming on show was tried too - "nie widzę różnicy", taken back; the panel keeps
+            // the APRS screen's last picture instead and puts it back at once - firmware screenSet.)
             _enc.FilmEnabled = udp && _film is not null && _panelFilm && lossyScreen;
             // Captured as often as the desktop changes (--fps 60), so a film frame goes out the
             // moment it shows; the tiles still go at most 30 times a second, changes adding up.
@@ -994,7 +1050,23 @@ internal sealed class DeviceSession : IDisposable
                 if (_enc.StripCount > 0)
                 {
                     _enc.GetStrips(_strips);
-                    _udp!.Engine.Submit(_enc.Payload, _strips, _enc.RepaintPending);
+                    // The repaint flag on a whole picture too (13.12): the panel, having put the APRS screen's kept picture
+                    // back, drops what is still on the way from the screen before until the new screen's picture comes.
+                    _udp!.Engine.Submit(_enc.Payload, _strips, _enc.RepaintPending || full);
+                    if (_swT0 != 0)
+                    {
+                        _swBytes += len;
+                        _swFrames++;
+                        if (_swFirstMs < 0) _swFirstMs = MsSince(_swT0);
+                        if (!_enc.RepaintPending)
+                        {
+                            Console.WriteLine($"\n  [ekran] {_swFrom}->{screen}: znacznik po {_swMarkMs:F0} ms" +
+                                              (_swSkipMs > 0 ? $" (klatka starego ekranu wyrzucona, {_swSkipMs:F0} ms)" : "") +
+                                              $", rysowanie {_swRenderMs:F0} ms, pierwsza klatka {_swFirstMs:F0} ms," +
+                                              $" caly obraz {MsSince(_swT0):F0} ms ({_swFrames} klatek, {_swBytes / 1024} kB)");
+                            _swT0 = 0;
+                        }
+                    }
                 }
                 // TCP carries only its own keepalive now (the panel's read timeout is still 4 s),
                 // and the send time it resets is the one the keepalive check above looks at.
@@ -1097,6 +1169,18 @@ internal sealed class DeviceSession : IDisposable
                                 BinaryPrimitives.WriteUInt16LittleEndian(touchBuf.AsSpan(o + 1, 2), (ushort)lx);
                                 BinaryPrimitives.WriteUInt16LittleEndian(touchBuf.AsSpan(o + 3, 2), (ushort)ly);
                             }
+                        if (WebGestureHolds)
+                        {
+                            // Two fingers in the browser: the page lifted the panel's finger when its second one came - not a
+                            // tap, not a click; whatever that finger began is withdrawn, the rest dropped till the fingers part.
+                            if (_webCancelDue)
+                            {
+                                _webCancelDue = false;
+                                if (_screen != PanelScreens.Monitor) ScreenTouch(false, 0, 0, true);
+                                else if (!_scannerOpen) TouchInjector.Apply(ReadOnlySpan<(int, int, int)>.Empty, true);
+                            }
+                            break;
+                        }
                         int k = 0;
                         for (int i = 0; i < tn && k < touchSet.Length; i++)
                         {
@@ -1229,10 +1313,12 @@ internal sealed class DeviceSession : IDisposable
         // A stalled link: rows can go (the next ones follow), tables, pictures and resets not.
         if (row && _wfOut.Count > 300) return;
         if (_wfWriter is null)
-        {
-            _wfWriter = new Thread(WfWriterLoop) { IsBackground = true, Name = "wf-tcp" };
-            _wfWriter.Start();
-        }
+            lock (_wfOut)   // the APRS rows come from the capture thread too (13.12)
+                if (_wfWriter is null)
+                {
+                    _wfWriter = new Thread(WfWriterLoop) { IsBackground = true, Name = "wf-tcp" };
+                    _wfWriter.Start();
+                }
         _wfOut.Add(m);
     }
 
@@ -1276,7 +1362,7 @@ internal sealed class DeviceSession : IDisposable
         {
             _resetRepaintDue = false;
             Interlocked.Exchange(ref _wfResetWrittenAt, 0);
-            if (_screen == PanelScreens.Scanner) _forceFull = true;
+            if (_screen is PanelScreens.Scanner or PanelScreens.Aprs) _forceFull = true;
         }
         if (_layoutRepaintAt > 0 && now >= _layoutRepaintAt)
         {
@@ -1461,6 +1547,147 @@ internal sealed class DeviceSession : IDisposable
         Flush();
         BinaryPrimitives.WriteUInt32LittleEndian(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(b).Slice(runStart - 4, 4), (uint)(b.Count - runStart));
         return b.ToArray();
+    }
+
+    // ---- the APRS screen's audio waterfalls drawn by the panel (13.12, user: "wodospad audio przycina, mógłby chodzić
+    // płynnie"; OPT_WFCODES 7): as the scanner's coded waterfalls - a colour table (the raduga palette times the picture's
+    // brightness), the whole waterfall when it comes on show, then one row of codes a line (16 a second, ~13 KB/s for the
+    // big one instead of its whole picture 8 times a second). Off it (another tab, a station's card, no audio): MSG_WFRESET,
+    // and the whole picture once that is written - the rectangle takes the tiles again at once. ----
+    private volatile bool _panelWfAprs;
+    private int _aprsWf = -1;      // the waterfall the panel draws there now (AprsScreen.PanelWf; 0 none, -1 not on that screen)
+    private long _aprsWfRow;       // its last row sent (AprsAudio.RowCount)
+    // The rows go from the capture thread the moment they are made (13.12, user: still not smooth - at the frame loop's
+    // 30 a second a row waited 0-33 ms, so 16 rows a second came unevenly); the state above is shared, under this.
+    private readonly object _aprsLock = new();
+    private Action? _aprsHook;
+
+    private void SendAprsWaterfall()
+    {
+        int want = _panelWfAprs && !_opt.Rotate90 && !_screens.LupaOn ? AprsScreen.WantPanelWf : 0;   // under the lupa: in the picture
+        lock (_aprsLock)
+        {
+            if (want != _aprsWf)
+            {
+                if (_aprsWf > 0) { _resetRepaintDue = true; WfSend(new[] { Proto.MsgWfReset }); _ovSent = null; }
+                _aprsWf = want;
+                if (want > 0) SendAprsImage(want);
+            }
+            AprsScreen.PanelWf = want;
+            if (want <= 0) return;
+            SendAprsLut(AprsScreen.PanelWfRect(want), force: false);
+            SendAprsRows();
+        }
+        _aprsHook ??= AprsLineCame;
+        AprsAudio.LineHook = _aprsHook;
+    }
+
+    /// <summary>A row made (the capture thread): to the panel now.</summary>
+    private void AprsLineCame()
+    {
+        if (_cts.IsCancellationRequested)
+        {
+            if (AprsAudio.LineHook == _aprsHook) AprsAudio.LineHook = null;
+            return;
+        }
+        lock (_aprsLock) if (_aprsWf > 0) SendAprsRows();
+    }
+
+    /// <summary>The rows the panel has not had yet (all of it again when behind more than it shows). Under _aprsLock.</summary>
+    private void SendAprsRows()
+    {
+        int want = _aprsWf;
+        bool big = want == 2;
+        var r = AprsScreen.PanelWfRect(want);
+        long n = AprsAudio.RowCount;
+        if (n - _aprsWfRow > r.Height) { SendAprsImage(want); return; }   // behind more than it shows: all of it again
+        for (long i = _aprsWfRow + 1; i <= n; i++)
+        {
+            if (AprsAudio.Row(big, i) is not { } row) continue;
+            var m = new byte[9 + row.Length];
+            m[0] = Proto.MsgWfLine8;
+            BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(1, 2), (ushort)r.X);
+            BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(3, 2), (ushort)r.Y);
+            BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(5, 2), (ushort)r.Width);
+            BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(7, 2), (ushort)r.Height);
+            row.CopyTo(m, 9);
+            WfSend(m, row: true);
+        }
+        _aprsWfRow = n;
+    }
+
+    /// <summary>APRS waterfall k (1 small, 2 big) whole: its colours, then its codes, the newest row on top.</summary>
+    private void SendAprsImage(int k)
+    {
+        var r = AprsScreen.PanelWfRect(k);
+        SendAprsLut(r, force: true);
+        var img = AprsAudio.Image(k == 2, out _aprsWfRow);
+        var m = new byte[9 + img.Length];
+        m[0] = Proto.MsgWfImage8;
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(1, 2), (ushort)r.X);
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(3, 2), (ushort)r.Y);
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(5, 2), (ushort)r.Width);
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(7, 2), (ushort)r.Height);
+        img.CopyTo(m, 9);
+        WfSend(m);
+    }
+
+    /// <summary>Not on the APRS screen: nothing to send (the panel forgot its waterfalls with the screen), drawn here next time.</summary>
+    private void LeaveAprsWaterfall()
+    {
+        if (_aprsWf == -1) return;
+        lock (_aprsLock) _aprsWf = -1;
+        AprsScreen.PanelWf = 0;
+        if (AprsAudio.LineHook == _aprsHook) AprsAudio.LineHook = null;
+    }
+
+    /// <summary>
+    /// The panel changed screens (13.12, user: "zawias to połowa ekranu w skanerze a połowa w aprs. po przejściu z jednego
+    /// ekranu na ekran aprs"). Measured: the scanner's waterfall rows still waiting in _wfOut (up to 300, seconds of them on a
+    /// busy link) kept coming after the switch, the panel drew them on the APRS screen and kept its tiles out of there for
+    /// 3 s after the last one. Now the APRS waterfall stops first (its rows come from the capture thread), what still waits
+    /// is thrown away, and a mark (MSG_OPTACK OPT_SCREEN) goes ahead of everything for the new screen through the same queue:
+    /// the panel draws no waterfall, spectrum line or bubble message between its switch and this mark. Frame loop only.
+    /// </summary>
+    private void MarkScreen(int screen)
+    {
+        LeaveAprsWaterfall();
+        while (_wfOut.TryTake(out _)) { }
+        // A reset thrown away with them: the new screen's whole picture (forced with the switch) covers its repaint.
+        _resetRepaintDue = false;
+        // So may a colour table have been: every waterfall's goes again (the capture thread no longer sends, see above).
+        _wfLutSent.Clear();
+        var m = new byte[4];
+        m[0] = Proto.MsgOptAck;
+        m[1] = Proto.OptScreen;
+        BinaryPrimitives.WriteInt16LittleEndian(m.AsSpan(2, 2), (short)screen);
+        WfSend(m);
+    }
+
+    /// <summary>The APRS waterfall's colours (as SendWfLut): when they change (the brightness), when forced, every 2 s anyway.</summary>
+    private void SendAprsLut(System.Drawing.Rectangle rect, bool force)
+    {
+        double k = _proc.Brightness / 100.0;
+        var lut = new byte[512];
+        for (int c = 0; c < 256; c++)
+        {
+            int v = AprsAudio.Rgb(c);
+            int r8 = (int)Math.Round(((v >> 16) & 0xFF) * k), g8 = (int)Math.Round(((v >> 8) & 0xFF) * k), b8 = (int)Math.Round((v & 0xFF) * k);
+            int o = ((r8 >> 3) << 11) | ((g8 >> 2) << 5) | (b8 >> 3);
+            lut[2 * c] = (byte)(o >> 8);
+            lut[2 * c + 1] = (byte)o;
+        }
+        long now = Environment.TickCount64;
+        var key = (rect.X, rect.Y);
+        // Unchanged: again only every 30 s (the panel redraws the whole waterfall on every table).
+        if (!force && _wfLutSent.TryGetValue(key, out var last) && now - last.At < 30_000 && last.Lut.AsSpan().SequenceEqual(lut)) return;
+        _wfLutSent[key] = (lut, now);
+        var m = new byte[5 + lut.Length];
+        m[0] = Proto.MsgWfLut;
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(1, 2), (ushort)rect.X);
+        BinaryPrimitives.WriteUInt16LittleEndian(m.AsSpan(3, 2), (ushort)rect.Y);
+        lut.CopyTo(m, 5);
+        WfSend(m);
     }
 
     private volatile bool _panelWfCodes, _panelWfView, _panelWfStores, _panelSpec, _panelDash;
@@ -1803,8 +2030,44 @@ internal sealed class DeviceSession : IDisposable
     /// swipe is acted on when the finger lifts: on the weather screen a swipe to the left shows
     /// the next template, to the right the previous one, and a tap works as WeatherTap.
     /// </summary>
+    // ---- a finger under the lupa of the panel's own screens (13.12, user: "przesuwanie paluchem pod lupą"): moved, it
+    // moves the view; a tap works the place under it (as a tap there without the lupa). ----
+    private bool _lpDown, _lpPan, _lupaBypass;
+    private int _lpX0, _lpY0, _lpVX0, _lpVY0;
+
+    private void LupaTouch(bool down, int x, int y, bool cancel)
+    {
+        if (down)
+        {
+            if (!_lpDown)
+            {
+                _lpDown = true; _lpPan = false;
+                _lpX0 = x; _lpY0 = y;
+                _lpVX0 = _screens.LupaX; _lpVY0 = _screens.LupaY;
+            }
+            if (_lpPan || Math.Abs(x - _lpX0) + Math.Abs(y - _lpY0) > 12)
+            {
+                _lpPan = true;
+                _screens.LupaMove(_lpVX0 - (x - _lpX0) / 2, _lpVY0 - (y - _lpY0) / 2);
+            }
+            return;
+        }
+        if (!_lpDown) return;
+        _lpDown = false;
+        if (_lpPan || cancel) return;
+        var (mx, my) = _screens.LupaMap(_lpX0, _lpY0);
+        _lupaBypass = true;
+        try { ScreenTouch(true, mx, my, false); ScreenTouch(false, mx, my, false); }
+        finally { _lupaBypass = false; }
+    }
+
     private void ScreenTouch(bool down, int x, int y, bool cancel)
     {
+        if (!_lupaBypass && _screens.LupaOn && PanelScreens.LupaScreen(_screen))
+        {
+            LupaTouch(down, x, y, cancel);
+            return;
+        }
         long now = Environment.TickCount64;
         if (down)
         {
@@ -1967,7 +2230,13 @@ internal sealed class DeviceSession : IDisposable
         }
         if (_screen == PanelScreens.Aprs)
         {
-            if (Math.Abs(dx) < 30 && Math.Abs(dy) < 30 && now - _stT0 < 800) AprsScreen.Tap(_stX0, _stY0);
+            if (Math.Abs(dx) < 30 && Math.Abs(dy) < 30)
+            {
+                // Held still (13.12, user: "jeden długi klik ma unzoomować"): on the map, zoom out - the panel sends a
+                // finger only after holding it 90 ms itself, so 450 ms here is about 0.55 s on the glass.
+                if (now - _stT0 >= 450 && AprsScreen.Hold(_stX0, _stY0)) return;
+                if (now - _stT0 < 800) AprsScreen.Tap(_stX0, _stY0);
+            }
             return;
         }
         if (_screen == PanelScreens.Settings)
@@ -2008,13 +2277,31 @@ internal sealed class DeviceSession : IDisposable
             catch (ObjectDisposedException) { }
             int screen = _screen;
             return (screen, _holdPause, _scannerOpen, _opt.DarkTheme, _muteShown,
-                    z > 1.0001 || (screen == PanelScreens.Scanner && ScannerScreen.WaterZoom),
+                    z > 1.0001 || (screen == PanelScreens.Scanner && ScannerScreen.WaterZoom) || (_screens.LupaOn && PanelScreens.LupaScreen(screen)),
                     _opt.Rotate90 ? 90 : _opt.Rotate180 ? 180 : 0, ip);
         }
     }
 
     /// <summary>The picture's brightness in % (PanelWeb: the panel's exact colours - waterfalls, spectrum lines - take it too).</summary>
     internal int WebBright => _proc.Brightness;
+
+    // ---- two fingers in the browser (13.12, user: "na mirrorze na www też mają działać gesty dwoma palcami"): the page's
+    // two fingers come here straight, as the panel's own MSG_VIEW would (the panel's test finger is one finger only). ----
+    private volatile bool _webGest, _webCancelDue;
+    private long _webGestAt = long.MinValue / 2;
+
+    /// <summary>A web gesture on, or just over: the panel's touches (its finger the page lifted) are not acted on.</summary>
+    private bool WebGestureHolds => _webGest || Environment.TickCount64 - Interlocked.Read(ref _webGestAt) < 700;
+
+    /// <summary>PanelWeb's two fingers: phase ViewBegin / ViewUpdate / ViewEnd, the point between them (the picture's
+    /// pixels, 800 x 448) and their distance - zoom on the mirror, the APRS map, the scanner's lupa.</summary>
+    internal void WebGesture(byte phase, int cx, int cy, int dist)
+    {
+        if (phase == Proto.ViewBegin) { _webGest = true; _webCancelDue = true; }
+        Interlocked.Exchange(ref _webGestAt, Environment.TickCount64);
+        HandleView(phase, cx, cy, dist);
+        if (phase == Proto.ViewEnd) _webGest = false;
+    }
 
     /// <summary>PanelWeb's mouse (12.12): on the monitor screen only; x, y = the picture's pixels (800 x 448, as the page shows it).</summary>
     internal bool WebMouse(string kind, double px, double py, int wheel)
@@ -2150,7 +2437,23 @@ internal sealed class DeviceSession : IDisposable
             if (wasZoom != ScannerScreen.WaterZoom) _forceFull = true;
             return;
         }
-        if (_screen != PanelScreens.Monitor) return;   // no zoom on the panel's own screens
+        // The lupa button on the panel's own screens (13.12): their picture twice as big, a finger moves it.
+        if (phase == Proto.ViewReset && PanelScreens.LupaScreen(_screen))
+        {
+            _screens.LupaToggle();
+            Confirm(Proto.OptZoom, (short)(_screens.LupaOn ? 200 : 100));   // the panel lights its lupa icon
+            _forceFull = true;
+            return;
+        }
+        // The APRS screen (13.12, user: "zoom dwoma palcami ... usunąć +/-"): two fingers zoom and move its map
+        // (under the lupa: where they are on the map itself).
+        if (_screen == PanelScreens.Aprs)
+        {
+            if (_screens.LupaOn) { (cx, cy) = _screens.LupaMap(cx, cy); dist /= 2; }
+            AprsScreen.Gesture(phase, cx, cy, dist);
+            return;
+        }
+        if (_screen != PanelScreens.Monitor) return;   // no zoom on the other screens of the panel's own
         Native.RECT mon;
         lock (_viewLock) mon = _baseRect.Width > 0 ? _baseRect : _monitor.Bounds;
         double s0 = FitScale(mon);
@@ -2814,6 +3117,8 @@ internal sealed class DeviceSession : IDisposable
                 // (3.12, review: the old store came back joined to the new rows, a hidden jump in time).
                 if (_screen != PanelScreens.Scanner) ScannerScreen.StoresReset();
                 _forceFull = true;
+                Volatile.Write(ref _screenAskedTs, Stopwatch.GetTimestamp());   // for the switch's timing line ([ekran] a->b)
+                Interlocked.Increment(ref _screenReq);   // after the screen: the frame loop marks it (MarkScreen)
                 Console.WriteLine($"\n  [ekran] {_screen}");
                 return;
 
@@ -2827,10 +3132,11 @@ internal sealed class DeviceSession : IDisposable
                     _panelSpec = value >= 4;
                     _panelDash = value >= 5;   // dashed marks on its spectrum lines (the filter's edges, 3.12)
                     _panelOverlay = value >= 6;   // the scanner cards' bubbles kept on top of its waterfall (4.12)
+                    _panelWfAprs = value >= 7;    // also the APRS screen's audio waterfalls (13.12)
                     ScannerScreen.StoresReset();   // a new session: the panel keeps nothing yet
                     Console.WriteLine("  wodospady: panel trzyma kody i tablice kolorow (podloga/kontrast bez wysylania obrazu)" +
                                       (_panelWfView ? ", rozciaga je przy zoomie" : "") + (_panelWfStores ? ", trzyma lupe obu radiow" : "") +
-                                      (_panelOverlay ? ", dymki skanera nad wodospadem" : ""));
+                                      (_panelOverlay ? ", dymki skanera nad wodospadem" : "") + (_panelWfAprs ? ", wodospad APRS" : ""));
                 }
                 return;
 

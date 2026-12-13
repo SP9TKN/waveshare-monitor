@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
+using System.Runtime.InteropServices;
 
 namespace CydMonitor;
 
@@ -10,7 +11,8 @@ namespace CydMonitor;
 /// OpenStreetMap, OpenTopoMap, satellite, CARTO with its key, elevation), taken from APRSBox's own tile cache
 /// first (data\cache\desktop-map-tiles), then from this server's (%LOCALAPPDATA%\ws-monitor-serwer\aprs-kafelki),
 /// and only then fetched - in the background, a few at a time, never twice in 5 min after a failure. The elevation
-/// layer is APRSBox's own painting of raw elevation tiles: only its cache is used, nothing fetched.
+/// layer is APRSBox's own painting of raw elevation tiles (its cache keeps them as .jpg); a tile it has not painted is
+/// painted here the same way (13.12, user: "nie wczytuje się mapa wysokości"): see PaintElevation.
 /// The APRS symbols: APRSBox's sheets (hessu's aprs-symbols, 24 px, 16 x 6, primary / alternate / overlays).
 /// </summary>
 internal static class AprsMap
@@ -137,16 +139,18 @@ internal static class AprsMap
             if (_mem.TryGetValue(key, out var b)) { _lru.Remove(key); _lru.AddFirst(key); return b; }
         }
         Bitmap? bmp = null;
+        // APRSBox names a tile by its URL's ending: .png, .jpg (the painted elevation), .bin (none, e.g. Esri's satellite).
         foreach (var dir in CacheDirs(l.Id))
         {
-            string p = Path.Combine(dir, z.ToString(CultureInfo.InvariantCulture), x.ToString(CultureInfo.InvariantCulture), y + ".png");
-            if ((bmp = Load(p)) is not null) break;
+            string p = Path.Combine(dir, z.ToString(CultureInfo.InvariantCulture), x.ToString(CultureInfo.InvariantCulture), y.ToString(CultureInfo.InvariantCulture));
+            if ((bmp = Load(p + ".png") ?? Load(p + ".jpg") ?? Load(p + ".bin")) is not null) break;
         }
-        bmp ??= Load(Path.Combine(OwnCache, l.Id.ToString(CultureInfo.InvariantCulture), z.ToString(CultureInfo.InvariantCulture),
-                                  x.ToString(CultureInfo.InvariantCulture), y + ".png"));
+        string own = Path.Combine(OwnCache, l.Id.ToString(CultureInfo.InvariantCulture), z.ToString(CultureInfo.InvariantCulture),
+                                  x.ToString(CultureInfo.InvariantCulture), y.ToString(CultureInfo.InvariantCulture));
+        bmp ??= Load(own + ".png") ?? Load(own + ".jpg");
         if (bmp is null)
         {
-            if (fetch && !l.Painted && z >= l.MinZ && z <= l.MaxZ) Fetch(l, z, x, y);
+            if (fetch && z >= l.MinZ && z <= l.MaxZ) Fetch(l, z, x, y);
             return null;
         }
         lock (Lock)
@@ -218,14 +222,36 @@ internal static class AprsMap
                     .Replace("{x}", x.ToString(CultureInfo.InvariantCulture)).Replace("{y}", y.ToString(CultureInfo.InvariantCulture))
                     .Replace("{r}", "").Replace("{apiKey}", l.Key);
                 var bytes = await Http.GetByteArrayAsync(url);
+                string ext = ".png";
+                bool keep = true;
+                if (l.Painted)
+                {
+                    // The elevation: painted as APRSBox paints it, its relief shading from Esri (up to zoom 16).
+                    byte[]? shade = null;
+                    if (z <= ElevationShadeMaxZ)
+                        try { shade = await Http.GetByteArrayAsync(ElevationShadeUrl.Replace("{z}", z.ToString(CultureInfo.InvariantCulture))
+                                  .Replace("{x}", x.ToString(CultureInfo.InvariantCulture)).Replace("{y}", y.ToString(CultureInfo.InvariantCulture))); }
+                        catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { }
+                    bytes = PaintElevation(bytes, shade);
+                    ext = ".jpg";
+                    keep = shade is not null || z > ElevationShadeMaxZ;   // one without its shading is painted again next time
+                }
                 string dir = Path.Combine(OwnCache, l.Id.ToString(CultureInfo.InvariantCulture), z.ToString(CultureInfo.InvariantCulture), x.ToString(CultureInfo.InvariantCulture));
                 Directory.CreateDirectory(dir);
-                string tmp = Path.Combine(dir, y + ".tmp"), dst = Path.Combine(dir, y + ".png");
+                string tmp = Path.Combine(dir, y + ".tmp"), dst = Path.Combine(dir, y + ext);
                 await File.WriteAllBytesAsync(tmp, bytes);
                 File.Move(tmp, dst, true);
+                if (!keep)
+                {
+                    // Shown now, from memory, but not kept on disk.
+                    var b = Load(dst);
+                    try { File.Delete(dst); } catch (IOException) { }
+                    if (b is not null) lock (Lock) { _mem[key] = b; _lru.AddFirst(key); }
+                }
                 Interlocked.Increment(ref _version);
             }
-            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or UnauthorizedAccessException)
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException or UnauthorizedAccessException
+                                          or ArgumentException or ExternalException)
             {
                 lock (Lock) _failed[key] = Environment.TickCount64;
             }
@@ -235,6 +261,94 @@ internal static class AprsMap
                 lock (Lock) _pending.Remove(key);
             }
         });
+    }
+
+    // ---------------------------------------------------------------- the elevation layer (APRSBox's app\desktop\tiles.py)
+    // AWS Terrain Tiles carry the height in the colours (terrarium: R * 256 + G + B / 256 - 32768 m); APRSBox paints one
+    // fixed colour per height (ELEVATION_RAMP, linear between its points) multiplied by Esri's World Hillshade, JPEG 85.
+
+    private const int ElevationShadeMaxZ = 16;
+    private const string ElevationShadeUrl = "https://server.arcgisonline.com/ArcGIS/rest/services/Elevation/World_Hillshade/MapServer/tile/{z}/{y}/{x}";
+    private static readonly (int M, int R, int G, int B)[] ElevationRamp =
+    {
+        (100, 38, 115, 60), (200, 86, 156, 78), (250, 136, 186, 92), (300, 186, 208, 108), (400, 232, 224, 128),
+        (500, 228, 190, 108), (700, 204, 146, 86), (900, 170, 108, 66), (1100, 138, 92, 72), (1300, 160, 150, 150),
+        (1550, 240, 240, 240),
+    };
+    private static int[]? _elevationTable;
+
+    /// <summary>(R &lt;&lt; 8 | G) of a terrarium pixel -> RGB, as APRSBox's _elevation_colour_table (Python's round: to even).</summary>
+    private static int[] ElevationTable()
+    {
+        if (_elevationTable is { } t) return t;
+        var table = new int[65536];
+        for (int key = 0; key < 65536; key++)
+        {
+            double m = Math.Clamp(key - 32768, ElevationRamp[0].M, ElevationRamp[^1].M);
+            var c = ElevationRamp[^1];
+            int r = c.R, g = c.G, b = c.B;
+            for (int i = 0; i + 1 < ElevationRamp.Length; i++)
+            {
+                var (lo, hi) = (ElevationRamp[i], ElevationRamp[i + 1]);
+                if (lo.M <= m && m <= hi.M)
+                {
+                    double share = (m - lo.M) / (hi.M - lo.M);
+                    r = (int)Math.Round(lo.R + (hi.R - lo.R) * share);
+                    g = (int)Math.Round(lo.G + (hi.G - lo.G) * share);
+                    b = (int)Math.Round(lo.B + (hi.B - lo.B) * share);
+                    break;
+                }
+            }
+            table[key] = (r << 16) | (g << 8) | b;
+        }
+        return _elevationTable = table;
+    }
+
+    /// <summary>A terrarium tile painted with the height colours and the relief shading (multiplied), as JPEG 85.</summary>
+    private static byte[] PaintElevation(byte[] terrarium, byte[]? shade)
+    {
+        var table = ElevationTable();
+        int[] Pixels(byte[] data, out int w, out int h)
+        {
+            using var ms = new MemoryStream(data);
+            using var img = Image.FromStream(ms);
+            w = img.Width; h = img.Height;
+            using var bmp = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+            using (var g = Graphics.FromImage(bmp)) { g.InterpolationMode = InterpolationMode.NearestNeighbor; g.DrawImage(img, new Rectangle(0, 0, w, h)); }
+            var px = new int[w * h];
+            var d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+            try { for (int y = 0; y < h; y++) System.Runtime.InteropServices.Marshal.Copy(d.Scan0 + y * d.Stride, px, y * w, w); }
+            finally { bmp.UnlockBits(d); }
+            return px;
+        }
+        var src = Pixels(terrarium, out int tw, out int th);
+        var outPx = new int[tw * th];
+        for (int i = 0; i < src.Length; i++) outPx[i] = table[(src[i] >> 8) & 0xFFFF];
+        if (shade is not null)
+        {
+            try
+            {
+                var sh = Pixels(shade, out int sw, out int shh);
+                if (sw == tw && shh == th)
+                    for (int i = 0; i < outPx.Length; i++)
+                    {
+                        int a = outPx[i], s = sh[i];
+                        int r = ((a >> 16) & 255) * ((s >> 16) & 255) / 255, g = ((a >> 8) & 255) * ((s >> 8) & 255) / 255, b = (a & 255) * (s & 255) / 255;
+                        outPx[i] = (r << 16) | (g << 8) | b;
+                    }
+            }
+            catch (Exception e) when (e is ArgumentException or ExternalException) { }   // the colours without the shading
+        }
+        using var res = new Bitmap(tw, th, PixelFormat.Format32bppRgb);
+        var rd = res.LockBits(new Rectangle(0, 0, tw, th), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
+        try { for (int y = 0; y < th; y++) System.Runtime.InteropServices.Marshal.Copy(outPx, y * tw, rd.Scan0 + y * rd.Stride, tw); }
+        finally { res.UnlockBits(rd); }
+        using var outMs = new MemoryStream();
+        var codec = ImageCodecInfo.GetImageEncoders().First(e => e.FormatID == ImageFormat.Jpeg.Guid);
+        using var ep = new EncoderParameters(1);
+        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 85L);
+        res.Save(outMs, codec, ep);
+        return outMs.ToArray();
     }
 
     // ---------------------------------------------------------------- symbols

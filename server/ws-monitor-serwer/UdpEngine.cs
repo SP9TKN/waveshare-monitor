@@ -192,16 +192,20 @@ internal sealed class UdpEngine
     private readonly int[] _binFree = new int[TileCount], _binRects = new int[TileCount], _binHead = new int[TileCount], _pkBin = new int[TileCount];
 
     /// <summary>Packs one encoded frame into datagrams and queues them; <see cref="Pump"/> sends them.</summary>
-    public void Submit(ReadOnlySpan<byte> payload, IReadOnlyList<StripRef> strips, bool repaint)
+    public void Submit(ReadOnlySpan<byte> payload, IReadOnlyList<StripRef> strips, bool repaint, bool more = false)
     {
         lock (_lock)
         {
+            _more = more;
             int n = strips.Count;
             for (int i = 0; i < n; i++)
                 if (Proto.DgRectHeaderBytes + strips[i].Length > DgRoom)
                     throw new InvalidOperationException($"pasek {strips[i].Length} B nie miesci sie w datagramie (SplitLimit?)");
 
-            if (!Packing || n < 3 || n > TileCount)
+            // A whole picture (a new screen, a repaint) in screen order, top row first (13.12, user: "nadal z aprs inne ekrany
+            // ładują się jakimiś kwadratami", chose "1"): packed by size it came in squares scattered over the screen, plain
+            // over the APRS screen's bright map; in order it comes as a quick wipe from the top. A few datagrams more.
+            if (!Packing || repaint || n < 3 || n > TileCount)
             {
                 for (int i = 0; i < n; i++)
                 {
@@ -271,7 +275,7 @@ internal sealed class UdpEngine
             if (_filmQueue.Count >= FilmQueueMax + 32) { FilmRefused++; return false; }
             var buf = ArrayPool<byte>.Shared.Rent(Proto.DgMaxBytes);
             buf[0] = Proto.DgFilm;
-            buf[1] = (byte)((frameEnd ? Proto.DgFlagFrameEnd : 0) | (half ? Proto.DgFlagFilmHalf : 0));
+            buf[1] = (byte)((frameEnd ? Proto.DgFlagFrameEnd : 0) | (half ? Proto.DgFlagFilmHalf : 0) | _screenMark);
             BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(2, 2), _session);
             body.CopyTo(buf.AsSpan(8));
             _filmQueue.Enqueue((buf, 8 + body.Length, null));
@@ -298,6 +302,19 @@ internal sealed class UdpEngine
         }
     }
 
+    private bool _more;   // the frame being packed is not the whole picture (DgFlagMore on its last datagram; never set now)
+
+    private byte _screenMark;   // DgFlagScreen | screen << DgScreenShift on what is packed from now on (ScreenMark)
+
+    /// <summary>
+    /// The screen the pictures queued from now on were drawn for (13.12): carried in every DATA and FILM datagram's
+    /// flags, so the panel drops what was drawn for the screen it just left. Set by the frame loop before it submits.
+    /// </summary>
+    public int ScreenMark
+    {
+        set { lock (_lock) _screenMark = (byte)(Proto.DgFlagScreen | ((value & 7) << Proto.DgScreenShift)); }
+    }
+
     private void Begin()
     {
         _bBuf = ArrayPool<byte>.Shared.Rent(Proto.DgMaxBytes);
@@ -310,7 +327,7 @@ internal sealed class UdpEngine
     {
         if (_bBuf is null) return;
         _bBuf[0] = Proto.DgData;
-        _bBuf[1] = (byte)((repaint ? Proto.DgFlagRepaint : 0) | (frameEnd ? Proto.DgFlagFrameEnd : 0));
+        _bBuf[1] = (byte)((repaint ? Proto.DgFlagRepaint : 0) | (frameEnd ? Proto.DgFlagFrameEnd : 0) | (frameEnd && _more ? Proto.DgFlagMore : 0) | _screenMark);
         BinaryPrimitives.WriteUInt16LittleEndian(_bBuf.AsSpan(2, 2), _session);
         _bBuf[8] = (byte)_bRects;
         var tiles = ArrayPool<ulong>.Shared.Rent(TileWords);

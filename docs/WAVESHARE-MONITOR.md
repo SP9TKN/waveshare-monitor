@@ -471,7 +471,7 @@ Strona kart 2 m / 70 cm to panel podstawowy, lupa (solo 2 m / 70 cm) to rozszerz
 |---|---|
 | monitor, **APRS** (celownik GPS), skaner, pogoda, prąd, kamera, ustawienia | ekrany 0, 6, 1, 2, 3, 5, 4 (`OPT_SCREEN 16`; kolejność `BAR_LEFT_ORDER`, ikona APRS `BAR_APRS`) |
 | głośnik (MUTE ALL) | wyciszenie całego dźwięku: karta dźwiękowa PC, jak MUTE na stronie skanera (`OPT_MUTEALL 19`, serwer: `POST 127.0.0.1:7793/api/karta/0` lub `1`); czerwona i przekreślona, gdy wyciszone |
-| lupa | powiększenie 1:1 wokół kursora / cały ekran |
+| lupa | na lustrze powiększenie 1:1 wokół kursora / cały ekran; na ekranach panelu (od 13.12) obraz ×2, przesuwany palcem, ostro (rysowany od nowa w powiększeniu), wyłącza się przy zmianie ekranu |
 | księżyc | **tryb jasny/ciemny całego panelu** (`OPT_DARK 17`, od 28.11; pogoda ma swój) |
 | włącznik | wygaszenie ekranu; dotyk budzi. Wygaszony ekran (też samoczynnie, po czasie z ustawień) wstrzymuje serwer (`OPT_PAUSE`, od 7.12): nic nie jest przechwytywane ani wysyłane, po dotyku od razu cały obraz |
 
@@ -857,11 +857,11 @@ tylko do odczytu) i jego pliki (`AprsData.cs`, `AprsDb.cs`). Folder APRSBox: `ap
 
 | zakładka | co pokazuje |
 |---|---|
-| Mapa | warstwy włączone w APRSBox (kafelki najpierw z jego pamięci na dysku, potem z pamięci serwera `%LOCALAPPDATA%\ws-monitor-serwer\aprs-kafelki`, na końcu pobrane); + / −, ⌖ = widok domyślny jak w APRSBox (własna stacja, zoom 12), przełącznik warstw, filtr źródła (wszystko / 2 m / LoRa / APRS-IS); stuknięcie stacji otwiera kartę: którędy doszła, ścieżka, odległość i kierunek, ruch, pogoda, QSY, komentarz, status. Obok mapy: łącza Direwolf / LoRa / APRS-IS, lampki nasłuch / nadawanie, mały wodospad, echo ostatniego beaconu, liczniki, ostatnie pakiety i **Beacon teraz** |
-| Pakiety | ramki jak w oknie Direwolfa (RX, TX, powtórzone przez digi, LoRa, APRS-IS) z filtrem źródła; stuknięcie wiersza otwiera kartę stacji na mapie |
+| Mapa | warstwy włączone w APRSBox (kafelki najpierw z jego pamięci na dysku, potem z pamięci serwera `%LOCALAPPDATA%\ws-monitor-serwer\aprs-kafelki`, na końcu pobrane; warstwa wysokości malowana jak w APRSBox, gdy jej kafelka brak); zoom dwoma palcami, dwuklik = przybliżenie w tym miejscu, przytrzymanie = oddalenie (w podglądzie www myszą tak samo, dwa palce też); ⌖ = widok domyślny jak w APRSBox (własna stacja, zoom 11), przełącznik warstw, filtr źródła (wszystko / 2 m / LoRa / APRS-IS); stuknięcie stacji otwiera kartę: którędy doszła, ścieżka, odległość i kierunek, ruch, pogoda, QSY, komentarz, status. Obok mapy: łącza Direwolf / LoRa / APRS-IS, lampki nasłuch / nadawanie, mały wodospad, echo ostatniego beaconu, liczniki, ostatnie pakiety i **Beacon teraz** |
+| Pakiety | ramki jak w oknie Direwolfa (RX, TX, powtórzone przez digi, LoRa, APRS-IS) z filtrem źródła, przewijane w pionie i w poziomie; stuknięcie wiersza otwiera kartę stacji na mapie |
 | Widmo | duże lampki NASŁUCH / NADAWANIE i wodospad 0–3000 Hz z pasmem 1200/2200 Hz, jak w Audio PTT |
-| Wiadomości | rozmowy i wiadomości z APRSBox, tylko do czytania; nieprzeczytane liczone tak jak w APRSBox |
-| Raporty | dobowe i miesięczne raporty dziennika APRS (`data\dziennik`), ◀ ▶ między nimi |
+| Wiadomości | rozmowy i wiadomości z APRSBox, najnowsze na górze; nieprzeczytane liczone tak jak w APRSBox. Rozmowa otwarta na panelu lub w podglądzie www (0,4 s) jest przeczytana także w APRSBox: jego własne `mark_conversation_read` przez Pythona z `.venv` APRSBox (`aprs-beacon.py read`, `AprsBeacon.cs`); panel pokazuje to od razu, nie czekając na zapis |
+| Raporty | dobowe i miesięczne raporty dziennika APRS (`data\dziennik`), ◀ ▶ między nimi. Zakładka świeci na pomarańczowo, gdy jest nowy raport; przeczytanie gdziekolwiek (panel, www, APRSBox) ją gasi — `[journal] read_daily / read_monthly` w `config\desktop.ini` APRSBox, zapis przez jego QSettings (`aprs-beacon.py journal`); APRSBox odświeża swoją ikonę dziennika co 10 s |
 
 **Ślady i ścieżki RF** są przeniesione z mapy APRSBox (jej `map_service`, `map_page`, `rf_paths`) i biorą jej ustawienia
 z `config\desktop.ini` (sekcja `[map]`): ślady i ich okres („Historia ruchu”), godzinę obiektów (na mapie są stacje
@@ -869,14 +869,40 @@ słyszane w tym czasie), ścieżki RF, ich okno i RF / APRS-IS. Zmiana w APRSBox
 8000 ramek, najwyżej 60 miejsc na stację i interfejs, kolor stacji jak w APRSBox, kropka w każdym miejscu. Ikona stacji ze
 śladem stoi na najnowszym miejscu śladu; stacja niesłyszana od 30 min jest szara. Ścieżki: zielona — ostatni odcinek do
 własnej stacji, bursztynowa — odcinek do digi, turkusowa — stacja usłyszana przez iGate (APRS-IS); przerywana — przez digi
-o nieznanym położeniu. Stuknięta stacja ma swoją grubszą linię z cieniem. Sprawdzone na kopii bazy z kodem samego
-APRSBox: te same ślady, odcinki ścieżek i położenia stacji.
+o nieznanym położeniu; linie mają 90 % krycia. Stuknięta stacja ma swoją grubszą linię (bez cienia, to samo krycie).
+Sprawdzone na kopii bazy z kodem samego APRSBox: te same ślady, odcinki ścieżek i położenia stacji. Jasne warstwy
+(OpenStreetMap, OpenTopoMap, CARTO jasna) są przyciemnione o 15 %.
 
 **Dźwięk i PTT**: karta z `ADEVICE` w `direwolf.conf` (obok działającego `direwolf.exe`), 12 kHz, FFT i paleta jak w
 Audio PTT (`AprsAudio.cs`); stan nadawania to linia DTR portu z `PTT` w `direwolf.conf`, odczytana przez kopię uchwytu
 Direwolfa do tego portu — portu nie otwiera (`AprsPtt.cs`). Dźwięk, PTT i odczyt bazy działają tylko przy widocznym
 ekranie (i 5–10 s po nim). Poza nim serwer co 10 s sprawdza tylko nowe wiadomości do własnej stacji: taka wiadomość
 pokazuje na innych ekranach niebieski dymek (nadawca i treść) przez 30 s.
+
+**Wodospady APRS rysuje panel** (`OPT_WFCODES 7`, jak wodospady skanera: kody poziomu + tablica kolorów). Serwer
+wysyła wiersz co 51,25 ms (krok FFT 615 próbek przy 12 kHz = 19,5 wiersza/s, prosto z wątku przechwytywania dźwięku).
+Panel trzyma je w kolejce (16 wierszy) i zadanie `wfPresentTask` rysuje cały następny wodospad do bufora, którego
+nie widać, a przy co drugim odświeżeniu LCD (25,6 ms) przełącza na niego ekran: każdy wiersz stoi dokładnie dwa
+odświeżenia, bez rwania. Prostokąty wodospadów leżą na całych kafelkach 16 px (mały 592,80 208×48, duży 0,80 800×320).
+W podglądzie www wodospad rysuje przeglądarka (`GET /api/panel/wodospad?od=N`, kanwa nad obrazem, płynne przesuwanie).
+
+**Powrót na ekran APRS**: panel przy wyjściu zapamiętuje jego obraz (PSRAM, kopia po wysłaniu `OPT_SCREEN`, żeby
+nie opóźniać nowego ekranu) i przy powrocie od razu go pokazuje; serwer i tak przysyła cały obraz, więc to, co się
+zmieniło, dochodzi w ułamku sekundy. Do tego czasu panel wyrzuca pakiety poprzedniego ekranu (`g_skipOld`, aż do
+pakietu z `DG_FLAG_REPAINT`, najwyżej 0,5 s).
+
+**Pakiety obrazu niosą numer ekranu** (od 13.12): `DG_FLAG_SCREEN 0x80 | ekran << 4` w bajcie flag każdego DATA i FILM.
+Panel wyrzuca to, co było rysowane dla ekranu, którego już nie pokazuje (licznik `rxOtherScreen` w `/api/state`), a
+serwer nie wysyła klatki, jeśli ekran zmienił się w trakcie jej rysowania. Wcześniej obraz skanera potrafił przyjść jako
+„cały nowy obraz” i pół ekranu APRS było skanerem. Wodospady, linie widma i dymki idą TCP osobną kolejką: po zmianie
+ekranu serwer wyrzuca z niej zaległości i wysyła w niej znacznik `MSG_OPTACK OPT_SCREEN = ekran`; panel od przełączenia
+do znacznika (zwykle < 0,1 s, najwyżej 3 s) nie rysuje żadnych wodospadów (`g_wfWait`, `wfWaitMaxMs`). Cały obraz
+(nowy ekran, odświeżenie) idzie w kolejności ekranu, od góry — w kawałkach pakowanych według rozmiaru przychodził
+rozrzuconymi kwadratami.
+
+**Pomiar przełączeń**: log serwera ma przy każdej zmianie linię `[ekran] a->b: znacznik po … ms, rysowanie … ms,
+pierwsza klatka … ms, cały obraz … ms (n klatek, kB)`, a `/api/state` panelu pole `sw` — ostatnie 8 przełączeń:
+`[z, na, zapis obrazu APRS µs, przywrócenie µs, całe przełączenie µs, pierwszy pakiet nowego ekranu ms, odrzucone pakiety]`.
 
 **Beacon teraz**: pierwsze stuknięcie pyta (czerwony przycisk przez 5 s), drugie wkłada beacon do kolejki APRSBox
 (`enqueue_beacon_job` przez Pythona z `.venv` APRSBox, `AprsBeacon.cs`); potem 10 s przerwy. Serwer niczego nie nadaje sam.

@@ -42,7 +42,11 @@ DEVICES = os.path.join(HERE, "urzadzenia.json")
 # Devices deleted on the panel (12.12, 'usun <id>'): id -> name, MAC, when, and their energy and 24 h as they were
 # (to bring one back: its entry out of this file, its data back into the two files). Never read again from the list.
 DELETED = os.path.join(DATA, "usuniete.json")
+# The dehumidifiers' thing models (12.12): read from the cloud the first time only, then from here (to read
+# them again: this file away).
+MODELS = os.path.join(DATA, "tuya-modele.json")
 LOCK_PORT = 7801
+IOT_NET = "192.168.0"   # the /24 the plugs are on (the network sweep), not this PC's own - set it to your plugs' network
 LAN_S, CLOUD_S, ONLINE_S, RESCAN_S = 5, 180, 900, 1800
 CONFIRM_S = 4   # a device set through the cloud is read again this much later
 CAM_LAN_RETRY = 10   # s: while the camera's LAN is down, it is tried again this often (cloud meanwhile)
@@ -58,8 +62,14 @@ REFRESH_S = 30
 
 os.makedirs(DATA, exist_ok=True)
 
+_log_lock = threading.Lock()   # threads log side by side: two lines at once overwrote each other (12.12)
+
 def log(msg):
     line = f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n"
+    with _log_lock:
+        _log_line(line)
+
+def _log_line(line):
     try:
         if os.path.exists(LOG) and os.path.getsize(LOG) > 1_000_000:
             os.replace(LOG, LOG + ".1")
@@ -77,6 +87,12 @@ def config():
                 k, v = line.split("=", 1)
                 cfg[k.strip()] = v.strip()
     return cfg
+
+def knock_pause(p):
+    """How long a device that stopped answering waits for the next quick check of its port: a plug
+    one round (12.12, user: on the LAN again as soon as it is back, not through the cloud), a
+    dehumidifier 30 s as before; longer each time it dropped out there again, at most 30 min."""
+    return min(1800, (30 if p.dehum else LAN_S) * 2 ** max(0, p.lan_down_n - 1))
 
 def answers(ip):
     """Port 6668 takes a connection and keeps it. The dehumidifiers (4.12) take it and reset it at
@@ -147,6 +163,7 @@ class Plug:
         self.lan_down_n = 0             # how many times in a row it did so there (longer waits)
         self.knock_at = 0.0             # next quick check of its port while it waits
         self.busy = False               # a LAN read of it is under way (reads run side by side)
+        self.knocking = False           # a quick check of its port is under way (in the background)
         self.online = None
         self.on = None
         self.w = self.a = self.v = None
@@ -154,6 +171,12 @@ class Plug:
         self.at = 0.0                   # when the readings were taken (unix s)
         self.src = ""
         self.last_w, self.last_t = None, None   # for the energy integral
+
+    def keeps_connection(self):
+        """One open connection kept instead of a new one each round: the older plugs (protocol 3.3,
+        27.11) and the dehumidifiers (12.12: after days of a new connection every 5 s they reset every
+        one at once, to anybody, while still announcing themselves) stop answering otherwise."""
+        return str(self.ver).startswith("3.3") or self.dehum
 
     def value(self, dps, code):
         """A data point by its code (cloud) or by its id (LAN), None when not there."""
@@ -333,8 +356,8 @@ class Poller:
                 p.lan.set_socketRetryLimit(1)
                 # The older plugs (protocol 3.3, two of them here) stopped answering
                 # after about an hour of a new connection every few seconds (27.11, twice): they keep
-                # one open connection instead.
-                if str(p.ver).startswith("3.3"):
+                # one open connection instead - the dehumidifiers too (Plug.keeps_connection).
+                if p.keeps_connection():
                     p.lan.set_socketPersistent(True)
             st = p.lan.status()
             if isinstance(st, dict) and isinstance(st.get("dps"), dict):
@@ -383,6 +406,19 @@ class Poller:
             self.next_cloud = self.next_online = 0.0
         return False
 
+    def knock_bg(self, p, ip):
+        """A quick check of a dropped plug's port at its last address (see run), in the background."""
+        try:
+            if answers(ip):
+                with p.lock:
+                    back = not p.ip
+                    if back:
+                        p.ip, p.lan, p.lan_fail = ip, None, 0
+                if back:
+                    log(f"znowu w sieci: {p.name} {ip} (odpowiada pod dawnym adresem)")
+        finally:
+            p.knocking = False
+
     def read_lan_bg(self, p):
         try:
             self.read_lan(p)
@@ -427,10 +463,17 @@ class Poller:
                         # a quick knock on its port, at most every 15 s.
                         wait = min(3600, 300 * 2 ** max(0, p.lan_down_n - 1))
                         if not p.ip and p.lan_down_ip == ip and time.time() - p.lan_down_at < wait:
-                            if time.time() < p.knock_at:
+                            if time.time() < p.knock_at or p.knocking:
                                 continue
-                            p.knock_at = time.time() + 15
-                            if not answers(ip):
+                            # The same pace as the checks in run (12.12: 15 s here held a plug back in
+                            # the cloud after it was on the network again).
+                            p.knock_at = time.time() + (15 if p.dehum else knock_pause(p))
+                            p.knocking = True
+                            try:
+                                ok = answers(ip)
+                            finally:
+                                p.knocking = False
+                            if not ok:
                                 continue
                         with p.lock:
                             try:
@@ -544,18 +587,16 @@ class Poller:
                     p.online = bool(x.get("is_online", x.get("online", False)))
 
     def rescan(self):
-        """Port 6668 on the /24 of this PC, then the missing plugs' keys tried on what answers."""
+        """Port 6668 on the plugs' /24 (IOT_NET), then the missing plugs' keys tried on what answers."""
         missing = [p for p in self.plugs if not p.ip]
         if not missing:
             return
         known = {p.ip for p in self.plugs if p.ip} | self.other_ips
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("192.168.0.1", 9))
-            base = ".".join(s.getsockname()[0].split(".")[:3])
-            s.close()
-        except OSError:
-            return
+        # The plugs' network, not this PC's own: the PC may sit on another subnet behind a router,
+        # with no plugs on its own /24 (12.12: the newer plugs, which do not announce themselves, were
+        # never found and were read only through the cloud). The known addresses are not knocked on:
+        # the older plugs keep one connection open to us.
+        base = IOT_NET
         found = []
         lock = threading.Lock()
         def probe(ip):
@@ -566,7 +607,8 @@ class Poller:
                     found.append(ip)
             except OSError:
                 pass
-        ts = [threading.Thread(target=probe, args=(f"{base}.{i}",), daemon=True) for i in range(1, 255)]
+        ts = [threading.Thread(target=probe, args=(f"{base}.{i}",), daemon=True) for i in range(1, 255)
+              if f"{base}.{i}" not in known]
         for t in ts: t.start()
         for t in ts: t.join(3)
         for ip in found:
@@ -618,7 +660,7 @@ class Poller:
                         p.lan = tinytuya.Device(p.id, p.ip, p.key, version=float(p.ver or 3.3), dev_type=p.dev_type)
                         p.lan.set_socketTimeout(3)
                         p.lan.set_socketRetryLimit(1)
-                        if str(p.ver).startswith("3.3"):
+                        if p.keeps_connection():
                             p.lan.set_socketPersistent(True)
                     r = p.lan.set_value(int(dp), bool(on))
                 if not (isinstance(r, dict) and r.get("Error")):
@@ -663,12 +705,25 @@ class Poller:
         if p.model:
             return
         try:
-            r = self.cloud_call(self.cloud.cloudrequest, f"/v2.0/cloud/thing/{p.id}/model")
-            model = (r.get("result") or {}).get("model") if isinstance(r, dict) else None
-            model = json.loads(model) if isinstance(model, str) else (model or {})
-        except Exception as e:
-            log(f"{p.name}: model z chmury: {e}")
-            return
+            with open(MODELS, encoding="utf-8") as f:
+                cache = json.load(f)
+        except (OSError, ValueError):
+            cache = {}
+        model, r = cache.get(p.id), None
+        if not model:
+            try:
+                r = self.cloud_call(self.cloud.cloudrequest, f"/v2.0/cloud/thing/{p.id}/model")
+                model = (r.get("result") or {}).get("model") if isinstance(r, dict) else None
+                model = json.loads(model) if isinstance(model, str) else (model or {})
+            except Exception as e:
+                log(f"{p.name}: model z chmury: {e}")
+                return
+            if model.get("services"):
+                cache[p.id] = model
+                try:
+                    save_json(MODELS, cache)
+                except OSError:
+                    pass
         kinds = {"bool": "Boolean", "enum": "Enum", "value": "Integer", "bitmap": "Bitmap"}
         n = 0
         for svc in model.get("services", []):
@@ -721,6 +776,8 @@ class Poller:
                         p.lan = tinytuya.Device(p.id, p.ip, p.key, version=float(p.ver or 3.3), dev_type=p.dev_type)
                         p.lan.set_socketTimeout(3)
                         p.lan.set_socketRetryLimit(1)
+                        if p.keeps_connection():
+                            p.lan.set_socketPersistent(True)
                     r = p.lan.set_value(int(dp), v)
                 if not (isinstance(r, dict) and r.get("Error")):
                     p.dps[dp] = v
@@ -1047,7 +1104,10 @@ class Poller:
                 if not (p and p.dehum):
                     answer = "nie ma takiego urzadzenia"
                 elif on[0] == "odswiez":
-                    answer = "ok" if time.time() - p.refresh_at < REFRESH_S or self.shadow_read(p) else "blad"
+                    # On the LAN it is read whole every round (the mode too, by its thing model): the
+                    # cloud only when it is not (12.12, user).
+                    fresh = p.ip and p.model and p.src == "lan" and time.time() - p.at < 3 * LAN_S
+                    answer = "ok" if fresh or time.time() - p.refresh_at < REFRESH_S or self.shadow_read(p) else "blad"
                 else:
                     answer = self.set_code(p, on[1], on[2])
                 self.write_state()
@@ -1101,11 +1161,15 @@ class Poller:
         threading.Thread(target=self.listen, args=(sock,), daemon=True).start()
         threading.Thread(target=self.cam_worker, args=(sock,), daemon=True).start()
         threading.Thread(target=self.announce, daemon=True).start()
-        # The dehumidifiers whole once (their mode is not in the batch status; then only on their card).
+        # The dehumidifiers: their thing model first (the mode and the timer past 3 h are only there; the
+        # LAN status carries them by number), then whole through the cloud only when not on the LAN (their
+        # mode is not in the batch status) - 12.12, user: the cloud only as a fallback.
         for p in self.plugs:
             if p.dehum:
                 try:
-                    self.shadow_read(p)
+                    self.load_model(p)
+                    if not p.ip:
+                        self.shadow_read(p)
                 except Exception:
                     log("odczyt osuszacza: " + traceback.format_exc().replace(chr(10), " | "))
         while True:
@@ -1125,17 +1189,17 @@ class Poller:
                     t.join(max(0.1, t0 + LAN_S - 0.5 - time.time()))
                 # A plug that stopped answering is tried again at its last address: the newer plugs
                 # (protocol 3.5) do not announce themselves, so without this they came back only with
-                # the network sweep, up to 30 minutes later (28.11, user). Every 30 s, longer when it
-                # keeps dropping out there.
+                # the network sweep, up to 30 minutes later (28.11, user). A plug every round, so it is
+                # read on the LAN again as soon as it answers, not through the cloud for up to 30 s more
+                # (12.12, user: the printer's plug behind the UPS comes back each time the UPS wakes);
+                # see knock_pause. In the background: a plug that is off holds its check up to a
+                # second, the other plugs' readings must not wait for it.
                 for p in self.plugs:
-                    if p.ip or not p.lan_down_ip or t0 < p.knock_at:
+                    if p.ip or p.knocking or not p.lan_down_ip or t0 < p.knock_at:
                         continue
-                    p.knock_at = t0 + min(1800, 30 * 2 ** max(0, p.lan_down_n - 1))
-                    if not answers(p.lan_down_ip):
-                        continue
-                    with p.lock:
-                        p.ip, p.lan, p.lan_fail = p.lan_down_ip, None, 0
-                    log(f"znowu w sieci: {p.name} {p.ip} (odpowiada pod dawnym adresem)")
+                    p.knock_at = t0 + knock_pause(p)
+                    p.knocking = True
+                    threading.Thread(target=self.knock_bg, args=(p, p.lan_down_ip), daemon=True).start()
                 if self.devices_dirty:
                     self.devices_dirty = False
                     self.save_devices()

@@ -11,19 +11,41 @@ namespace CydMonitor;
 /// </summary>
 internal static class AprsBeacon
 {
-    // The helper, written beside the server's data when first needed. Argument: APRSBox's folder.
+    // The helper, written beside the server's data when first needed. Arguments: APRSBox's folder, then what to do.
+    // 13.12 also what is read on the panel (user: read here or anywhere - read everywhere): a conversation (APRSBox's
+    // mark_conversation_read, as its messages page when one is opened) and the journal's newest reports (its desktop.ini
+    // [journal], as its journal window when opened; through Qt's QSettings - it locks the file as APRSBox's own does).
     private const string Helper = """
-        # Beacon now from the WS panel: APRSBox's own call, as its "Send beacon" button. Prints one JSON line.
+        # APRSBox's own calls from the WS panel. Prints one JSON line.
+        #   beacon                         - as its "Send beacon" button
+        #   read <conversation id>         - a conversation read on the panel
+        #   journal <ini> <daily> <month>  - the journal's newest reports read on the panel
         import json, os, sys
         folder = sys.argv[1]
+        action = sys.argv[2] if len(sys.argv) > 2 else "beacon"
         os.chdir(folder)
         sys.path.insert(0, folder)
         try:
-            from app.desktop.bootstrap import configure_environment
-            configure_environment()
-            from app.services.content import get_station_settings
-            from app.services.outbound import enqueue_beacon_job
-            ok, message = enqueue_beacon_job(get_station_settings())
+            if action == "journal":
+                from PySide6.QtCore import QSettings
+                settings = QSettings(sys.argv[3], QSettings.Format.IniFormat)
+                if sys.argv[4]:
+                    settings.setValue("journal/read_daily", sys.argv[4])
+                if sys.argv[5]:
+                    settings.setValue("journal/read_monthly", sys.argv[5])
+                settings.sync()
+                ok, message = settings.status() == QSettings.Status.NoError, ""
+            else:
+                from app.desktop.bootstrap import configure_environment
+                configure_environment()
+                if action == "read":
+                    from app.services.messages import mark_conversation_read
+                    mark_conversation_read(int(sys.argv[3]))
+                    ok, message = True, ""
+                else:
+                    from app.services.content import get_station_settings
+                    from app.services.outbound import enqueue_beacon_job
+                    ok, message = enqueue_beacon_job(get_station_settings())
             print(json.dumps({"ok": bool(ok), "message": str(message or "")}))
         except Exception as exc:
             print(json.dumps({"ok": False, "message": str(exc)}))
@@ -43,7 +65,7 @@ internal static class AprsBeacon
         {
             bool ok = false;
             string text;
-            try { (ok, text) = Run(); }
+            try { (ok, text) = Run("beacon"); text = ok ? "beacon w kolejce APRSBox" : "beacon: " + text; }
             catch (Exception e) { text = "beacon: " + e.Message; }
             finally
             {
@@ -55,7 +77,36 @@ internal static class AprsBeacon
         });
     }
 
-    private static (bool Ok, string Text) Run()
+    /// <summary>The offline check (--aprstest) draws the screens: nothing is written to APRSBox then.</summary>
+    public static bool Offline;
+    private static readonly HashSet<string> Busy = new();
+
+    /// <summary>A conversation read on the panel: read in APRSBox too (in the background, once at a time).</summary>
+    public static void MarkRead(long conversationId) =>
+        Background("przeczytana rozmowa " + conversationId, "read", conversationId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+    /// <summary>The journal's newest reports read on the panel: read in APRSBox too.</summary>
+    public static void JournalRead(string ini, string daily, string monthly) =>
+        Background("dziennik przeczytany", "journal", ini, daily, monthly);
+
+    private static void Background(string what, params string[] args)
+    {
+        if (Offline) return;
+        lock (Busy) if (!Busy.Add(what)) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var (ok, text) = Run(args);
+                Console.WriteLine($"[aprs] {what}: {(ok ? "zapisane w APRSBox" : "nie wyszlo - " + text)}");
+                if (ok) AprsData.ReadSoon();   // its data again at once (the panel already shows it read)
+            }
+            catch (Exception e) { Console.WriteLine($"[aprs] {what}: {e.Message}"); }
+            finally { lock (Busy) Busy.Remove(what); }
+        });
+    }
+
+    private static (bool Ok, string Text) Run(params string[] args)
     {
         if (AprsData.Folder is not { } folder) return (false, "brak aprsbox_folder w tuya.txt");
         string py = Path.Combine(folder, ".venv", "Scripts", "python.exe");
@@ -72,6 +123,7 @@ internal static class AprsBeacon
         psi.ArgumentList.Add("-I");
         psi.ArgumentList.Add(script);
         psi.ArgumentList.Add(folder);
+        foreach (var a in args) psi.ArgumentList.Add(a);
         psi.Environment["PYTHONIOENCODING"] = "utf-8";
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("Python się nie uruchomił");
         var outTask = p.StandardOutput.ReadToEndAsync();
@@ -83,12 +135,12 @@ internal static class AprsBeacon
             using var d = JsonDocument.Parse(line);
             bool ok = d.RootElement.GetProperty("ok").GetBoolean();
             string msg = d.RootElement.GetProperty("message").GetString() ?? "";
-            return (ok, ok ? "beacon w kolejce APRSBox" : "beacon: " + msg);
+            return (ok, msg);
         }
         catch (JsonException)
         {
             string err = errTask.Result.Trim();
-            return (false, "beacon: " + (err.Length > 0 ? err.Split('\n').Last().Trim() : "brak odpowiedzi"));
+            return (false, err.Length > 0 ? err.Split('\n').Last().Trim() : "brak odpowiedzi");
         }
     }
 }

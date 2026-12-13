@@ -37,7 +37,7 @@ screenshot (<code>/api/screen.bmp</code>).</sub></p>
 | **Mirror** | the Windows desktop on the panel over Wi-Fi: 1920×1080 averaged down to 800×448 on the GPU; two-finger zoom reads the full-resolution desktop, so text gets sharper, not blurrier; a 1:1 magnifier around the cursor |
 | **Real touch** | one finger is a Windows touch (tap = click, hold = right click, drag); or **touchpad mode**, like a laptop's |
 | **FILM mode** | finds a window with a video by itself and sends it as JPEG bands that the panel decodes on both cores: ~30 fps on half the screen, no tearing (three frame buffers) |
-| **APRS** | a simplified view of the [APRSBox](https://github.com/SP9TKN/APRSBox) station on the same PC: the map with APRSBox's layers and station cards (path, distance, motion, weather), tracks and RF paths drawn exactly as APRSBox's map draws them and with its settings; Direwolf's packets; the audio waterfall with listening / transmitting lamps as in Audio PTT; messages and the APRS journal's daily and monthly reports to read; a beacon on demand through APRSBox's own queue (two taps); a bubble on every screen when a message to the own station comes in. The server only reads APRSBox's database |
+| **APRS** | a simplified view of the [APRSBox](https://github.com/SP9TKN/APRSBox) station on the same PC: the map with APRSBox's layers and station cards (path, distance, motion, weather), tracks and RF paths drawn exactly as APRSBox's map draws them and with its settings; Direwolf's packets; the audio waterfall with listening / transmitting lamps as in Audio PTT; messages and the APRS journal's daily and monthly reports to read; a beacon on demand through APRSBox's own queue (two taps); a bubble on every screen when a message to the own station comes in. The map zooms with two fingers, a double tap zooms in and a long touch zooms out (the same with the mouse in the browser view); the audio waterfall is drawn by the panel itself, smoothly; messages and reports read on the panel are marked read in APRSBox too, and the Reports tab lights orange while a new report waits. Coming back to the screen shows its last picture at once. The server only reads APRSBox's database (and marks messages and reports read through APRSBox's own code) |
 | **Scanner** | SDR Oxide: both radios with spectrum and waterfall in SDR Oxide's own palette, START / STOP / NEXT / MUTE by SDR Oxide's real scanner state, the digital-voice line (DMR talk group, D-Star) from SDR Oxide's decoder; a double tap opens the **lupa** — one radio over the whole screen (waterfall, spectrum or both), a levels bar, a BW slider, CENTER and the frequency set by finger; the I/Q buffer with a coloured timeline and the list of transmissions; a bubble with the channel on every transmission, on every screen but settings |
 | **Power** | Tuya smart plugs read on the home network every 5 s (the Tuya cloud only as a fallback): W, A, V, kWh and cost today and this month, 24 h and 30-day charts, switching on and off |
 | **UPS** | an APC Smart-UPS read through a NUT server on the router: runtime, battery, load, mains and output, charts of the session, 24 h, 7 and 30 days, a battery assessment, tests, commands and settings; it sleeps at 0 W when its Tuya plug is switched off and wakes with it |
@@ -51,7 +51,8 @@ screenshot (<code>/api/screen.bmp</code>).</sub></p>
 ## Screens
 
 The icons in the top bar switch the screens: mirror, APRS, scanner, weather, power, camera and settings; then mute all,
-magnifier, light / dark theme and screen off.
+magnifier, light / dark theme and screen off. The magnifier works on every screen: on the panel's own screens it doubles
+the picture and a finger moves it around.
 
 <p align="center"><img src="docs/images/lupa.png" width="80%" alt="The lupa: the 70 cm radio over the whole screen, spectrum above the waterfall, the levels bar on the right"></p>
 <p align="center"><sub><b>The lupa</b> — one radio over the whole screen, here 70 cm receiving on 438.3625 MHz. The strip:
@@ -81,7 +82,7 @@ plug's: the readings on the left, tabs on the right. The same two control panels
 
 | | |
 |---|---|
-| <img src="docs/images/ups-card-charts.png" width="400" alt="UPS card, charts"><br>**UPS — charts**: mains voltage, the printer's power next to the power taken from the plug (the difference is the UPS's own loss), battery charge, voltage and temperature, for the session, 24 h, 7 or 30 days | <img src="docs/images/ups-card-history.png" width="400" alt="UPS card, history"><br>**UPS — history**: the print sessions, what the UPS itself used, the battery's assessment (from its tests and runtime over time) and the events |
+| <img src="docs/images/ups-card-charts.png" width="400" alt="UPS card, charts"><br>**UPS — charts**: mains voltage, the printer's power next to the power taken from the plug (the difference is the UPS's own loss), battery charge (worked out from the battery's voltage), voltage and temperature, for the session, 24 h, 7 or 30 days | <img src="docs/images/ups-card-history.png" width="400" alt="UPS card, history"><br>**UPS — history**: the print sessions, what the UPS itself used, the battery's assessment (from its tests and runtime over time) and the events |
 | <img src="docs/images/ups-card-commands.png" width="400" alt="UPS card, commands"><br>**UPS — commands**: battery tests, the LED and beeper test, the printer's power (the UPS's output) on, off or restarted, sleep now; the risky ones need a second tap | <img src="docs/images/printer-card.png" width="400" alt="Printer card, the print"><br>**Printer — the print**: progress, time left and the end, the temperatures, the power; pause and cancel |
 | <img src="docs/images/printer-card-charts.png" width="400" alt="Printer card, charts"><br>**Printer — charts**: nozzle and bed (dashed: the set temperature) and the plug's power, for the session, the print or 24 h | <img src="docs/images/web-panel-mirror.png" width="400" alt="The panel in a browser"><br>**The panel in a browser** (`/ekran`): the panel's bar and picture; a click is a tap on the panel |
 
@@ -310,7 +311,9 @@ into `tuya.txt` as `aprsbox_folder`. The server only reads: APRSBox's database (
 APRS symbols, its `config\desktop.ini` (the map's track and RF-path settings) and the APRS journal's reports. The audio
 comes from the sound card named in Direwolf's `direwolf.conf` (`ADEVICE`); the transmit lamp reads the DTR line through
 Direwolf's own handle to its PTT port, without opening the port. Nothing is transmitted but a beacon, and that only
-through APRSBox's own queue after two taps on the panel.
+through APRSBox's own queue after two taps on the panel. The only things written to APRSBox are "read" marks: a
+conversation opened on the panel (APRSBox's own `mark_conversation_read`) and a report read (`[journal]` in its
+`config\desktop.ini`), both through the Python of APRSBox's `.venv`.
 
 ## Settings
 

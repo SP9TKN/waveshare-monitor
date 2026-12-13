@@ -8,16 +8,22 @@ namespace CydMonitor;
 /// <summary>
 /// The APRS screen's spectrum (13.12.2026): the radio's audio as Direwolf hears it - the same input (direwolf.conf
 /// ADEVICE, e.g. "290R2"), read alongside it through waveIn (MME shares the device), 12 kHz mono - into a waterfall
-/// as the station's Audio PTT draws it: Hann FFT 2048 (about 5.9 Hz a bin), 16 lines a second, UZ7HO's scale
+/// as the station's Audio PTT draws it: Hann FFT 2048 (about 5.9 Hz a bin), 19.5 lines a second, UZ7HO's scale
 /// (22*log2) and "raduga" palette, 0-3000 Hz, the AFSK tones 1200 / 2200 Hz marked. Only while the APRS screen is
 /// shown: with it away for 10 s the device is closed again.
 /// Two pictures, drawn as the lines come: the Widmo tab's (big) and the map column's (mini); newest line on top.
 /// </summary>
 internal static class AprsAudio
 {
-    public const int MaxHz = 3000, LinesPerSecond = 16;
+    public const int MaxHz = 3000;
+    // A line every 615 samples (51.25 ms, 19.5 a second): exactly two of the panel's refreshes (820 x 500 pixel clocks
+    // at 16 MHz = 25.625 ms), so the panel, which shows them at its refreshes, keeps each one on show for two (13.12;
+    // at 16 a second some stayed for two, some for three - the waterfall moved unevenly).
+    public const int Rate = 12000, Hop = 615;
     private const double GainDb = 2;   // Audio PTT's setting on this station
-    public const int BigW = 800, BigH = 330, MiniW = 196, MiniH = 54;
+    // On whole 16 px tiles (13.12): the panel keeps the tiles inside a waterfall it draws itself, a tile judged by its
+    // middle - one only partly inside left the strip beside the waterfall unpainted (the tones' mark over a bubble).
+    public const int BigW = 800, BigH = 320, MiniW = 208, MiniH = 48;
 
     private static readonly object Lock = new();
     private static readonly int[] Palette = Raduga();
@@ -120,7 +126,7 @@ internal static class AprsAudio
 
     private static void Capture(int id)
     {
-        const int Rate = 12000, BufSamples = 750, Buffers = 8;   // 62.5 ms a buffer
+        const int BufSamples = Hop, Buffers = 10;   // a line a buffer (51.25 ms)
         using var done = new AutoResetEvent(false);
         var fmt = new Wave.WAVEFORMATEX { wFormatTag = 1, nChannels = 1, nSamplesPerSec = Rate, wBitsPerSample = 16, nBlockAlign = 2, nAvgBytesPerSec = Rate * 2 };
         int res = Wave.waveInOpen(out IntPtr hwi, id, ref fmt, done.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, Wave.CALLBACK_EVENT);
@@ -180,19 +186,84 @@ internal static class AprsAudio
         }
     }
 
-    /// <summary>A line of the spectrum (palette indices, one a bin from 0 Hz): into both pictures.</summary>
+    // ---- the waterfalls as codes (the palette's index, 0-255) for a panel that draws them itself (13.12, user: "wodospad
+    // audio przycina, mógłby chodzić płynnie"): a picture of the whole waterfall over Wi-Fi 8 times a second was more than
+    // the link carries; the panel scrolls it and gets one row of codes a line (DeviceSession.SendAprsWaterfall). The last
+    // BigH / MiniH rows of each kept, a ring: row n (counted from 1) at n % height. ----
+    private static readonly byte[] _codesBig = new byte[BigW * BigH], _codesMini = new byte[MiniW * MiniH];
+    private static long _rows;
+
+    /// <summary>Rows made so far.</summary>
+    public static long RowCount { get { lock (Lock) return _rows; } }
+
+    /// <summary>Called on the capture thread after every row (DeviceSession: the row to the panel at once, not at its next frame).</summary>
+    public static volatile Action? LineHook;
+
+    /// <summary>The palette, code -> RGB.</summary>
+    public static int Rgb(int code) => Palette[code & 255];
+
+    /// <summary>Row n of a waterfall as codes (a copy); null when it is not kept (any more).</summary>
+    public static byte[]? Row(bool big, long n)
+    {
+        lock (Lock)
+        {
+            int w = big ? BigW : MiniW, h = big ? BigH : MiniH;
+            if (n < 1 || n > _rows || n <= _rows - h) return null;
+            var r = new byte[w];
+            Buffer.BlockCopy(big ? _codesBig : _codesMini, (int)(n % h) * w, r, 0, w);
+            return r;
+        }
+    }
+
+    /// <summary>A whole waterfall as codes, the newest row on top (h rows of w; none yet: 0 = black), and the rows made by then.</summary>
+    public static byte[] Image(bool big, out long upTo)
+    {
+        lock (Lock)
+        {
+            int w = big ? BigW : MiniW, h = big ? BigH : MiniH;
+            var src = big ? _codesBig : _codesMini;
+            var img = new byte[w * h];
+            for (int r = 0; r < h && _rows - r >= 1; r++)
+                Buffer.BlockCopy(src, (int)((_rows - r) % h) * w, img, r * w, w);
+            upTo = _rows;
+            return img;
+        }
+    }
+
+    /// <summary>A line of the spectrum (palette indices, one a bin from 0 Hz): into both pictures and both code rings.</summary>
     private static void AddLine(byte[] line, double binHz)
     {
+        var big = Codes(line, binHz, BigW);
+        var mini = Codes(line, binHz, MiniW);
         lock (Lock)
         {
             _big ??= NewPicture(BigW, BigH);
             _mini ??= NewPicture(MiniW, MiniH);
             _bigHead = (_bigHead - 1 + BigH) % BigH;
             _miniHead = (_miniHead - 1 + MiniH) % MiniH;
-            WriteRow(_big, _bigHead, line, binHz);
-            WriteRow(_mini, _miniHead, line, binHz);
+            WriteRow(_big, _bigHead, big);
+            WriteRow(_mini, _miniHead, mini);
+            _rows++;
+            Buffer.BlockCopy(big, 0, _codesBig, (int)(_rows % BigH) * BigW, BigW);
+            Buffer.BlockCopy(mini, 0, _codesMini, (int)(_rows % MiniH) * MiniW, MiniW);
         }
         Interlocked.Increment(ref _lines);
+        LineHook?.Invoke();
+    }
+
+    /// <summary>A line w pixels wide: under each pixel the brightest bin (more bins than pixels on the small one).</summary>
+    private static byte[] Codes(byte[] line, double binHz, int w)
+    {
+        var codes = new byte[w];
+        double hzPerPx = (double)MaxHz / w;
+        for (int x = 0; x < w; x++)
+        {
+            int b0 = (int)(x * hzPerPx / binHz), b1 = Math.Max(b0, (int)((x + 1) * hzPerPx / binHz) - 1);
+            int v = 0;
+            for (int b = b0; b <= b1 && b < line.Length; b++) v = Math.Max(v, line[b]);
+            codes[x] = (byte)v;
+        }
+        return codes;
     }
 
     private static Bitmap NewPicture(int w, int h)
@@ -203,19 +274,11 @@ internal static class AprsAudio
         return b;
     }
 
-    private static void WriteRow(Bitmap bmp, int row, byte[] line, double binHz)
+    private static void WriteRow(Bitmap bmp, int row, byte[] codes)
     {
         int w = bmp.Width;
         var px = new int[w];
-        double hzPerPx = (double)MaxHz / w;
-        for (int x = 0; x < w; x++)
-        {
-            // The brightest bin under the pixel (more bins than pixels on the mini picture).
-            int b0 = (int)(x * hzPerPx / binHz), b1 = Math.Max(b0, (int)((x + 1) * hzPerPx / binHz) - 1);
-            int v = 0;
-            for (int b = b0; b <= b1 && b < line.Length; b++) v = Math.Max(v, line[b]);
-            px[x] = Palette[v] | unchecked((int)0xFF000000);
-        }
+        for (int x = 0; x < w; x++) px[x] = Palette[codes[x]] | unchecked((int)0xFF000000);
         var d = bmp.LockBits(new Rectangle(0, row, w, 1), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
         try { Marshal.Copy(px, 0, d.Scan0, w); }
         finally { bmp.UnlockBits(d); }
@@ -271,7 +334,7 @@ internal static class AprsAudio
             double sum = 0;
             for (int i = 0; i < n; i++) { _win[i] = (float)(0.5 - 0.5 * Math.Cos(2 * Math.PI * i / (n - 1))); sum += _win[i]; }
             _ring = new float[n]; _re = new float[n]; _im = new float[n];
-            _hop = Math.Max(1, rate / LinesPerSecond);
+            _hop = Hop;
             _scale = 3.78e-4 / (sum / 2) * Math.Pow(10, GainDb / 20.0);
         }
 

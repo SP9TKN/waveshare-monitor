@@ -22,6 +22,31 @@ internal sealed class PanelScreens
 
     public PanelScreens(Options opt) => _opt = opt;
 
+    // ---- the lupa on the panel's own screens (13.12, user: "lupa niech działa na wszystkich ekranach panelu", "przesuwanie
+    // paluchem pod lupą"): the picture twice as big, pixels doubled (sharp), a quarter of it - from (LupaX, LupaY) - over
+    // the whole screen; a finger moves the view, a tap works the place under it (DeviceSession maps it). ----
+    public bool LupaOn { get; private set; }
+    public int LupaX { get; private set; }
+    public int LupaY { get; private set; }
+    public static bool LupaScreen(int screen) => screen is Weather or Power or Settings or Camera or Aprs;
+
+    public void LupaToggle()
+    {
+        LupaOn = !LupaOn;
+        if (LupaOn) LupaMove(Proto.W / 4, Proto.H / 4);   // the middle
+    }
+
+    public void LupaOff() => LupaOn = false;
+
+    public void LupaMove(int x, int y)
+    {
+        LupaX = Math.Clamp(x, 0, Proto.W / 2);
+        LupaY = Math.Clamp(y, 0, Proto.H / 2);
+    }
+
+    /// <summary>A point of the magnified picture as a point of the screen's own.</summary>
+    public (int X, int Y) LupaMap(int x, int y) => (LupaX + x / 2, LupaY + y / 2);
+
     /// <summary>The screen's picture, 0xAARRGGBB, W x H; true when it is new since the last call.</summary>
     public bool Render(int screen, out int[] pixels)
     {
@@ -39,6 +64,8 @@ internal sealed class PanelScreens
         };
         // A button lit while a finger holds it (12.12, PressLight): every screen but the scanner (it lights its own).
         if (screen != Scanner) key += $"|b{PressLight.Key}";
+        bool lupa = LupaOn && LupaScreen(screen);
+        if (lupa) key += $"|z{LupaX},{LupaY}";
         if (key == _drawnKey) return false;
         _drawnKey = key;
         using var bmp = new Bitmap(Proto.W, Proto.H, PixelFormat.Format32bppArgb);
@@ -47,6 +74,14 @@ internal sealed class PanelScreens
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            AprsScreen.Magnified = lupa && screen == Aprs;
+            if (lupa)
+            {
+                // Under the lupa drawn twice as big rather than its pixels doubled (13.12, user: "czy jak zoomuję
+                // rozdzielczość może być lepsza"): text, lines and symbols sharp; only pictures (map tiles, the camera) grow.
+                g.ScaleTransform(2, 2);
+                g.TranslateTransform(-LupaX, -LupaY);
+            }
             switch (screen)
             {
                 case Scanner: ScannerScreen.Draw(g); break;
@@ -62,13 +97,18 @@ internal sealed class PanelScreens
         try { Marshal.Copy(data.Scan0, _pixels, 0, _pixels.Length); }
         finally { bmp.UnlockBits(data); }
         if (light)
-            Lighten(_pixels, screen switch
+        {
+            var keep = screen switch
             {
                 Scanner => ScannerScreen.DarkAreas,
                 Camera => CameraScreen.VideoAreas,
                 Aprs => AprsScreen.KeepAreas,
                 _ => Array.Empty<Rectangle>(),
-            });
+            };
+            // Under the lupa where they are now: twice as big, moved by the view.
+            if (lupa) keep = keep.Select(r => new Rectangle((r.X - LupaX) * 2, (r.Y - LupaY) * 2, r.Width * 2, r.Height * 2)).ToArray();
+            Lighten(_pixels, keep);
+        }
         return true;
     }
 

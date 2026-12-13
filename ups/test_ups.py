@@ -87,6 +87,10 @@ def start_monitora():
 # --- jednostkowe
 w = ups._rozbij('VAR sua1500 device.serial "TEST \\"z\\" \\\\ x"')
 sprawdz('parser NUT: cudzysłów i ukośnik w wartości', w == ['VAR', 'sua1500', 'device.serial', 'TEST "z" \\ x'])
+_p = ups.procent_z_napiecia
+sprawdz('procent z napięcia: 27,7 V (ładowarka) i 25,2 V = 100 %, 24,0 V = 71 %, 21,0 V i niżej = 0 %, brak = brak',
+        (_p(27.7, 24.0), _p(25.2, 24.0), _p(24.0, 24.0), _p(21.0, 24.0), _p(19.5, 24.0), _p(None, 24.0), _p(12.0, 12.0))
+        == (100, 100, 71, 0, 0, None, 71))
 o = ups.ocena_baterii([])
 sprawdz('ocena bez danych = za mało danych', o['ocena'] == 'za mało danych')
 o = ups.ocena_baterii([], flagi_teraz={'OL', 'RB'})
@@ -136,6 +140,7 @@ sprawdz('„UPS odpowiada” po pełnym odczycie (model + ładunek), mimo niepe�
 if '?%' in _odp or 'Smart-UPS' not in _odp:
     print('      tekst:', _odp)
 czekaj(lambda: (m.ost or {}).get('ladunek') == 100, 3)
+sprawdz('ładunek z napięcia (100 %) + szacunek UPS-a osobno (ladunek_ups)', (m.ost or {}).get('ladunek') == 100 and (m.ost or {}).get('ladunek_ups') is not None)
 time.sleep(0.3)
 _n = len(zdarz(m, 'test'))
 swiat.test = 'No test initiated'      # UPS czysci wynik testu - to nie nowe zdarzenie

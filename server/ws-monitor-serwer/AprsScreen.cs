@@ -14,28 +14,33 @@ namespace CydMonitor;
 /// </summary>
 internal static class AprsScreen
 {
-    private const int W = Proto.W, TabY = 408, TabW = W / 5, Bottom = TabY - 4;
-    private const int HomeZoom = 12;                       // APRSBox's view of the own station (STATION_VIEW_ZOOM)
+    // The tabs along the bottom 32 px high (13.12, user: "zwęź dolną belkę, zyskaj trochę miejsca"; was 40).
+    private const int W = Proto.W, TabY = 416, TabW = W / 5, Bottom = TabY - 4;
+    private const int HomeZoom = 11;                       // one wider than 12 (13.12, user: "widok podstawowy jeden szerzej, niezgodne z APRSBox")
     private const double FallLat = 52.0, FallLon = 19.0;   // and its view with no station set
     private const int FallZoom = 6;
 
     private static readonly Rectangle MapR = new(0, 0, 590, Bottom);
     private const int ColX = 594, ColW = W - ColX;
     private static readonly Rectangle ColR = new(ColX, 0, ColW, Bottom);
-    private static readonly Rectangle BtnPlus = new(6, 6, 42, 38), BtnMinus = new(52, 6, 42, 38), BtnHome = new(98, 6, 42, 38),
-                                      BtnLayer = new(144, 6, 122, 38), BtnFilter = new(270, 6, 122, 38);
+    // The map's buttons (13.12, user: no + / - - two fingers, a double tap, a long press zoom -, the row to the left, 20 % smaller).
+    private static readonly Rectangle BtnHome = new(5, 5, 34, 30), BtnLayer = new(42, 5, 98, 30), BtnFilter = new(143, 5, 70, 30);
     private static readonly Rectangle CardCenter = new(ColX, Bottom - 42, 78, 42), CardPk = new(ColX + 82, Bottom - 42, 74, 42),
                                       CardClose = new(ColX + 160, Bottom - 42, ColW - 160, 42);
-    private const int PkTop = 46, PkRowH = 19;
+    private const int PkTop = 46, PkRowH = 24;   // 13.12, user: "pakiety czcionka większa" (was 19)
     // The spectrum: the map column's small waterfall, the Widmo tab's lamps, scale and waterfall.
-    private static readonly Rectangle MiniWf = new(ColX + 5, 68, AprsAudio.MiniW, AprsAudio.MiniH);
+    // Both waterfalls on whole 16 px tiles (the panel may draw them itself, AprsAudio.BigH): the small one the column's
+    // whole width (from 592, 2 px left of the column), y 80-127; the big one y 80-399.
+    private static readonly Rectangle MiniWf = new(592, 80, AprsAudio.MiniW, AprsAudio.MiniH);
     private static readonly Rectangle LampRx = new(ColX + 5, 36, 96, 28), LampTx = new(ColX + 105, 36, 96, 28);
     private static readonly Rectangle BigRx = new(8, 8, 210, 44), BigTx = new(226, 8, 210, 44);
     private const int ScaleY = 58;
-    private static readonly Rectangle BigWf = new(0, Bottom - AprsAudio.BigH, AprsAudio.BigW, AprsAudio.BigH);
-    private static readonly Rectangle BeaconBtn = new(ColX, Bottom - 40, ColW, 40);
+    private static readonly Rectangle BigWf = new(0, 80, AprsAudio.BigW, AprsAudio.BigH);
+    // Lower (13.12, user: "beacon teraz, zmniejsz pasek, napis niżej, daj miejsce na więcej pakietów"; was 40).
+    // Then smaller still, narrower too ("jeszcze zmniejsz, na szerokość też, wciśnij jeszcze jedną linię pakietu").
+    private static readonly Rectangle BeaconBtn = new(ColX + 33, Bottom - 23, ColW - 66, 26);   // then a little taller, down to the tabs
     // Messages: the conversations on the left, the one picked on the right.
-    private const int ConvW = 300, ConvRowH = 52, ThreadX = 304, ThreadTop = 44;
+    private const int ConvW = 300, ConvRowH = 62, ThreadX = 304, ThreadTop = 44;
     private static readonly Rectangle ConvList = new(0, 0, ConvW, Bottom), ThreadBody = new(ThreadX, ThreadTop, W - ThreadX, Bottom - ThreadTop);
     // Reports: back / forward, day / month, the text.
     private static readonly Rectangle RepPrev = new(6, 4, 54, 38), RepNext = new(330, 4, 54, 38), RepDay = new(400, 4, 100, 38),
@@ -57,6 +62,18 @@ internal static class AprsScreen
                                  FCall = new("Segoe UI", 20, FontStyle.Bold, GraphicsUnit.Pixel),
                                  FText = new("Segoe UI", 14, FontStyle.Regular, GraphicsUnit.Pixel),
                                  FBold = new("Segoe UI", 14, FontStyle.Bold, GraphicsUnit.Pixel),
+                                 FMapBtn = new("Segoe UI", 12, FontStyle.Bold, GraphicsUnit.Pixel),
+                                 // Messages and reports ~30 % bigger (13.12, user: "w raporcie i wiadomościach większa czcionka").
+                                 FRead = new("Segoe UI", 18, FontStyle.Regular, GraphicsUnit.Pixel),
+                                 FReadHead = new("Segoe UI", 19, FontStyle.Bold, GraphicsUnit.Pixel),
+                                 FReadTitle = new("Segoe UI", 24, FontStyle.Bold, GraphicsUnit.Pixel),
+                                 FReadCall = new("Segoe UI", 17, FontStyle.Bold, GraphicsUnit.Pixel),
+                                 FReadSmall = new("Segoe UI", 14, FontStyle.Regular, GraphicsUnit.Pixel),
+                                 FReadTiny = new("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel),
+                                 FPacket = new("Consolas", 17, FontStyle.Regular, GraphicsUnit.Pixel),
+                                 // The tabs along the bottom (13.12, user: "dolna belka, powiększ czcionkę"; was 14 / 15 bold).
+                                 FTab = new("Segoe UI", 19, FontStyle.Regular, GraphicsUnit.Pixel),
+                                 FTabOn = new("Segoe UI", 19, FontStyle.Bold, GraphicsUnit.Pixel),
                                  FSmall = new("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel),
                                  FLabel = new("Segoe UI", 11, FontStyle.Bold, GraphicsUnit.Pixel),
                                  FTiny = new("Segoe UI", 10, FontStyle.Regular, GraphicsUnit.Pixel),
@@ -77,6 +94,9 @@ internal static class AprsScreen
     private static long _toastUntil;
     // A finger on the map or the list.
     private static int _x0, _y0, _z0, _pkScroll0;
+    // The packets sideways too (13.12, user: "pakiety chcę przesuwać w pionie i w poziomie, bo się nie mieszczą"): the
+    // time, radio and direction stay, the frame moves; how far it can (the longest frame of the list) and where it was.
+    private static int _pkScrollX, _pkMaxX, _scrollX0;
     private static double _wx0, _wy0;
     private static bool _onMap, _dragging;
     // A list dragged: 1 the packets, 2 the conversations, 3 a conversation's messages, 4 a report; its scroll then.
@@ -93,9 +113,11 @@ internal static class AprsScreen
         get
         {
             bool toast = _toast is not null && Environment.TickCount64 < _toastUntil;
-            // The waterfall: the map's small one 4 times a second, the Widmo tab's 8 (it comes 16 lines a second).
-            int wf = _tab == 0 ? AprsAudio.Lines / 4 : _tab == 2 ? AprsAudio.Lines / 2 : 0;
-            return $"{_version}.{AprsData.Version}.{AprsMap.Version}.{(toast ? 1 : 0)}.{DateTime.UtcNow.Ticks / (15 * TimeSpan.TicksPerSecond)}" +
+            // The waterfall: the map's small one 4 times a second, the Widmo tab's 8 (it comes 19.5 lines a second) - not at
+            // all while the panel draws it itself (PanelWf).
+            int pw = PanelWf;
+            int wf = _tab == 0 ? (pw == 1 ? 0 : AprsAudio.Lines / 4) : _tab == 2 ? (pw == 2 ? 0 : AprsAudio.Lines / 2) : 0;
+            return $"{_version}.{AprsData.Version}.{AprsData.JournalNew}.{AprsMap.Version}.{(toast ? 1 : 0)}.{DateTime.UtcNow.Ticks / (15 * TimeSpan.TicksPerSecond)}" +
                    $".{AprsPtt.Version}.{wf}.{(Environment.TickCount64 < _armedUntil ? 1 : 0)}.{AprsBeacon.Ready}";
         }
     }
@@ -106,6 +128,9 @@ internal static class AprsScreen
     /// <summary>The screen is shown: its data read on; the first time the station known, the map on it.</summary>
     public static void Want()
     {
+        long nowW = Environment.TickCount64;
+        if (nowW - _shownAt > 1500) _mapFresh = true;   // the screen shown again
+        _shownAt = nowW;
         AprsData.Want();
         AprsAudio.Want();
         AprsPtt.Want();
@@ -115,6 +140,49 @@ internal static class AprsScreen
             _lat = me.Lat; _lon = me.Lon; _z = HomeZoom;
             _version++;
         }
+        MarkWhatIsRead();
+    }
+
+    // ---- read on the panel = read everywhere (13.12, user: "jak odczytam wiadomości na panelu ws albo w mirrorze ... ma się
+    // aktualizować ... na ws panelu, na ws mirrorze i w aprsboxie", "dziennik na pomarańcz"): a conversation with unread
+    // messages, or the journal's tab with a report not read yet, on show for 1.5 s - read in APRSBox through its own
+    // functions (AprsBeacon). Read there, the panel sees it in APRSBox's data. ----
+    private static long _readConv = -1, _readConvSince, _readConvAsked = long.MinValue / 2, _repSince, _repAsked = long.MinValue / 2;
+    private static long _readAskedId = -1;
+    private const int ReadAfterMs = 400;   // 13.12: was 1.5 s (user: read "po czasie")
+    public static readonly Color JournalC = Color.FromArgb(255, 159, 26);   // the journal's new report: orange
+
+    private static void MarkWhatIsRead()
+    {
+        long now = Environment.TickCount64;
+        // Messages: the conversation on show (the newest one unless another was picked).
+        var conv = _tab == 3 ? Convs.FirstOrDefault(c => c.Id == _convSel) ?? Convs.FirstOrDefault() : null;
+        if (conv is { Unread: > 0 })
+        {
+            if (conv.Id != _readConv) { _readConv = conv.Id; _readConvSince = now; }
+            else if (now - _readConvSince >= ReadAfterMs && (conv.Id != _readAskedId || now - _readConvAsked >= 20_000))
+            {
+                _readConvAsked = now;   // the same one again in 20 s if APRSBox's data still has it unread
+                _readAskedId = conv.Id;
+                if (!AprsBeacon.Offline) AprsData.MarkReadLocal(conv.Id);   // read on the panel at once
+                AprsBeacon.MarkRead(conv.Id);
+            }
+        }
+        else _readConv = -1;
+        // The journal: its tab on show while a report is new.
+        if (_tab == 4 && AprsData.JournalNew)
+        {
+            if (_repSince == 0) _repSince = now;
+            else if (now - _repSince >= ReadAfterMs && now - _repAsked >= 20_000 && AprsData.Folder is { } f)
+            {
+                _repAsked = now;
+                var (d, m) = AprsData.JournalNewest;
+                AprsBeacon.JournalRead(Path.Combine(f, "config", "desktop.ini"), d, m);
+                if (!AprsBeacon.Offline) AprsData.JournalMarked(d, m);
+                _version++;
+            }
+        }
+        else _repSince = 0;
     }
 
     // ================================================================ drawing
@@ -157,7 +225,18 @@ internal static class AprsScreen
             PressLight.Fill(g, i == _tab ? active : normal, r);
             if (i == _tab) g.FillRectangle(accent, r.X, r.Y, r.Width, 3);
             string label = i == 3 && Unread > 0 ? $"{Tabs[i]} ({Unread})" : Tabs[i];
-            g.DrawString(label, i == _tab ? FBtn : FText, i == 3 && Unread > 0 ? Brushes.Gold : i == _tab ? Brushes.White : dim, r, Center);
+            // The journal's report not read yet: its tab lit orange (13.12), as APRSBox lights its journal button.
+            bool journal = i == 4 && AprsData.JournalNew;
+            if (journal)
+            {
+                using var jb = new SolidBrush(Color.FromArgb(70, JournalC));
+                g.FillRectangle(jb, r);
+                using var ja = new SolidBrush(JournalC);
+                g.FillRectangle(ja, r.X, r.Y, r.Width, 3);
+            }
+            using var jt = new SolidBrush(JournalC);
+            g.DrawString(label, i == _tab || journal ? FTabOn : FTab,
+                         journal ? jt : i == 3 && Unread > 0 ? Brushes.Gold : i == _tab ? Brushes.White : dim, r, Center);
         }
     }
 
@@ -259,6 +338,14 @@ internal static class AprsScreen
         // The tiles and the stations: drawn again only when they change (the waterfall beside redraws the screen
         // 4 times a second - the map's tiles every time would cost the PC for nothing).
         string key = $"{layer?.Id}|{z}|{lat:R}|{lon:R}|{AprsData.Version}|{AprsMap.Version}|{_sel}|{_mapFilter}|{Error}";
+        // The map shown anew, moved or zoomed is still noted (MapMoving, MapBurstTiles), but nothing reads it now: a JPEG
+        // burst and film while the map moves were tried on 13.12 and taken back at the user's word - the map goes to the
+        // panel as lossless tiles, as every panel screen does.
+        string view = $"{layer?.Id}|{z}|{lat:R}|{lon:R}|{_pinchScale:R}";
+        if (view != _mapViewKey && !_mapFresh && _mapViewKey.Length > 0) Volatile.Write(ref _mapMovedAt, Environment.TickCount64);
+        else if (_mapFresh) Volatile.Write(ref _mapBurstAt, Environment.TickCount64);
+        _mapViewKey = view;
+        _mapFresh = false;
         if (_mapPic is null || key != _mapKey)
         {
             _mapPic ??= new Bitmap(MapR.Width, MapR.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
@@ -269,19 +356,67 @@ internal static class AprsScreen
             DrawMapPicture(mg, layer, z, lat, lon, stations, sel);
             _mapKey = key;
         }
-        g.DrawImageUnscaled(_mapPic, MapR.X, MapR.Y);
+        if (Magnified)
+        {
+            // Under the panel's lupa (13.12): drawn afresh at twice the size - stations, labels and lines sharp.
+            var ms = g.Save();
+            g.SetClip(MapR);
+            DrawMapPicture(g, layer, z, lat, lon, stations, sel);
+            g.Restore(ms);
+        }
+        else if (_pinchScale == 1) g.DrawImageUnscaled(_mapPic, MapR.X, MapR.Y);
+        else
+        {
+            // Two fingers zooming: the picture of the zoom below stretched about the map's middle (1 to 2 times), the
+            // tiles' own zoom when the fingers lift (Gesture).
+            var st = g.Save();
+            g.SetClip(MapR);
+            g.InterpolationMode = InterpolationMode.Bilinear;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            float s = (float)_pinchScale, mx = MapR.X + MapR.Width / 2f, my = MapR.Y + MapR.Height / 2f;
+            g.DrawImage(_mapPic, new RectangleF(mx - MapR.Width / 2f * s, my - MapR.Height / 2f * s, MapR.Width * s, MapR.Height * s));
+            g.Restore(st);
+        }
         DrawMapOverlay(g, layer, z, lat, stations.Count);
         if (sel is not null) DrawCard(g, sel); else DrawColumn(g);
     }
 
     private static Bitmap? _mapPic;
-    private static string _mapKey = "";
+    /// <summary>The panel's lupa is on this screen (PanelScreens.Render sets it before drawing): the map drawn afresh, not its picture.</summary>
+    public static bool Magnified;
+    private static string _mapKey = "", _mapViewKey = "";
+    private static long _mapBurstAt = long.MinValue / 2, _shownAt = long.MinValue / 2, _mapMovedAt = long.MinValue / 2;
+
+    /// <summary>The map moves (a finger, two fingers, a zoom) or did within 0.6 s. NOT USED NOW (13.12: sending the moving
+    /// map as film was tried and taken back; measured then: as JPEG tiles a moving map took the panel's one decoder 40-85 %
+    /// of the time and it dropped datagrams).</summary>
+    public static bool MapMoving => Environment.TickCount64 - Volatile.Read(ref _mapMovedAt) < 600;
+    private static bool _mapFresh = true;   // the map comes on show (the screen or its tab): a burst
+
+    /// <summary>The map's tiles (16 px, panel canvas) while it has just been shown anew, moved or zoomed (0.4 s); empty
+    /// otherwise. NOT USED NOW (13.12: the JPEG burst it was for was taken back).</summary>
+    public static System.Drawing.Rectangle MapBurstTiles =>
+        Environment.TickCount64 - Volatile.Read(ref _mapBurstAt) < 400
+            ? new System.Drawing.Rectangle(0, 0, MapR.Right / Proto.TileW, MapR.Bottom / Proto.TileH)   // whole tiles of the map only
+            : System.Drawing.Rectangle.Empty;
+
+    private static bool DimmedLayer(string url) =>
+        url.Contains("tile.openstreetmap.org", StringComparison.OrdinalIgnoreCase) ||
+        url.Contains("opentopomap.org", StringComparison.OrdinalIgnoreCase) ||
+        url.Contains("light_all", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The tiles and the stations, into the map's picture (MapR is at 0, 0: the same coordinates).</summary>
     private static void DrawMapPicture(Graphics g, AprsMap.Layer? layer, int z, double lat, double lon, List<Station> stations, Station? sel)
     {
         double cwx = AprsMap.WorldX(lon, z), cwy = AprsMap.WorldY(lat, z);
-        if (layer is not null) AprsMap.Draw(g, MapR, layer, lat, lon, z);
+        if (layer is not null)
+        {
+            AprsMap.Draw(g, MapR, layer, lat, lon, z);
+            // The light layers' tiles 15 % darker, only the tiles (13.12, user: "mapę osm, tylko mapę, 10 procent ciemniejszą",
+            // then "mapy ściemnij 15 procent osm, opentopo, carto jasna też"): OpenStreetMap, OpenTopoMap, CARTO light.
+            if (DimmedLayer(layer.Url))
+                using (var shade = new SolidBrush(Color.FromArgb(38, 0, 0, 0))) g.FillRectangle(shade, MapR);
+        }
         else
         {
             using var bg = new SolidBrush(Color.FromArgb(32, 35, 40));
@@ -359,8 +494,11 @@ internal static class AprsScreen
             var b = ToScreen(sg.PB.Lat, sg.PB.Lon, z, cwx, cwy);
             if (Math.Max(a.X, b.X) < MapR.Left || Math.Min(a.X, b.X) > MapR.Right || Math.Max(a.Y, b.Y) < MapR.Top || Math.Min(a.Y, b.Y) > MapR.Bottom) continue;
             float w = sg.Kind == AprsData.KindDirect ? 2.2f : 1.8f;
+            // See-through (13.12, user: "linie ścieżek mają duże wypełnienie daj przezroczystość, 70%", then "dodaj 30
+            // procent koloru", "jeszcze 20% jaśniejsze", "-10% przezroczystości"): APRSBox's 0.92 / 0.30 (line / white
+            // edge), here 0.90 / 0.30.
             using var halo = new Pen(Color.FromArgb(77, 255, 255, 255), w + 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-            using var pen = new Pen(Color.FromArgb(235, PathColor(sg.Kind)), w) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            using var pen = new Pen(Color.FromArgb(230, PathColor(sg.Kind)), w) { StartCap = LineCap.Round, EndCap = LineCap.Round };
             if (sg.Uncertain) pen.DashPattern = new[] { 4f, 3f };
             g.DrawLine(halo, a, b);
             g.DrawLine(pen, a, b);
@@ -392,14 +530,14 @@ internal static class AprsScreen
             gap = false;
         }
         nodes.Add((ToScreen(me.Lat, me.Lon, z, cwx, cwy), gap, true));
-        using var shadow = new Pen(Color.FromArgb(160, 0, 0, 0), 7f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        // No black shadow, as see-through as the other RF path lines (13.12, user: "usuń czarne obwódki i daj
+        // przezroczystość jak innych linii pakietów").
         for (int k = 1; k < nodes.Count; k++)
         {
             var (a, b) = (nodes[k - 1].P, nodes[k].P);
             if (a == b) continue;
-            using var pen = new Pen(nodes[k].Own ? PathDirect : PathDigi, 3.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            using var pen = new Pen(Color.FromArgb(230, nodes[k].Own ? PathDirect : PathDigi), 3.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
             if (nodes[k].GapBefore) pen.DashPattern = new[] { 4f, 3f };
-            g.DrawLine(shadow, a, b);
             g.DrawLine(pen, a, b);
         }
     }
@@ -487,24 +625,22 @@ internal static class AprsScreen
     {
         using var b = new SolidBrush(Color.FromArgb(225, 30, 34, 40));
         using var edge = new Pen(Color.FromArgb(120, 200, 205, 215));
-        foreach (var r in new[] { BtnPlus, BtnMinus, BtnHome, BtnLayer, BtnFilter })
+        foreach (var r in new[] { BtnHome, BtnLayer, BtnFilter })
         {
             PressLight.Fill(g, b, r);
             g.DrawRectangle(edge, r.X, r.Y, r.Width - 1, r.Height - 1);
         }
-        g.DrawString("+", FBig, Brushes.White, BtnPlus, Center);
-        g.DrawString("−", FBig, Brushes.White, BtnMinus, Center);
         // The default view: a GPS crosshair, as on the bar.
         int cx = BtnHome.X + BtnHome.Width / 2, cy = BtnHome.Y + BtnHome.Height / 2;
         using (var pen = new Pen(Color.White, 2))
         {
-            g.DrawEllipse(pen, cx - 8, cy - 8, 16, 16);
-            g.DrawLine(pen, cx, cy - 13, cx, cy - 9); g.DrawLine(pen, cx, cy + 9, cx, cy + 13);
-            g.DrawLine(pen, cx - 13, cy, cx - 9, cy); g.DrawLine(pen, cx + 9, cy, cx + 13, cy);
+            g.DrawEllipse(pen, cx - 6, cy - 6, 12, 12);
+            g.DrawLine(pen, cx, cy - 10, cx, cy - 7); g.DrawLine(pen, cx, cy + 7, cx, cy + 10);
+            g.DrawLine(pen, cx - 10, cy, cx - 7, cy); g.DrawLine(pen, cx + 7, cy, cx + 10, cy);
         }
-        g.FillEllipse(Brushes.White, cx - 3, cy - 3, 6, 6);
-        g.DrawString(layer?.Short ?? "mapa", FBtn, Brushes.White, BtnLayer, Center);
-        g.DrawString("pokaż: " + FilterNames[_mapFilter], FBold, Brushes.White, BtnFilter, CenterOne);
+        g.FillEllipse(Brushes.White, cx - 2, cy - 2, 5, 5);
+        g.DrawString(layer?.Short ?? "mapa", FMapBtn, Brushes.White, BtnLayer, CenterOne);
+        g.DrawString(FilterNames[_mapFilter], FMapBtn, Brushes.White, BtnFilter, CenterOne);
     }
 
     // ---------------------------------------------------------------- the column beside the map
@@ -525,7 +661,7 @@ internal static class AprsScreen
         // Direwolf's PTT (listening / transmitting) and the radio's audio.
         DrawLamp(g, LampRx, "nasłuch", AprsPtt.Now == AprsPtt.State.Rx, Ok, FSmall);
         DrawLamp(g, LampTx, "nadawanie", AprsPtt.Now == AprsPtt.State.Tx, Bad, FSmall);
-        AprsAudio.Draw(g, MiniWf, false);
+        if (PanelWf == 1) g.FillRectangle(Brushes.Black, MiniWf); else AprsAudio.Draw(g, MiniWf, false);
         DrawMarkers(g, MiniWf, false);
         if (AprsAudio.Status is { } ast) g.DrawString(ast, FTiny, Brushes.LightGray, new RectangleF(MiniWf.X, MiniWf.Y, MiniWf.Width, MiniWf.Height), Center);
         y = MiniWf.Bottom + 4;
@@ -555,9 +691,9 @@ internal static class AprsScreen
         var rows = new List<(Rectangle, string)>();
         var frames = Frames;
         string own = MyStation?.Call ?? "";
-        const int rowH = 18;
+        const int rowH = 16;   // 13.12: rows more above the beacon button (was 18, 17)
         using var colBg = new SolidBrush(Panel);
-        for (int i = frames.Length - 1; i >= 0 && y + rowH <= BeaconBtn.Y - 2; i--)
+        for (int i = frames.Length - 1; i >= 0 && y + rowH <= BeaconBtn.Y; i--)
         {
             var f = frames[i];
             if (!FramePasses(f, _mapFilter == 0 ? -1 : _mapFilter, null)) continue;
@@ -576,9 +712,12 @@ internal static class AprsScreen
     private static void DrawBeaconButton(Graphics g)
     {
         bool armed = Environment.TickCount64 < _armedUntil, ready = AprsBeacon.Ready;
-        using var b = new SolidBrush(armed ? Color.FromArgb(150, 32, 32) : BtnC);
+        // Dark grey with a lighter edge, to be seen on the column (13.12, user: "zrób ciemnoszary, bo go nie widać").
+        using var b = new SolidBrush(armed ? Color.FromArgb(150, 32, 32) : Color.FromArgb(70, 75, 85));
         PressLight.Fill(g, b, BeaconBtn, ready);
-        g.DrawString(armed ? "Nadać? Stuknij jeszcze raz" : ready ? "Beacon teraz" : "beacon – chwila…", armed ? FBold : FBtn,
+        using (var edge = new Pen(Color.FromArgb(120, 127, 140)))
+            g.DrawRectangle(edge, BeaconBtn.X, BeaconBtn.Y, BeaconBtn.Width - 1, BeaconBtn.Height - 1);
+        g.DrawString(armed ? "Nadać? Stuknij!" : ready ? "Beacon teraz" : "beacon – chwila…", armed ? FMapBtn : FBold,
                      ready ? Brushes.White : Brushes.Gray, BeaconBtn, CenterOne);
     }
 
@@ -604,15 +743,39 @@ internal static class AprsScreen
         g.DrawString(label, f, tb, new RectangleF(r.X + d + 10, r.Y, r.Width - d - 12, r.Height), NoWrap);
     }
 
-    /// <summary>The AFSK tones on a waterfall: 1200 and 2200 Hz, a bracket at its top (big: with the scale above).</summary>
+    /// <summary>The AFSK tones on a waterfall: 1200 and 2200 Hz, a bracket just above it (the panel may draw the waterfall itself).</summary>
     private static void DrawMarkers(Graphics g, Rectangle wf, bool big)
     {
         float x1 = wf.X + 1200f * wf.Width / AprsAudio.MaxHz, x2 = wf.X + 2200f * wf.Width / AprsAudio.MaxHz;
         using var pen = new Pen(Color.FromArgb(230, 255, 70, 70), 2);
-        int y = big ? wf.Y - 4 : wf.Y + 2;
+        int y = big ? wf.Y - 4 : wf.Y - 3;
         g.DrawLine(pen, x1, y, x2, y);
-        g.DrawLine(pen, x1, y - (big ? 5 : 0), x1, y + (big ? 3 : 6));
-        g.DrawLine(pen, x2, y - (big ? 5 : 0), x2, y + (big ? 3 : 6));
+        g.DrawLine(pen, x1, y - (big ? 5 : 3), x1, y + 2);
+        g.DrawLine(pen, x2, y - (big ? 5 : 3), x2, y + 2);
+    }
+
+    // ---- the waterfalls the panel draws itself (13.12, user: "wodospad audio przycina, mógłby chodzić płynnie"): the panel
+    // scrolls them, one row of codes a line from DeviceSession; this server's picture is black there and does not change
+    // with the lines (a whole waterfall 8 times a second over Wi-Fi was more than the link carries). ----
+
+    /// <summary>The waterfall the panel draws now (DeviceSession sets it before each picture): 0 none (drawn here), 1 the map
+    /// column's small one, 2 the Widmo tab's.</summary>
+    public static int PanelWf { get => Volatile.Read(ref _panelWf); set => Volatile.Write(ref _panelWf, value); }
+    private static int _panelWf;
+
+    /// <summary>The waterfall on show that a panel could draw (0 none: another tab, a station's card, the audio not running).</summary>
+    public static int WantPanelWf => AprsAudio.Status is not null ? 0 : _tab == 0 && _sel is null ? 1 : _tab == 2 ? 2 : 0;
+
+    /// <summary>Waterfall k's rectangle (1 small, 2 big).</summary>
+    public static Rectangle PanelWfRect(int k) => k == 2 ? BigWf : MiniWf;
+
+    /// <summary>The panel in a browser (PanelWeb): the waterfall the panel draws, drawn into its picture; its rectangle.</summary>
+    public static Rectangle[] DrawPanelParts(Graphics g)
+    {
+        int k = PanelWf;
+        if (k == 0) return Array.Empty<Rectangle>();
+        AprsAudio.Draw(g, PanelWfRect(k), k == 2);
+        return new[] { PanelWfRect(k) };
     }
 
     // ---------------------------------------------------------------- the spectrum tab
@@ -642,7 +805,7 @@ internal static class AprsScreen
                     g.DrawString(s, FTiny, dim, tx, ScaleY);
                 }
             }
-        AprsAudio.Draw(g, BigWf, true);
+        if (PanelWf == 2) g.FillRectangle(Brushes.Black, BigWf); else AprsAudio.Draw(g, BigWf, true);
         DrawMarkers(g, BigWf, true);
         if (AprsAudio.Status is { } st)
         {
@@ -797,15 +960,15 @@ internal static class AprsScreen
             var c = convs[i];
             var r = new Rectangle(0, y, ConvW, ConvRowH - 2);
             PressLight.Fill(g, c.Id == sel ? selB : panel, r);
-            g.DrawString(c.Call, FBold, c.Group ? Brushes.LightSkyBlue : Brushes.White, 8, y + 5);
-            if (c.Group) g.DrawString("grupa", FTiny, dim, 12 + g.MeasureString(c.Call, FBold).Width, y + 8);
-            g.DrawString(When(c.Last), FSmall, dim, new RectangleF(ConvW - 110, y + 4, 102, 20), Right);
-            g.DrawString((c.LastRx ? "" : "› ") + c.LastText, FSmall, dim, new RectangleF(8, y + 26, ConvW - (c.Unread > 0 ? 50 : 14), 20), NoWrap);
+            g.DrawString(c.Call, FReadCall, c.Group ? Brushes.LightSkyBlue : Brushes.White, 8, y + 5);
+            if (c.Group) g.DrawString("grupa", FReadTiny, dim, 12 + g.MeasureString(c.Call, FReadCall).Width, y + 9);
+            g.DrawString(When(c.Last), FReadSmall, dim, new RectangleF(ConvW - 120, y + 5, 112, 22), Right);
+            g.DrawString((c.LastRx ? "" : "› ") + c.LastText, FReadSmall, dim, new RectangleF(8, y + 32, ConvW - (c.Unread > 0 ? 50 : 14), 22), NoWrap);
             if (c.Unread > 0)
             {
-                var br = new Rectangle(ConvW - 38, y + 27, 30, 18);
+                var br = new Rectangle(ConvW - 42, y + 32, 34, 22);
                 g.FillEllipse(badge, br);
-                g.DrawString(c.Unread > 99 ? "99+" : c.Unread.ToString(Inv), FTiny, Brushes.White, br, Center);
+                g.DrawString(c.Unread > 99 ? "99+" : c.Unread.ToString(Inv), FReadTiny, Brushes.White, br, Center);
             }
         }
         if (convs.Length == 0) g.DrawString(Error ?? "brak wiadomości", FText, dim, ConvList, Center);
@@ -819,7 +982,7 @@ internal static class AprsScreen
         using var dim = new SolidBrush(Dim);
         if (conv is null) return;
         g.DrawString(conv.Call, FCall, conv.Group ? Brushes.LightSkyBlue : Brushes.White, ThreadX + 6, 6);
-        g.DrawString($"{(conv.Group ? "grupa" : "rozmowa")} · {conv.Count} wiad. · tylko podgląd", FSmall, dim,
+        g.DrawString($"{(conv.Group ? "grupa" : "rozmowa")} · {conv.Count} wiad. · tylko podgląd", FReadSmall, dim,
                      new RectangleF(ThreadX + 10 + g.MeasureString(conv.Call, FCall).Width, 8, W - ThreadX - 14 - g.MeasureString(conv.Call, FCall).Width, 24), NoWrap);
         var msgs = ThreadId == conv.Id ? ThreadMsgs : Array.Empty<Msg>();
         if (ThreadId != conv.Id) { g.DrawString("wczytuję…", FText, dim, ThreadBody, Center); return; }
@@ -831,9 +994,9 @@ internal static class AprsScreen
             string meta = m.Rx
                 ? $"{When(m.At)}  {m.From}{(conv.Group ? " → " + m.To : "")}"
                 : $"{When(m.At)}  " + m.Status switch { "acked" => "✓ potwierdzona", "failed" => "✗ nie doszła", "sent" => "wysłana", "queued" => "w kolejce", _ => m.Status };
-            var ts = g.MeasureString(m.Text, FText, maxW - 16);
-            var ms = g.MeasureString(meta, FTiny);
-            int h = (int)Math.Ceiling(ts.Height) + 24, bw = (int)Math.Ceiling(Math.Max(ts.Width, ms.Width)) + 18;
+            var ts = g.MeasureString(m.Text, FRead, maxW - 16);
+            var ms = g.MeasureString(meta, FReadTiny);
+            int h = (int)Math.Ceiling(ts.Height) + 27, bw = (int)Math.Ceiling(Math.Max(ts.Width, ms.Width)) + 18;
             items.Add((m, meta, ts, h, Math.Min(maxW, bw)));
             total += h + gap;
         }
@@ -844,24 +1007,24 @@ internal static class AprsScreen
         using var rxB = new SolidBrush(Color.FromArgb(44, 48, 56));
         using var txB = new SolidBrush(Color.FromArgb(0, 70, 125));
         using var gold = new SolidBrush(Gold);
-        int y = ThreadBody.Bottom - 4 + _threadScroll;
+        // The newest on top, the older ones below (13.12, user: "wiadomości, najnowsze na górze").
+        int y = ThreadBody.Top + 4 - _threadScroll;
         for (int i = items.Count - 1; i >= 0; i--)
         {
             var it = items[i];
-            y -= it.H;
-            if (y > ThreadBody.Bottom) { y -= gap; continue; }
-            if (y + it.H < ThreadBody.Top) break;
+            if (y > ThreadBody.Bottom) break;
+            if (y + it.H < ThreadBody.Top) { y += it.H + gap; continue; }
             int x = it.M.Rx ? ThreadX + 8 : W - 12 - it.Bw;
             var r = new Rectangle(x, y, it.Bw, it.H);
             g.FillRectangle(it.M.Rx ? rxB : txB, r);
             if (it.M.Rx && it.M.Unread) g.FillRectangle(gold, x, y, 3, it.H);
-            g.DrawString(it.Meta, FTiny, it.M.Rx ? dim : Brushes.LightGray, x + 8, y + 4);
-            g.DrawString(it.M.Text, FText, Brushes.White, new RectangleF(x + 8, y + 19, maxW - 16, it.Text.Height + 2));
-            y -= gap;
+            g.DrawString(it.Meta, FReadTiny, it.M.Rx ? dim : Brushes.LightGray, x + 8, y + 4);
+            g.DrawString(it.M.Text, FRead, Brushes.White, new RectangleF(x + 8, y + 22, maxW - 16, it.Text.Height + 2));
+            y += it.H + gap;
         }
         if (msgs.Length == 0) g.DrawString("brak wiadomości", FText, dim, ThreadBody, Center);
         g.Restore(state);
-        ScrollBar(g, ThreadBody, total, max - _threadScroll, false);
+        ScrollBar(g, ThreadBody, total, _threadScroll, false);
     }
 
     /// <summary>"14:32" today, "12.12 14:32" before.</summary>
@@ -916,13 +1079,13 @@ internal static class AprsScreen
         for (int i = 0; i < lines.Length; i++)
         {
             string t = lines[i].TrimEnd();
-            if (t.Length == 0) { head = false; items.Add(("", FSmall, dim, 0, 8)); continue; }
+            if (t.Length == 0) { head = false; items.Add(("", FSmall, dim, 0, 10)); continue; }
             Font f; Brush b; int x = left;
-            if (i == 0) { f = FCall; b = Brushes.Gold; }
-            else if (head) { f = FText; b = dim; }
-            else if (t.StartsWith("- ")) { t = "• " + t[2..]; f = FText; b = Brushes.Gainsboro; x = left + 8; }
-            else if (i + 1 < lines.Length && lines[i + 1].StartsWith("- ")) { f = FBtn; b = Brushes.LightSkyBlue; }
-            else { f = FText; b = dim; }
+            if (i == 0) { f = FReadTitle; b = Brushes.Gold; }
+            else if (head) { f = FRead; b = dim; }
+            else if (t.StartsWith("- ")) { t = "• " + t[2..]; f = FRead; b = Brushes.Gainsboro; x = left + 10; }
+            else if (i + 1 < lines.Length && lines[i + 1].StartsWith("- ")) { f = FReadHead; b = Brushes.LightSkyBlue; }
+            else { f = FRead; b = dim; }
             int h = (int)Math.Ceiling(g.MeasureString(t, f, width - (x - left)).Height) + 2;
             items.Add((t, f, b, x, h));
         }
@@ -1003,6 +1166,12 @@ internal static class AprsScreen
         string own = MyStation?.Call ?? "";
         int first = _pkScroll / PkRowH;
         using var bgRow = new SolidBrush(Bg);
+        // Monospaced: the frame starts after the fixed part ("16:14:36 LoRa TX "), one character's width each.
+        float cw = g.MeasureString("0000000000", FPacket, PointF.Empty, StringFormat.GenericTypographic).Width / 10;
+        float frameX = 4 + 18 * cw, frameW = W - 16 - frameX;
+        int longest = rows.Length == 0 ? 0 : rows.Max(r => r.Line.Length);
+        _pkMaxX = Math.Max(0, (int)Math.Ceiling(longest * cw - frameW) + 8);
+        _pkScrollX = Math.Clamp(_pkScrollX, 0, _pkMaxX);
         for (int i = first; i < rows.Length; i++)
         {
             int y = PkTop + i * PkRowH - _pkScroll;
@@ -1012,7 +1181,11 @@ internal static class AprsScreen
             string dir = IsDigipeat(f, own) ? "DG" : f.Tx ? "TX" : "  ";
             PressLight.Fill(g, bgRow, new Rectangle(0, y, W - 10, PkRowH));   // a tap opens its station: lit while held
             using var fb = new SolidBrush(FrameColor(f, own));
-            g.DrawString($"{f.At.ToLocalTime():HH:mm:ss} {ifc} {dir} {f.Line}", FMono, fb, new RectangleF(4, y, W - 16, PkRowH), NoWrap);
+            g.DrawString($"{f.At.ToLocalTime():HH:mm:ss} {ifc} {dir}", FPacket, fb, new PointF(4, y + 2), StringFormat.GenericTypographic);
+            var fs = g.Save();
+            g.IntersectClip(new RectangleF(frameX, y, frameW, PkRowH));
+            g.DrawString(f.Line, FPacket, fb, new PointF(frameX - _pkScrollX, y + 2), StringFormat.GenericTypographic);
+            g.Restore(fs);
         }
         if (rows.Length == 0) g.DrawString("brak ramek", FText, dim, PkList, Center);
         g.Restore(state);
@@ -1024,12 +1197,21 @@ internal static class AprsScreen
             using var sb = new SolidBrush(Color.FromArgb(90, 96, 106));
             g.FillRectangle(sb, W - 8, by, 5, bar);
         }
+        if (_pkMaxX > 0)
+        {
+            // Sideways: a thin bar along the bottom, as wide as the part of the frames shown.
+            float track = frameW, bar = Math.Max(30, track * frameW / (frameW + _pkMaxX));
+            float bx = frameX + (track - bar) * (_pkScrollX / (float)_pkMaxX);
+            using var sb = new SolidBrush(Color.FromArgb(90, 96, 106));
+            g.FillRectangle(sb, bx, Bottom - 5, bar, 4);
+        }
     }
 
     // ================================================================ touch
 
     public static void Down(int x, int y)
     {
+        if (_pinchScale != 1) { _pinchScale = 1; _pinch = false; _version++; }   // two fingers whose end never came
         _x0 = x; _y0 = y; _z0 = _z; _dragging = false;
         _onMap = _tab == 0 && MapR.Contains(x, y) && !OnMapButton(x, y);
         _drag = _tab == 1 && PkList.Contains(x, y) ? 1
@@ -1039,6 +1221,7 @@ internal static class AprsScreen
         _scroll0 = _drag switch { 1 => _pkScroll, 2 => _convScroll, 3 => _threadScroll, 4 => _repScroll, _ => 0 };
         _wx0 = AprsMap.WorldX(_lon, _z); _wy0 = AprsMap.WorldY(_lat, _z);
         _pkScroll0 = _pkScroll;
+        _scrollX0 = _pkScrollX;
     }
 
     /// <summary>The finger moved: the map follows it, the list scrolls; true once it does (no tap then).</summary>
@@ -1057,13 +1240,13 @@ internal static class AprsScreen
         }
         if (_drag != 0)
         {
-            if (!_dragging && Math.Abs(dy) < 10) return false;
+            if (!_dragging && Math.Abs(dy) < 10 && (_drag != 1 || Math.Abs(dx) < 10)) return false;
             _dragging = true;
             switch (_drag)
             {
-                case 1: _pkScroll = Math.Max(0, _scroll0 - dy); break;
+                case 1: _pkScroll = Math.Max(0, _scroll0 - dy); _pkScrollX = Math.Clamp(_scrollX0 - dx, 0, _pkMaxX); break;
                 case 2: _convScroll = Math.Max(0, _scroll0 - dy); break;
-                case 3: _threadScroll = Math.Max(0, _scroll0 + dy); break;   // counted from the newest, at the bottom
+                case 3: _threadScroll = Math.Max(0, _scroll0 - dy); break;   // counted from the newest, on top
                 default: _repScroll = Math.Max(0, _scroll0 - dy); break;
             }
             _version++;
@@ -1074,15 +1257,95 @@ internal static class AprsScreen
 
     public static void Up() { _onMap = false; _drag = 0; }
 
-    private static bool OnMapButton(int x, int y) =>
-        BtnPlus.Contains(x, y) || BtnMinus.Contains(x, y) || BtnHome.Contains(x, y) || BtnLayer.Contains(x, y) || BtnFilter.Contains(x, y);
+    private static bool OnMapButton(int x, int y) => BtnHome.Contains(x, y) || BtnLayer.Contains(x, y) || BtnFilter.Contains(x, y);
+
+    // ---- zoom without + / - (13.12, user): two fingers, a double tap (in), a long press (out) - on the glass and in the
+    // browser (/ekran: its mouse's double click and long click come as the panel's finger, its two fingers as Gesture).
+
+    private const int MinZoom = 3;
+    private static int MaxZoom => Math.Min(CurLayer()?.MaxZ ?? 18, 18);
+    private static double MapMidX => MapR.X + MapR.Width / 2.0;
+    private static double MapMidY => MapR.Y + MapR.Height / 2.0;
+
+    /// <summary>The map's middle at world pixel (wx, wy) of zoom z.</summary>
+    private static void SetCenter(double wx, double wy, int z)
+    {
+        double lon = AprsMap.Lon(wx, z);
+        _lon = ((lon + 180) % 360 + 360) % 360 - 180;
+        _lat = Math.Clamp(AprsMap.Lat(wy, z), -85, 85);
+    }
+
+    /// <summary>Zoom z, the place under (x, y) staying where it is.</summary>
+    private static void ZoomAt(int z, double x, double y)
+    {
+        z = Math.Clamp(z, MinZoom, MaxZoom);
+        if (z == _z) return;
+        double f = Math.Pow(2, z - _z);
+        double wx = AprsMap.WorldX(_lon, _z) + (x - MapMidX), wy = AprsMap.WorldY(_lat, _z) + (y - MapMidY);
+        SetCenter(wx * f - (x - MapMidX), wy * f - (y - MapMidY), z);
+        _z = z;
+        _version++;
+    }
+
+    // A tap on the map: when, where, and the station picked before it (a second tap soon after is a double tap - the
+    // first one's pick or unpick undone, the map zoomed in there).
+    private static long _mapTapAt = long.MinValue / 2;
+    private static int _mapTapX, _mapTapY;
+    private static string? _selBeforeTap;
+    private const int DoubleTapMs = 500, DoubleTapPx = 40;
+
+    /// <summary>A finger held still and lifted (DeviceSession: longer than a tap): on the map, zoom out there. True when taken.</summary>
+    public static bool Hold(int x, int y)
+    {
+        if (_tab != 0 || !MapR.Contains(x, y) || OnMapButton(x, y)) return false;
+        lock (DrawLock) ZoomAt(_z - 1, x, y);
+        return true;
+    }
+
+    // Two fingers on the map: the place between them when they came (anchor), the zoom and their distance then.
+    private static bool _pinch;
+    private static double _pLat, _pLon, _pZ0, _pD0, _pinchScale = 1;
+
+    /// <summary>
+    /// Two fingers (DeviceSession.HandleView: the panel's MSG_VIEW, or the browser's two fingers): spreading them zooms in
+    /// about the place between them, which stays under them as they move (so they also move the map). Meanwhile the
+    /// picture is the zoom below stretched (1 to 2 times); lifted, the nearest whole zoom, drawn from its tiles.
+    /// </summary>
+    public static void Gesture(byte phase, int cx, int cy, int dist)
+    {
+        lock (DrawLock)
+        {
+            if (phase == Proto.ViewBegin)
+            {
+                _pinch = _tab == 0 && MapR.Contains(cx, cy);
+                if (!_pinch) return;
+                _onMap = false; _drag = 0;
+                double wx = AprsMap.WorldX(_lon, _z) + (cx - MapMidX), wy = AprsMap.WorldY(_lat, _z) + (cy - MapMidY);
+                _pLon = AprsMap.Lon(wx, _z);
+                _pLat = AprsMap.Lat(wy, _z);
+                _pZ0 = _z;
+                _pD0 = Math.Max(20, dist);
+                return;
+            }
+            if (!_pinch || phase is not (Proto.ViewUpdate or Proto.ViewEnd)) return;
+            bool end = phase == Proto.ViewEnd;
+            double zf = Math.Clamp(_pZ0 + Math.Log2(Math.Max(20, dist) / _pD0), MinZoom, MaxZoom);
+            int z = end ? (int)Math.Round(zf) : (int)Math.Floor(zf);
+            double s = end ? 1 : Math.Pow(2, zf - z);
+            SetCenter(AprsMap.WorldX(_pLon, z) - (cx - MapMidX) / s, AprsMap.WorldY(_pLat, z) - (cy - MapMidY) / s, z);
+            _z = z;
+            _pinchScale = s;
+            if (end) _pinch = false;
+            _version++;
+        }
+    }
 
     public static void Tap(int x, int y)
     {
         if (y >= TabY)
         {
             int t = Math.Clamp(x / TabW, 0, Tabs.Length - 1);
-            if (t != _tab) { _tab = t; _version++; }
+            if (t != _tab) { _tab = t; _version++; if (t == 0) _mapFresh = true; }
             return;
         }
         if (_tab == 0) TapMap(x, y);
@@ -1094,8 +1357,6 @@ internal static class AprsScreen
     private static void TapMap(int x, int y)
     {
         var layer = CurLayer();
-        if (BtnPlus.Contains(x, y)) { _z = Math.Min(_z + 1, Math.Min(layer?.MaxZ ?? 18, 18)); _version++; return; }
-        if (BtnMinus.Contains(x, y)) { _z = Math.Max(_z - 1, 3); _version++; return; }
         if (BtnHome.Contains(x, y)) { Home(); return; }
         if (BtnLayer.Contains(x, y))
         {
@@ -1113,6 +1374,16 @@ internal static class AprsScreen
         if (BtnFilter.Contains(x, y)) { _mapFilter = (_mapFilter + 1) % 4; _version++; return; }
         if (MapR.Contains(x, y))
         {
+            long now = Environment.TickCount64;
+            if (now - _mapTapAt < DoubleTapMs && Math.Abs(x - _mapTapX) < DoubleTapPx && Math.Abs(y - _mapTapY) < DoubleTapPx)
+            {
+                _mapTapAt = long.MinValue / 2;
+                _sel = _selBeforeTap;
+                ZoomAt(_z + 1, x, y);
+                _version++;
+                return;
+            }
+            _mapTapAt = now; _mapTapX = x; _mapTapY = y; _selBeforeTap = _sel;
             var hit = StationAt(x, y);
             if (hit is not null) _sel = hit;
             else if (_sel is not null) _sel = null;
@@ -1223,6 +1494,7 @@ internal static class AprsScreen
     /// </summary>
     internal static int Test(string dir, string? folder)
     {
+        AprsBeacon.Offline = true;   // only drawn: nothing is marked read in APRSBox, nothing sent
         if (folder is not null) AprsData.FolderOverride = folder;
         Directory.CreateDirectory(dir);
         long t0 = Environment.TickCount64;
@@ -1300,6 +1572,9 @@ internal static class AprsScreen
         Shot("6-pakiety");
         _pkFilter = 0;
         Shot("7-pakiety-wszystko");
+        _pkScrollX = 300;
+        Shot("7b-pakiety-w-bok");
+        _pkScrollX = 0;
         _tab = 0;
         _z = 8;
         Home();
@@ -1320,6 +1595,31 @@ internal static class AprsScreen
         _armedUntil = Environment.TickCount64 + 20_000;   // only drawn: nothing is sent (no TapBeacon here)
         Shot("14-beacon-pyta");
         _armedUntil = 0;
+        // Zoom without + / -: a double tap in, a long press out, two fingers (the place between them stays under them).
+        Home();
+        int zA = _z;
+        Tap(300, 220); Tap(300, 220);
+        int zB = _z;
+        Hold(300, 220);
+        int zC = _z;
+        Gesture(Proto.ViewBegin, 300, 220, 100);
+        Gesture(Proto.ViewUpdate, 330, 200, 170);
+        Shot("16-dwa-palce");
+        Console.WriteLine($"zoom: start {zA}, dwuklik {zB}, dlugi {zC}, dwa palce w trakcie {_z} x{_pinchScale:F2}");
+        Gesture(Proto.ViewEnd, 330, 200, 170);
+        Shot("17-dwa-palce-koniec");
+        Console.WriteLine($"zoom po dwoch palcach {_z}, wybrana stacja {_sel ?? "-"}");
+        // The elevation layer (APRSBox paints it; its cache keeps .jpg, a missing tile painted here the same way).
+        if (MapLayers.FirstOrDefault(l => l.Painted) is { } elev)
+        {
+            _layerId = elev.Id;
+            Home();
+            Shot("18-wysokosci");
+            _z = 14;
+            Shot("19-wysokosci-z14");
+            _layerId = -1;
+            Home();
+        }
         Console.WriteLine($"PTT {AprsPtt.Now} ({AprsPtt.Info}), dzwiek {AprsAudio.Status ?? "ok"} {AprsAudio.Device}, linie {AprsAudio.Lines}");
         // The message bubble (the other screens), on a grey picture: as DeviceSession puts it over a frame.
         var cur = new ushort[Proto.W * Proto.H];

@@ -607,6 +607,15 @@ internal sealed class TileEncoder
     /// gold tick, came out blurred; only the mirror and the camera move like video).</summary>
     public bool LossyAllowed { get; set; } = true;
 
+    /// <summary>
+    /// A big one-off change on one of the panel's own screens (13.12, user: the APRS map "widać kwadraty", "czarne
+    /// kwadraty", "zrób to płynniejsze"): its changed tiles inside this rectangle (tile units; empty: none) may go as JPEG
+    /// now - a tenth of the lossless size, in at once instead of square by square over a few tenths of a second - and
+    /// are sent again exactly once they have held still (the refine above). The rest of the screen stays lossless.
+    /// NOT SET NOW (13.12: tried and taken back at the user's word - always empty).
+    /// </summary>
+    public System.Drawing.Rectangle BurstTiles { get; set; }
+
     /// <summary>Lossy coder for photographic strips; null keeps everything lossless.</summary>
     public JpegEncoder? Jpeg { get; set; }
 
@@ -682,9 +691,14 @@ internal sealed class TileEncoder
 
     /// <param name="softRgb">The same frame before sharpening, as 8-bit R,G,B (see FrameProcessor.SoftRgb); JPEG strips are coded from this.</param>
     /// <param name="tiles">False: detection only (motion, film, video mode); no strips, prev untouched, so every change is still owed and goes out with a later frame.</param>
+    /// <summary>The last frame stopped at the byte budget: more of this picture follows in the next frames. NOT READ NOW
+    /// (13.12: it was for the panel's off-screen composing of the APRS screen, taken back).</summary>
+    public bool CutShort { get; private set; }
+
     public void Encode(ushort[] cur, ushort[] prev, bool forceFull, byte[] softRgb, bool tiles = true)
     {
         int p = 0;
+        CutShort = false;
         StripCount = 0;
         JpegCount = 0;
         _soft = softRgb;
@@ -769,7 +783,8 @@ internal sealed class TileEncoder
                 // into pieces too narrow for JPEG, and sent them raw — measured
                 // as 17-45% raw strips and the frame rate swinging 7-25 fps,
                 // against 27-28 fps with this simpler rule.
-                _motion[tx] = _videoMode && changed && LossyAllowed;
+                _motion[tx] = (_videoMode && changed && LossyAllowed) ||
+                              (changed && tx >= BurstTiles.Left && tx < BurstTiles.Right && ty >= BurstTiles.Top && ty < BurstTiles.Bottom);
             }
 
             // Runs of dirty tiles, broken wherever the motion mode changes, so
@@ -802,6 +817,7 @@ internal sealed class TileEncoder
                 // mid-strip would put a half-written payload on the wire.
                 if (p >= MaxFrameBytes)
                 {
+                    CutShort = true;
                     // Resume at this row, not the next one: the row may be
                     // only half emitted, and re-sending the part that already
                     // went out costs one duplicate strip, where skipping the

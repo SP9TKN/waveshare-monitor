@@ -149,6 +149,7 @@ internal static class AprsData
         changed |= ReadStations(db);
         changed |= ReadFrames(db);
         changed |= KeepRoutes(db);
+        changed |= ReadMapCfg();   // only its file's time, unless it changed (the journal read in APRSBox: at once here)
         // Once a minute anyway: the map's hour and the tracks' window move on with no new frame too.
         long minute = Environment.TickCount64 / 60_000;
         if (minute != _minute) { _minute = minute; changed = true; }
@@ -185,8 +186,42 @@ internal static class AprsData
         if (Links != (d2m, lora, isUp)) { Links = (d2m, lora, isUp); changed = true; }
         var layers = AprsMap.Layers(db);
         if (!ReferenceEquals(layers, MapLayers)) { MapLayers = layers; changed = true; }
-        changed |= ReadMapCfg();
+        changed |= ReadJournal(db);
         return changed;
+    }
+
+    // ---- the journal (Dziennik APRS, 13.12, user: a new report lights its button, read anywhere - dark everywhere):
+    // its newest daily report and monthly summary (APRSBox's journal_reports), and the newest ones read (its desktop.ini
+    // [journal] read_daily / read_monthly - its journal window sets them when opened, the panel when its tab is). ----
+
+    /// <summary>The journal's newest daily report and monthly summary ("2026-12-12", "2026-11"; "" none).</summary>
+    public static (string Daily, string Monthly) JournalNewest { get; private set; } = ("", "");
+    /// <summary>The newest ones read.</summary>
+    public static (string Daily, string Monthly) JournalRead { get; private set; } = ("", "");
+    /// <summary>A report not read yet - APRSBox's own rule (its main window's _refresh_journal_badge).</summary>
+    public static bool JournalNew =>
+        JournalNewest.Daily.Length > 0 && string.CompareOrdinal(JournalNewest.Daily, JournalRead.Daily) > 0 ||
+        JournalNewest.Monthly.Length > 0 && string.CompareOrdinal(JournalNewest.Monthly, JournalRead.Monthly) > 0;
+
+    /// <summary>The panel has just marked them read (APRSBox's file follows in a moment).</summary>
+    public static void JournalMarked(string daily, string monthly)
+    {
+        JournalRead = (daily.Length > 0 ? daily : JournalRead.Daily, monthly.Length > 0 ? monthly : JournalRead.Monthly);
+        Interlocked.Increment(ref _version);
+    }
+
+    private static bool ReadJournal(AprsDb db)
+    {
+        string daily = "", monthly = "";
+        try
+        {
+            foreach (var r in db.Rows("SELECT kind, MAX(period_key) FROM journal_reports GROUP BY kind"))
+                if (Str(r[0]) == "daily") daily = Str(r[1]); else if (Str(r[0]) == "monthly") monthly = Str(r[1]);
+        }
+        catch (Exception) { return false; }   // an APRSBox without its journal: no button lit
+        if (JournalNewest == (daily, monthly)) return false;
+        JournalNewest = (daily, monthly);
+        return true;
     }
 
     /// <summary>
@@ -208,22 +243,31 @@ internal static class AprsData
         var t = File.GetLastWriteTimeUtc(file);   // no file: a fixed 1601 date, the defaults
         if (t == _cfgTime) return false;
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var journal = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             if (File.Exists(file))
             {
-                bool inMap = false;
+                Dictionary<string, string>? into = null;
                 foreach (var raw in File.ReadLines(file))
                 {
                     string l = raw.Trim();
-                    if (l.StartsWith('[')) { inMap = l.Equals("[map]", StringComparison.OrdinalIgnoreCase); continue; }
-                    if (inMap && l.IndexOf('=') is > 0 and var eq) map[l[..eq].Trim()] = l[(eq + 1)..].Trim();
+                    if (l.StartsWith('['))
+                    {
+                        into = l.Equals("[map]", StringComparison.OrdinalIgnoreCase) ? map
+                             : l.Equals("[journal]", StringComparison.OrdinalIgnoreCase) ? journal : null;
+                        continue;
+                    }
+                    if (into is not null && l.IndexOf('=') is > 0 and var eq) into[l[..eq].Trim()] = l[(eq + 1)..].Trim();
                 }
             }
         }
         catch (IOException) { return false; }      // APRSBox writing it just now: the next time
         catch (UnauthorizedAccessException) { return false; }
         _cfgTime = t;
+        var read = (journal.GetValueOrDefault("read_daily") ?? "", journal.GetValueOrDefault("read_monthly") ?? "");
+        bool journalChanged = read != JournalRead;
+        JournalRead = read;
         bool B(string k, bool def) => map.TryGetValue(k, out var v) ? v.ToLowerInvariant() switch { "true" or "1" => true, "false" or "0" => false, _ => def } : def;
         int I(string k) => map.TryGetValue(k, out var v) && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : 0;
         int track = I("track_window_seconds"), obj = I("object_window_seconds"), path = I("rf_paths_window_seconds");
@@ -236,7 +280,7 @@ internal static class AprsData
             path > 0 ? WindowOpts.MinBy(o => Math.Abs(o - path)) : 3600,
             B("rf_paths_rf", true),
             B("rf_paths_aprsis", true));
-        if (cfg == Cfg) return false;
+        if (cfg == Cfg) return journalChanged;
         Cfg = cfg;
         return true;
     }
@@ -892,6 +936,35 @@ internal static class AprsData
     /// <summary>The screen shows this conversation: its messages read on (within a second).</summary>
     public static void WantThread(long id) => Volatile.Write(ref _threadWant, id);
 
+    // ---- read on the panel, at once (13.12, user: "przeczytało się, ale po czasie. zrób normalnie"): a conversation
+    // marked read here shows read straight away, before APRSBox's own write (its Python, ~0.75 s) and this server's next
+    // read of its data; held so for 30 s or until APRSBox's data agrees. ----
+    private static readonly Dictionary<long, long> _readLocal = new();
+    private static Dictionary<long, int> _convCounted = new();   // per conversation: its unread in the inbox badge
+
+    public static void MarkReadLocal(long id)
+    {
+        lock (_readLocal) _readLocal[id] = Environment.TickCount64;
+        Convs = Convs.Select(c => c.Id == id && c.Unread > 0 ? c with { Unread = 0 } : c).ToArray();
+        var counted = _convCounted;
+        if (counted.TryGetValue(id, out int n) && n > 0) Unread = Math.Max(0, Unread - n);
+        if (ThreadId == id) ThreadMsgs = ThreadMsgs.Select(m => m.Unread ? m with { Unread = false } : m).ToArray();
+        Interlocked.Increment(ref _version);
+    }
+
+    /// <summary>APRSBox's messages read again at the next poll (its data has just changed).</summary>
+    public static void ReadSoon() => _msgAt = long.MinValue / 2;
+
+    private static HashSet<long> ReadLocally()
+    {
+        long now = Environment.TickCount64;
+        lock (_readLocal)
+        {
+            foreach (var k in _readLocal.Where(kv => now - kv.Value > 30_000).Select(kv => kv.Key).ToList()) _readLocal.Remove(k);
+            return _readLocal.Keys.ToHashSet();
+        }
+    }
+
     private static bool ReadMessages(AprsDb db)
     {
         long now = Environment.TickCount64, want = Volatile.Read(ref _threadWant);
@@ -910,9 +983,10 @@ internal static class AprsData
         if (thread && want >= 0)
         {
             var list = new List<Msg>();
+            bool readHere = ReadLocally().Contains(want);
             foreach (var r in db.Rows("SELECT id, direction, sender, addressee, message_text, status, is_unread, created_at FROM aprs_messages " +
                                       "WHERE conversation_id = ?1 ORDER BY id DESC LIMIT 150", want))
-                list.Add(new Msg(Lng(r[0]) ?? 0, Str(r[1]) == "rx", Str(r[2]), Str(r[3]), Str(r[4]), Str(r[5]), Lng(r[6]) == 1, Time(Str(r[7])) ?? DateTime.MinValue));
+                list.Add(new Msg(Lng(r[0]) ?? 0, Str(r[1]) == "rx", Str(r[2]), Str(r[3]), Str(r[4]), Str(r[5]), Lng(r[6]) == 1 && !readHere, Time(Str(r[7])) ?? DateTime.MinValue));
             list.Reverse();
             ThreadMsgs = list.ToArray();
             ThreadId = want;
@@ -932,10 +1006,14 @@ internal static class AprsData
         if (ids.Count > 0)
             foreach (var r in db.Rows($"SELECT id, message_text, direction FROM aprs_messages WHERE id IN ({string.Join(',', ids)})"))
                 last[Lng(r[0]) ?? 0] = (Str(r[1]), Str(r[2]) == "rx");
+        var local = ReadLocally();
         Convs = rows.Select(r =>
         {
             var l = last.TryGetValue(Lng(r[7]) ?? 0, out var v) ? v : ("", true);
-            return new Conv(Lng(r[0]) ?? 0, DisplayCall(Str(r[1]), Str(r[2])), Str(r[3]) == "group", (int)(Lng(r[4]) ?? 0), (int)(Lng(r[5]) ?? 0),
+            long id = Lng(r[0]) ?? 0;
+            int dbUnread = (int)(Lng(r[5]) ?? 0);
+            if (dbUnread == 0 && local.Contains(id)) lock (_readLocal) _readLocal.Remove(id);   // APRSBox agrees now
+            return new Conv(id, DisplayCall(Str(r[1]), Str(r[2])), Str(r[3]) == "group", (int)(Lng(r[4]) ?? 0), local.Contains(id) ? 0 : dbUnread,
                             Time(Str(r[6])) ?? DateTime.MinValue, l.Item1, l.Item2);
         }).ToArray();
 
@@ -944,17 +1022,23 @@ internal static class AprsData
         var alarm = SettingList(db, "aprs.alarm_groups").ToHashSet();
         var muted = SettingList(db, "messages.muted_senders");
         int unread = 0;
-        foreach (var r in db.Rows("SELECT c.remote_callsign, c.remote_ssid, m.addressee, m.sender, COUNT(m.id) FROM aprs_message_conversations c " +
+        var counted = new Dictionary<long, int>();
+        foreach (var r in db.Rows("SELECT c.remote_callsign, c.remote_ssid, m.addressee, m.sender, COUNT(m.id), c.id FROM aprs_message_conversations c " +
                                   "JOIN aprs_messages m ON m.conversation_id = c.id WHERE m.direction = 'rx' AND m.is_unread = 1 " +
                                   "GROUP BY c.id, m.addressee, m.sender"))
         {
+            long cid = Lng(r[5]) ?? 0;
+            if (local.Contains(cid)) continue;   // read here a moment ago
             string conv = DisplayCall(Str(r[0]), Str(r[1]));
             if (own.Length > 0 && Canonical(conv) == own) continue;
             if (alarm.Contains(conv.Trim().ToUpperInvariant()) || alarm.Contains(Str(r[2]).Trim().ToUpperInvariant())) continue;
             string sender = Canonical(Str(r[3]));
             if (muted.Any(m => m == sender || !m.Contains('-') && sender.Split('-')[0] == m)) continue;
-            unread += (int)(Lng(r[4]) ?? 0);
+            int n = (int)(Lng(r[4]) ?? 0);
+            unread += n;
+            counted[cid] = counted.GetValueOrDefault(cid) + n;
         }
+        _convCounted = counted;
         Unread = unread;
     }
 

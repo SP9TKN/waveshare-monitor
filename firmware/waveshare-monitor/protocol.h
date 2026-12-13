@@ -119,6 +119,8 @@
 #define DG_FLAG_REPAINT   0x01
 #define DG_FLAG_FRAME_END 0x02
 #define DG_FLAG_FILM_HALF 0x04   // FILM: the band's scan is tw*8 x th*8 px, doubled on the panel
+#define DG_FLAG_SCREEN    0x80   // DATA, FILM (13.12): drawn for screen (flags >> DG_SCREEN_SHIFT) & 7 - dropped once another is on show
+#define DG_SCREEN_SHIFT   4
 // DATA: u8 type, u8 flags, u16 session, u32 seq, u8 rectCount, rects[]
 //   rect: u8 tx, u8 ty, u8 tw, u8 mode, u16 len, payload[len]
 // ACK:  u8 type, u8 flags, u16 session, u32 highest, u32 bitmap, u16 fps10, u16 blitMs,

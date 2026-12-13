@@ -162,6 +162,16 @@ def liczba(v, k):
         return None
 
 
+def procent_z_napiecia(vb, nominal=None):
+    """13.12 (decyzja uzytkownika): 12,6 V lub wiecej na akumulator 12 V = 100 %, ponizej rowno w dol do 0 % przy 10,5 V
+    (koniec rozladowania pod obciazeniem). Na sieci ladowarka trzyma 13,5-13,85 V/akumulator -> 100 %.
+    Szacunek samego UPS-a (battery.charge, po kazdym uspieniu liczy od ~70 %) zostaje jako ladunek_ups."""
+    if vb is None:
+        return None
+    n = max(1, round((nominal or 24.0) / 12.0))   # SUA1500I: 24 V = 2 akumulatory 12 V
+    return int(round(max(0.0, min(1.0, (vb / n - 10.5) / (12.6 - 10.5))) * 100))
+
+
 def mediana(lista):
     lista = [x for x in lista if x is not None]
     return statistics.median(lista) if lista else None
@@ -754,8 +764,9 @@ class Monitor:
         if s.get('ups_od') is None:
             s['ups_od'] = int(teraz)
             s['czas_odpowiedzi_s'] = int(teraz - s['start'])
-            lad = liczba(v, 'battery.charge')
+            lad = procent_z_napiecia(liczba(v, 'battery.voltage'), liczba(v, 'battery.voltage.nominal'))
             s['ladunek_start'] = lad
+            s['vbat_start'] = liczba(v, 'battery.voltage')   # pierwszy odczyt po obudzeniu - blisko napiecia spoczynkowego
             pop = next((x for x in reversed(self.sesje) if x.get('ladunek_koniec') is not None and x.get('koniec')), None)
             if pop and lad is not None:
                 dni = (teraz - pop['koniec']) / 86400
@@ -768,7 +779,7 @@ class Monitor:
         elif self.po_odwolaniu is not None:
             self.wyjscie_od = teraz   # Smart-UPS po wlaczeniu wyjsc robi autotest (ok. 11 s na baterii) - to nie zanik
             self.zdarzenie('ups', f'UPS znów odpowiada po {czas_slownie(teraz - self.po_odwolaniu)} od włączenia gniazdka '
-                                  f'(zdążył zgasnąć i wstał sam), bateria {liczba(v, "battery.charge") or "?"}%')
+                                  f'(zdążył zgasnąć i wstał sam), bateria {procent_z_napiecia(liczba(v, "battery.voltage"), liczba(v, "battery.voltage.nominal"))}%')
         else:
             self.zdarzenie('ups', 'Łączność z UPS-em wróciła' + (' (skrypt uruchomiony ponownie)' if self.wznowiona else ''))
         self.wznowiona = False
@@ -817,7 +828,10 @@ class Monitor:
     def probka(self, v, teraz):
         s = self.sesja
         fl = set(v.get('ups.status', '').split())
-        vin, lad, vb, rt = liczba(v, 'input.voltage'), liczba(v, 'battery.charge'), liczba(v, 'battery.voltage'), liczba(v, 'battery.runtime')
+        vin, lad_ups, vb, rt = liczba(v, 'input.voltage'), liczba(v, 'battery.charge'), liczba(v, 'battery.voltage'), liczba(v, 'battery.runtime')
+        lad = procent_z_napiecia(vb, liczba(v, 'battery.voltage.nominal'))   # 13.12: procent z napiecia (wyswietlany wszedzie)
+        if lad is None:
+            lad = lad_ups
         w = self.moc(v)
         pw = self.g.get('w') if self.g.get('stan') in ('wl', 'wyl') else None
         tb = liczba(v, 'battery.temperature')
@@ -843,7 +857,7 @@ class Monitor:
                     'ob_rodzaj': self.ob_rodzaj, 'przejscie': self.przejscie,   # uaktualniane po _flagi (bez okna bez tych pol)
                     'obc_proc': liczba(v, 'ups.load'), 'w': None if w is None else round(w, 1), 'w_gniazdko': pw,
                     'straty_w': None if (pw is None or w is None or self.g.get('stan') != 'wl') else round(pw - w, 1),
-                    'ladunek': lad, 'vbat': vb, 'czas_pracy_s': rt, 'temp_bat': tb, 'temp': tb,
+                    'ladunek': lad, 'ladunek_ups': lad_ups, 'vbat': vb, 'czas_pracy_s': rt, 'temp_bat': tb, 'temp': tb,
                     'przyczyna': przyczyna, 'czulosc': v.get('input.sensitivity'), 'alarm': v.get('ups.beeper.status'),
                     'prog_czas_s': liczba(v, 'battery.runtime.low'), 'prog_proc': liczba(v, 'battery.charge.low'),
                     'test': self._test_teraz(v, fl, teraz), 'test_t': (self.test_ost or {}).get('t'),
@@ -873,11 +887,11 @@ class Monitor:
                 s['obc_max_w'] = round(w if s['obc_max_w'] is None else max(s['obc_max_w'], w), 1)
                 s['_w_s'] += w
                 s['_w_n'] += 1
-            if s['ladowanie_s'] is None and s.get('ups_od') and 'OB' not in fl and 'CHRG' not in fl and (lad or 0) >= 99:
+            if s['ladowanie_s'] is None and s.get('ups_od') and 'OB' not in fl and 'CHRG' not in fl and (lad_ups or 0) >= 99:
                 s['ladowanie_s'] = int(teraz - s['ups_od'])
-            if 'OL' in fl and 'OB' not in fl and 'CHRG' not in fl and (lad or 0) >= 100 and vb is not None and len(s['_vf']) < 2000:
+            if 'OL' in fl and 'OB' not in fl and 'CHRG' not in fl and (lad_ups or 0) >= 100 and vb is not None and len(s['_vf']) < 2000:
                 s['_vf'].append(vb)
-            if 'OL' in fl and 'OB' not in fl and (lad or 0) >= 99 and rt and w is not None and len(s['_rt']) < 2000:
+            if 'OL' in fl and 'OB' not in fl and (lad_ups or 0) >= 99 and rt and w is not None and len(s['_rt']) < 2000:
                 s['_rt'].append((w, rt))
             for f in fl:
                 if f not in s['flagi']:

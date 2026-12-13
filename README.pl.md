@@ -32,7 +32,7 @@ zrzut (<code>/api/screen.bmp</code>).</sub></p>
 | **Lustro** | pulpit Windows na panelu przez WiFi: 1920×1080 uśrednione do 800×448 na karcie graficznej; przybliżanie dwoma palcami czyta pulpit w pełnej rozdzielczości, więc tekst robi się ostrzejszy, a nie bardziej rozmyty; lupa 1:1 wokół kursora |
 | **Prawdziwy dotyk** | jeden palec to dotyk w Windows (stuknięcie = klik, przytrzymanie = prawy klik, przeciąganie); albo **tryb gładzika** jak w laptopie |
 | **Tryb FILM** | sam znajduje okno z filmem i wysyła je jako pasy JPEG, które panel dekoduje na obu rdzeniach: ok. 30 kl./s na połowie ekranu, bez rwania obrazu (trzy bufory ekranu) |
-| **APRS** | uproszczony podgląd stacji [APRSBox](https://github.com/SP9TKN/APRSBox) na tym samym komputerze: mapa z warstwami APRSBox i karty stacji (ścieżka, odległość, ruch, pogoda), ślady i ścieżki RF rysowane dokładnie tak jak na mapie APRSBox i z jej ustawieniami; pakiety Direwolfa; wodospad audio z lampkami nasłuchu / nadawania jak w Audio PTT; wiadomości oraz dobowe i miesięczne raporty dziennika APRS do czytania; beacon na żądanie przez kolejkę samego APRSBox (dwa stuknięcia); dymek na każdym ekranie, gdy przyjdzie wiadomość do własnej stacji. Serwer tylko czyta bazę APRSBox |
+| **APRS** | uproszczony podgląd stacji [APRSBox](https://github.com/SP9TKN/APRSBox) na tym samym komputerze: mapa z warstwami APRSBox i karty stacji (ścieżka, odległość, ruch, pogoda), ślady i ścieżki RF rysowane dokładnie tak jak na mapie APRSBox i z jej ustawieniami; pakiety Direwolfa; wodospad audio z lampkami nasłuchu / nadawania jak w Audio PTT; wiadomości oraz dobowe i miesięczne raporty dziennika APRS do czytania; beacon na żądanie przez kolejkę samego APRSBox (dwa stuknięcia); dymek na każdym ekranie, gdy przyjdzie wiadomość do własnej stacji. Mapę przybliża się dwoma palcami, dwuklik przybliża, długie przytrzymanie oddala (myszą w podglądzie www tak samo); wodospad audio rysuje sam panel, płynnie; wiadomości i raporty przeczytane na panelu są przeczytane też w APRSBox, a zakładka Raporty świeci na pomarańczowo, gdy czeka nowy raport. Powrót na ten ekran od razu pokazuje jego ostatni obraz. Serwer tylko czyta bazę APRSBox (a przeczytanie wiadomości i raportów zapisuje własnym kodem APRSBox) |
 | **Skaner** | SDR Oxide: oba radia z widmem i wodospadem w palecie samego SDR Oxide, START / STOP / NEXT / MUTE według prawdziwego stanu skanera SDR Oxide, linia emisji cyfrowej (grupa DMR, D-Star) z dekodera SDR Oxide; podwójne stuknięcie otwiera **lupę** — jedno radio na cały ekran (wodospad, widmo albo oba), pasek poziomów, suwak BW, CENTER i częstotliwość palcem; bufor I/Q z kolorowym paskiem czasu i listą transmisji; dymek z kanałem przy każdej transmisji, na każdym ekranie oprócz ustawień |
 | **Prąd** | gniazdka Tuya odczytywane w sieci domowej co 5 s (chmura Tuya tylko jako zapas): W, A, V, kWh i koszt dziś i w miesiącu, wykresy 24 h i 30 dni, włączanie i wyłączanie |
 | **UPS** | APC Smart-UPS odczytywany przez serwer NUT na routerze: czas pracy, bateria, obciążenie, sieć i wyjście, wykresy sesji, 24 h, 7 i 30 dni, ocena baterii, testy, polecenia i ustawienia; po wyłączeniu jego gniazdka Tuya zasypia (0 W) i budzi się razem z nim |
@@ -46,7 +46,8 @@ zrzut (<code>/api/screen.bmp</code>).</sub></p>
 ## Ekrany
 
 Ikony na pasku u góry przełączają ekrany: lustro, APRS, skaner, pogoda, prąd, kamera i ustawienia; dalej wyciszenie
-wszystkiego, lupa, tryb jasny / ciemny i wygaszenie ekranu.
+wszystkiego, lupa, tryb jasny / ciemny i wygaszenie ekranu. Lupa działa na każdym ekranie: na własnych ekranach panelu
+powiększa obraz dwa razy, a palcem przesuwa się ją po ekranie.
 
 <p align="center"><img src="docs/images/lupa.png" width="80%" alt="Lupa: radio 70 cm na cały ekran, widmo nad wodospadem, z prawej pasek poziomów"></p>
 <p align="center"><sub><b>Lupa</b> — jedno radio na cały ekran, tu 70 cm w trakcie odbioru na 438,3625 MHz. Pasek: stan
@@ -76,7 +77,7 @@ drukarki (postęp, dysza i stół, czas do końca). Pozostałe gniazdka, sumy i 
 
 | | |
 |---|---|
-| <img src="docs/images/ups-card-charts.png" width="400" alt="Karta UPS-a, wykresy"><br>**UPS — wykresy**: napięcie sieci, moc drukarki obok mocy pobieranej z gniazdka (różnica to straty samego UPS-a), naładowanie, napięcie i temperatura baterii — dla sesji, 24 h, 7 albo 30 dni | <img src="docs/images/ups-card-history.png" width="400" alt="Karta UPS-a, historia"><br>**UPS — historia**: sesje druku, ile zużył sam UPS, ocena baterii (z jej testów i czasu pracy w czasie) i zdarzenia |
+| <img src="docs/images/ups-card-charts.png" width="400" alt="Karta UPS-a, wykresy"><br>**UPS — wykresy**: napięcie sieci, moc drukarki obok mocy pobieranej z gniazdka (różnica to straty samego UPS-a), naładowanie (liczone z napięcia baterii), napięcie i temperatura baterii — dla sesji, 24 h, 7 albo 30 dni | <img src="docs/images/ups-card-history.png" width="400" alt="Karta UPS-a, historia"><br>**UPS — historia**: sesje druku, ile zużył sam UPS, ocena baterii (z jej testów i czasu pracy w czasie) i zdarzenia |
 | <img src="docs/images/ups-card-commands.png" width="400" alt="Karta UPS-a, polecenia"><br>**UPS — polecenia**: testy baterii, test diod i brzęczyka, zasilanie drukarki (wyjście UPS-a) wł. / wył. / restart, uśpij teraz; ryzykowne wymagają drugiego stuknięcia | <img src="docs/images/printer-card.png" width="400" alt="Karta drukarki, wydruk"><br>**Drukarka — wydruk**: postęp, czas do końca i godzina końca, temperatury, moc; pauza i anulowanie |
 | <img src="docs/images/printer-card-charts.png" width="400" alt="Karta drukarki, wykresy"><br>**Drukarka — wykresy**: dysza i stół (przerywana: temperatura zadana) i moc gniazdka — dla sesji, wydruku albo 24 h | <img src="docs/images/web-panel-mirror.png" width="400" alt="Panel w przeglądarce"><br>**Panel w przeglądarce** (`/ekran`): pasek i obraz panelu; kliknięcie to stuknięcie w panel |
 
@@ -306,7 +307,9 @@ Jego folder wpisz do `tuya.txt` jako `aprsbox_folder`. Serwer tylko czyta: bazę
 kafelki mapy i symbole APRS, jego `config\desktop.ini` (ustawienia śladów i ścieżek RF mapy) i raporty dziennika APRS.
 Dźwięk idzie z karty wpisanej w `direwolf.conf` Direwolfa (`ADEVICE`); lampka nadawania czyta linię DTR przez uchwyt,
 który Direwolf ma do swojego portu PTT, bez otwierania portu. Nic nie jest nadawane oprócz beaconu, a ten tylko przez
-kolejkę samego APRSBox, po dwóch stuknięciach na panelu.
+kolejkę samego APRSBox, po dwóch stuknięciach na panelu. Jedyne, co serwer zapisuje w APRSBox, to „przeczytane”:
+rozmowa otwarta na panelu (własne `mark_conversation_read` APRSBox) i przeczytany raport (`[journal]` w jego
+`config\desktop.ini`), oba przez Pythona z `.venv` APRSBox.
 
 ## Ustawienia
 

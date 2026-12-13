@@ -133,7 +133,8 @@ struct WfRect { uint16_t x, y, w, h; uint32_t lastMs; };
 #define WF_SLOTS 6   // the waterfalls and (3.12) spectrum lines the panel draws itself: cards 2 + 2, lupa 1 + 1
 static WfRect g_wf[WF_SLOTS] = {};
 // Coded waterfalls (3.12, see wcSlot): one byte per pixel, drawn through the server's colour table.
-static WfCodes g_wc[4] = {};   // (the type: wfcodes.h): the two cards and the lupa of each radio
+#define WC_SLOTS 6   // the two cards and the lupa of each radio; the APRS screen's two (13.12)
+static WfCodes g_wc[WC_SLOTS] = {};   // (the type: wfcodes.h)
 // Scratch rows of the network task for the coded waterfalls (one task: shared, internal RAM is short).
 static uint16_t g_wcRgb[WS_W];
 static uint8_t  g_wcCodes[WS_W];   // the two cards and the lupa
@@ -203,6 +204,7 @@ static volatile uint16_t g_udpSession = 0;
 static volatile uint32_t g_udpServerIp = 0;
 static volatile uint16_t g_udpServerPort = 0;
 static volatile uint32_t g_rxDgrams = 0, g_rxDrops = 0, g_rxStale = 0, g_rxMaxGapMs = 0;
+static volatile uint32_t g_rxOtherScreen = 0;   // datagrams dropped, drawn for the screen just left (DG_FLAG_SCREEN, 13.12)
 // Frame buffer writes from more than one core (drawTask and the two film decoders): whoever
 // checks tileSeq, blits and updates tileSeq holds this, so the newer datagram always wins.
 static SemaphoreHandle_t g_fbLock;
@@ -305,6 +307,14 @@ static volatile uint16_t g_autoOffMin = 0;       // OPT_AUTOOFF: backlight out a
 static volatile uint32_t g_lastTouchMs = 0;      // the last finger on the glass
 static volatile bool     g_screenOff = false;    // the power icon (or auto-off) put the backlight out; a touch wakes it
 static uint8_t           g_screen = 0;           // the screen on show (OPT_SCREEN; the top bar picks it)
+// Between a screen change and the server's mark for it (MSG_OPTACK OPT_SCREEN, sent ahead of the new screen's waterfall
+// messages, 13.12) the waterfall rows, spectrum lines and bubbles that come are the screen before's, still on the way -
+// seconds of them on a busy link, drawn on the APRS screen and keeping its tiles out ("zawias"): not drawn (wfScreen).
+// Only with a server that sends the marks (one came this session), and at most 3 s.
+static volatile bool     g_wfWait = false;
+static volatile bool     g_screenMarks = false;
+static volatile uint32_t g_wfWaitFrom = 0;
+static volatile uint32_t g_wfWaitMaxMs = 0;      // the longest wait for a mark, for /api/state
 static volatile uint32_t g_touchesSent = 0;      // MSG_TOUCHES and MSG_VIEW sent, for /api/state
 
 static QueueHandle_t uiQ;
@@ -377,12 +387,14 @@ static void sendHello() {
   linkSendOpt(OPT_SRC_RES,    g_set.srcRes);
   linkSendOpt(OPT_DITHER,     g_set.dither);
   linkSendOpt(OPT_TOUCH_MODE, g_set.mouse);
+  g_wfWait = false;        // a new session: marks only once this server is known to send them (OPT_SCREEN below)
+  g_screenMarks = false;
   linkSendOpt(OPT_SCREEN, g_screen);
   linkSendOpt(OPT_STATS, g_set.stats);
   // The server sends FILM datagrams only to a panel that keeps their own tables.
   if (g_filmReady) linkSendOpt(OPT_FILM, 1);
   // Coded waterfalls (3.12): a new floor or contrast is a colour table, not the picture again.
-  linkSendOpt(OPT_WFCODES, 6);   // 2: also MSG_WFVIEW / MSG_WFRESET; 3: also stores (tag in x, store-only rows); 4: MSG_SPECLINE; 5: dashed marks; 6: MSG_OVERLAY
+  linkSendOpt(OPT_WFCODES, 7);   // 2: also MSG_WFVIEW / MSG_WFRESET; 3: also stores (tag in x, store-only rows); 4: MSG_SPECLINE; 5: dashed marks; 6: MSG_OVERLAY; 7: also on the APRS screen (6)
   if (g_scanMode && g_scanAuto) g_scanToggle = true;
   else if (g_scanMode) linkSendOpt(OPT_SCANNER, 1);
   // A new session starts with pictures on: a screen that is out says so again (see screenOffSet).
@@ -763,7 +775,7 @@ static WfCodes* wcSlot(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
   for (auto& s : g_wc)
     if (s.used && (tag ? (s.x & (uint16_t)~WF_X_MASK) == tag : (s.x == x && s.y == y))) { c = &s; break; }
   if (!c) for (auto& s : g_wc) if (!s.used) { c = &s; break; }
-  if (!c) { c = &g_wc[g_wcNext]; g_wcNext = (g_wcNext + 1) % 4; }
+  if (!c) { c = &g_wc[g_wcNext]; g_wcNext = (g_wcNext + 1) % WC_SLOTS; }
   if (!c->used || c->x != x || c->y != y) {
     c->used = true; c->x = x; c->y = y; c->w = 0; c->h = 0; c->top = 0; c->tview = false;
     for (int i = 0; i < 256; i++) {   // grey until the server's colours come
@@ -817,6 +829,153 @@ static void wcRedraw(const WfCodes& c) {
     }
     fbUntracked();
     xSemaphoreGive(g_fbLock);
+  }
+}
+
+// The APRS screen's audio waterfalls (13.12, user: "nie podoba mi się nadal płynność a w zasadzie jej brak", "duży
+// wodospad ale i mały ma działać płynnie", "weź to dobrze zrób"). Measured with the first panel-drawn version:
+//  - moved in place, 0.5 MB a row for the big one, a move took about one refresh (25.6 ms): nearly every refresh
+//    showed the waterfall half moved;
+//  - drawn and switched to row by row, the rows still came over WiFi 30-134 ms apart for 62.5 ms (one in ~35 late),
+//    and 16 rows a second against 39 refreshes left each row on show for 2 or 3 of them.
+// Now the rows wait in a small queue (g_wfq) and a task of their own (wfPresentTask) shows one every second refresh -
+// the server makes them at exactly that pace (51.25 ms) - from a buffer drawn ahead: the next waterfall goes whole
+// into the buffer neither on show nor asked for, and at the refresh it is due the panel is switched to it (the film's
+// page flip). Every refresh shows one whole waterfall, each row for two refreshes. Only on the APRS screen (the
+// scanner's waterfalls stay as they were) and only with three buffers.
+static volatile uint32_t g_wfRows = 0, g_wfGapMax = 0, g_wfGapsLate = 0, g_wfFlipRows = 0, g_wfDrawMax = 0, g_wfDrawSum = 0;
+static uint32_t g_wfLastMs = 0;
+
+#define WFQ_N 16   // rows waiting (a power of two)
+struct WfqRow { uint16_t x, y, w, h; uint32_t epoch; bool clear; };
+static WfqRow   g_wfq[WFQ_N];
+static uint8_t* g_wfqCodes = nullptr;                    // WFQ_N rows of WS_W codes (PSRAM)
+static volatile uint32_t g_wfqHead = 0, g_wfqTail = 0;   // rows taken / rows come
+static SemaphoreHandle_t g_wcMux = nullptr;              // g_wc (codes, colours, slots): the net task and the presenter
+static WfCodes* volatile g_wfqRedraw = nullptr;          // a waterfall to show again (its colours or picture changed)
+static uint16_t* g_wfqRgb = nullptr;                     // the presenter's scratch row (PSRAM)
+static volatile bool g_wfqOn = false;                    // the presenter is there
+
+// The APRS screen's waterfalls go through the presenter (three buffers, not upside-down portrait).
+static inline bool wfqScreen() {
+  return g_wfqOn && g_screen == 6 && !g_scanMode && !g_rot90 && s_nfbs >= 3 && g_tver[0] && !g_fbHomeHold;
+}
+
+// Waterfall c whole into buffer k (not on show, not asked for), the newest row on top, with the bubble over it; the
+// buffers' lock 16 rows at a time (the bubble may change meanwhile), a pause every WF_SCROLL_CHUNK rows: PSRAM left
+// to the LCD's refills.
+static void wcDrawInto(const WfCodes& c, uint8_t k, uint16_t* rgb) {
+  const bool up = g_rot180;
+  const uint16_t cx = c.x & WF_X_MASK;
+  const uint16_t rx = up ? WS_W - cx - c.w : cx, ry = up ? WS_H - c.y - c.h : c.y;
+  for (uint16_t r0 = 0; r0 < c.h; r0 += 16) {
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    for (uint16_t r = r0; r < c.h && r < r0 + 16; r++) {
+      wcRow(c, c.buf + (uint32_t)((c.top + r) % c.h) * c.w, rgb, up);
+      ovRow(s_fbs[k], rx, ry + (up ? c.h - 1 - r : r), c.w, rgb);
+    }
+    xSemaphoreGive(g_fbLock);
+    delayMicroseconds(WF_SCROLL_GAP_US);
+  }
+}
+
+static uint8_t* g_wfqRow = nullptr;   // the presenter's row being taken (PSRAM)
+
+static void wfPresentTask(void*) {
+  uint8_t* row = g_wfqRow;
+  int8_t prepared = -1;          // the buffer drawn for the next switch
+  uint32_t prepEpoch = 0;
+  WfCodes* prepSlot = nullptr;
+  uint32_t lastShow = 0;         // s_lcd.frames at the last switch
+  bool running = false;
+  uint32_t waitFrom = 0;
+  for (;;) {
+    xSemaphoreTake(g_vsyncSem, pdMS_TO_TICKS(40));   // a refresh begins
+    if (!wfqScreen()) {
+      g_wfqHead = g_wfqTail;
+      g_wfqRedraw = nullptr;
+      prepared = -1;
+      running = false;
+      continue;
+    }
+    const uint32_t frame = s_lcd.frames;
+    uint32_t queued = g_wfqTail - g_wfqHead;
+    // 1. The one drawn ahead, at its refresh: every second one (behind - more than 4 waiting - every one).
+    if (prepared >= 0) {
+      if (prepEpoch != g_ovForget) prepared = -1;   // another screen or layout meanwhile
+      else if (((int32_t)(frame - lastShow) >= 2 || queued > 4) && s_fbShown == s_fbAsked && prepared != s_fbShown) {
+        xSemaphoreTake(g_fbLock, portMAX_DELAY);
+        bool shown = false;
+        if (prepEpoch == g_ovForget && s_fbShown == s_fbAsked) {
+          // The tiles that came since it was drawn. One that must take everything (something drawn untracked meanwhile)
+          // brings the old waterfall along: drawn again next time instead.
+          const bool all = !g_tverOk[prepared];
+          fbCatchUp(s_fbShown, prepared);
+          if (!all) {
+            lcdShow(prepared);
+            g_flips = g_flips + 1;
+            g_wfFlipRows = g_wfFlipRows + 1;
+            lastShow = frame;
+            shown = true;
+          }
+        }
+        xSemaphoreGive(g_fbLock);
+        if (!shown && prepSlot) g_wfqRedraw = prepSlot;
+        prepared = -1;
+      }
+      if (prepared >= 0) continue;   // not yet its refresh
+    }
+    // 2. The next one, drawn ahead into the buffer neither on show nor asked for.
+    queued = g_wfqTail - g_wfqHead;
+    WfCodes* redraw = g_wfqRedraw;
+    if (!queued && !redraw) { running = false; continue; }
+    if (!running && queued < 2 && !redraw) {
+      // Starting: two rows in hand first (a late one is covered then), at most 120 ms.
+      if (!waitFrom) waitFrom = millis();
+      if (millis() - waitFrom < 120) continue;
+    }
+    running = true;
+    waitFrom = 0;
+    const uint8_t sh = s_fbShown, as = s_fbAsked;
+    const uint8_t k = sh == as ? (uint8_t)((sh + 1) % 3) : (uint8_t)(3 - sh - as);
+    xSemaphoreTake(g_wcMux, portMAX_DELAY);
+    WfCodes* c = nullptr;
+    uint32_t ep = g_ovForget;
+    if (queued) {
+      for (int i = 0; i < (queued > 6 ? 2 : 1); i++) {   // far behind: two rows a switch
+        const uint32_t h0 = g_wfqHead;
+        __sync_synchronize();
+        const WfqRow q = g_wfq[h0 % WFQ_N];
+        memcpy(row, g_wfqCodes + (h0 % WFQ_N) * WS_W, q.w);
+        g_wfqHead = h0 + 1;
+        if (q.epoch != g_ovForget) continue;   // from before another screen or layout
+        WfCodes* s = wcSlot(q.x, q.y, q.w, q.h);
+        if (!s || !s->buf) continue;
+        if (q.clear) memset(s->buf, 0, (size_t)q.w * q.h);
+        s->top = (uint16_t)((s->top + s->h - 1) % s->h);
+        memcpy(s->buf + (uint32_t)s->top * s->w, row, s->w);
+        c = s;
+        ep = q.epoch;
+      }
+      if (redraw && redraw != c) { /* another waterfall's redraw: next time */ } else g_wfqRedraw = nullptr;
+    } else {
+      c = redraw;
+      g_wfqRedraw = nullptr;
+    }
+    if (c && c->buf && c->w && c->h && ep == g_ovForget) {
+      xSemaphoreTake(g_fbLock, portMAX_DELAY);
+      fbCatchUp(s_fbAsked, k);   // the newest picture (the one asked for) everywhere but the waterfall
+      xSemaphoreGive(g_fbLock);
+      const uint32_t t0 = micros();
+      wcDrawInto(*c, k, g_wfqRgb);
+      const uint32_t dt = micros() - t0;
+      if (dt > g_wfDrawMax) g_wfDrawMax = dt;
+      g_wfDrawSum = g_wfDrawSum + dt;
+      prepared = (int8_t)k;
+      prepEpoch = ep;
+      prepSlot = c;
+    }
+    xSemaphoreGive(g_wcMux);
   }
 }
 
@@ -1230,6 +1389,12 @@ static void ovSet(int16_t x, int16_t y, uint16_t w, uint16_t h, uint32_t len) {
   xSemaphoreGive(g_fbLock);
 }
 
+// Where the panel draws waterfalls (and their spectrum lines and bubbles) itself: the scanner screen and (13.12, user:
+// "wodospad audio przycina, mógłby chodzić płynnie") the APRS screen's audio waterfalls; never in portrait.
+static inline bool wfScreen() {
+  return !g_scanMode && (g_screen == 1 || g_screen == 6) && !g_rot90 && !(g_wfWait && millis() - g_wfWaitFrom < 3000);
+}
+
 static bool handleServerMessage() {
   uint8_t type;
   if (!readExact(&type, 1)) return false;
@@ -1298,6 +1463,15 @@ static bool handleServerMessage() {
         // The settings screen on the server changed one of the panel's own settings.
         case OPT_TOUCH_MODE: if (g_set.mouse != (v != 0)) { g_set.mouse = v != 0; settingsSave(); } break;
         case OPT_STATS:      if (g_set.stats != (v != 0)) { g_set.stats = v != 0; g_barDirty = true; settingsSave(); } break;
+        // The server's mark: what follows is for screen v (13.12, see g_wfWait).
+        case OPT_SCREEN:
+          g_screenMarks = true;
+          if (g_wfWait && v == (int16_t)g_screen) {
+            const uint32_t w = millis() - g_wfWaitFrom;
+            if (w > g_wfWaitMaxMs) g_wfWaitMaxMs = w;
+            g_wfWait = false;
+          }
+          break;
       }
       return true;
     }
@@ -1329,7 +1503,7 @@ static bool handleServerMessage() {
         return false;
       }
       if (!readExact((uint8_t*)row, (size_t)w * 2)) return false;
-      if (g_scanMode || g_screen != 1 || g_rot90) return true;   // only on the scanner screen, not in portrait
+      if (!wfScreen()) return true;   // only on the scanner and APRS screens, not in portrait
       wfScrollIn(x, y, w, h, clearFirst, row);
       return true;
     }
@@ -1341,13 +1515,16 @@ static bool handleServerMessage() {
       if (!readExact((uint8_t*)g_wcRgb, 512)) return false;
       // y's top bit (3.12): a store not on show - its table only kept, nothing drawn.
       const bool keepOnly = (rdU16(b + 2) & 0x8000) != 0;
+      xSemaphoreTake(g_wcMux, portMAX_DELAY);
       WfCodes* c = wcSlot(rdU16(b), rdU16(b + 2) & 0x7FFF, 0, 0);
-      if (!c) return true;
+      if (!c) { xSemaphoreGive(g_wcMux); return true; }
       memcpy(c->lut, g_wcRgb, 512);
-      if (keepOnly || g_scanMode || g_screen != 1 || g_rot90 || !c->buf) return true;
+      if (keepOnly || !wfScreen() || !c->buf) { xSemaphoreGive(g_wcMux); return true; }
       const uint16_t cx = c->x & WF_X_MASK;
       const uint16_t rx = g_rot180 ? WS_W - cx - c->w : cx, ry = g_rot180 ? WS_H - c->y - c->h : c->y;
-      if (wfLive(rx, ry)) wcRedraw(*c);   // only while it is on show: elsewhere the tiles own those pixels
+      // Only while on show (elsewhere the tiles own those pixels); the APRS screen's: shown again by the presenter.
+      if (wfLive(rx, ry)) { if (wfqScreen()) g_wfqRedraw = c; else wcRedraw(*c); }
+      xSemaphoreGive(g_wcMux);
       return true;
     }
 
@@ -1367,14 +1544,37 @@ static bool handleServerMessage() {
         return false;
       }
       if (!readExact(codes, w)) return false;
-      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      if (!wfScreen()) return true;
+      const uint16_t rx = g_rot180 ? WS_W - dx - w : dx, ry = g_rot180 ? WS_H - y - h : y;
+      if (!storeOnly && wfqScreen()) {
+        // The APRS screen: into the queue, shown at an even pace by wfPresentTask (13.12). How evenly they come here
+        // (/api/state "wf").
+        const uint32_t nowMs = millis();
+        if (g_wfLastMs) {
+          const uint32_t gap = nowMs - g_wfLastMs;
+          if (gap > g_wfGapMax) g_wfGapMax = gap;
+          if (gap > 90) g_wfGapsLate = g_wfGapsLate + 1;
+        }
+        g_wfLastMs = nowMs;
+        g_wfRows = g_wfRows + 1;
+        const uint32_t t = g_wfqTail;
+        if (t - g_wfqHead < WFQ_N) {   // full (the presenter stuck): the row is left out
+          memcpy(g_wfqCodes + (t % WFQ_N) * WS_W, codes, w);
+          g_wfq[t % WFQ_N] = { x, y, w, h, g_wfGen, clearFirst };
+          __sync_synchronize();   // the row in before it is counted
+          g_wfqTail = t + 1;
+        }
+        wfNote(rx, ry, w, h);   // the tiles stay out of it meanwhile
+        return true;
+      }
+      xSemaphoreTake(g_wcMux, portMAX_DELAY);
       WfCodes* c = wcSlot(x, y, w, h);
-      if (!c) return true;
+      if (!c) { xSemaphoreGive(g_wcMux); return true; }
       if (clearFirst) memset(c->buf, 0, (size_t)w * h);
       c->top = (uint16_t)((c->top + h - 1) % h);
       memcpy(c->buf + (uint32_t)c->top * w, codes, w);
-      if (storeOnly) return true;
-      const uint16_t rx = g_rot180 ? WS_W - dx - w : dx, ry = g_rot180 ? WS_H - y - h : y;
+      if (storeOnly) { xSemaphoreGive(g_wcMux); return true; }
+      const uint32_t tDraw = micros();
       if (!clearFirst && !wfLive(rx, ry)) {
         // Back on show after a pause: its history as it was (with this row on top), not a black start.
         wcRedraw(*c);
@@ -1383,6 +1583,10 @@ static bool handleServerMessage() {
         wcRow(*c, codes, rgb, false);   // wfScrollIn turns it itself when upside down
         wfScrollIn(dx, y, w, h, clearFirst, rgb);
       }
+      xSemaphoreGive(g_wcMux);
+      const uint32_t dt = micros() - tDraw;
+      if (dt > g_wfDrawMax) g_wfDrawMax = dt;
+      g_wfDrawSum = g_wfDrawSum + dt;
       return true;
     }
 
@@ -1398,18 +1602,22 @@ static bool handleServerMessage() {
         g_dropReason = DROP_BAD_STRIP;
         return false;
       }
+      xSemaphoreTake(g_wcMux, portMAX_DELAY);
       WfCodes* c = wcSlot(x, y, w, h);
       if (!c) {   // no memory: read it past
+        xSemaphoreGive(g_wcMux);
         for (uint16_t r = 0; r < h; r++) if (!readExact(g_wcCodes, w)) return false;
         return true;
       }
       // Row by row: readExact gives each read 4 s, and the whole picture is up to 288 KB.
       for (uint16_t r = 0; r < h; r++)
-        if (!readExact(c->buf + (uint32_t)r * w, w)) return false;
+        if (!readExact(c->buf + (uint32_t)r * w, w)) { xSemaphoreGive(g_wcMux); return false; }
       c->top = 0;
       c->tview = false;
-      if (storeOnly || g_scanMode || g_screen != 1 || g_rot90) return true;
-      wcRedraw(*c);
+      if (storeOnly || !wfScreen()) { xSemaphoreGive(g_wcMux); return true; }
+      // The rows queued before this picture are in it already (the server sends it with its newest row).
+      if (wfqScreen()) { g_wfqHead = g_wfqTail; g_wfqRedraw = c; } else wcRedraw(*c);
+      xSemaphoreGive(g_wcMux);
       wfNote(g_rot180 ? WS_W - dx - w : dx, g_rot180 ? WS_H - y - h : y, w, h);
       return true;
     }
@@ -1427,7 +1635,7 @@ static bool handleServerMessage() {
         g_dropReason = DROP_BAD_STRIP;
         return false;
       }
-      bool show = !(g_scanMode || g_screen != 1 || g_rot90);
+      bool show = wfScreen();
       const bool up = g_rot180;
       const uint16_t rx = up ? WS_W - x - w : x, ry = up ? WS_H - y - h : y;
       for (uint16_t r = 0; r < h; r++) {
@@ -1472,7 +1680,7 @@ static bool handleServerMessage() {
       if (nMarks && !readExact(mbuf, 6 * nMarks)) return false;
       uint16_t* ly = g_wcRgb;   // the network task's scratch row, little-endian as sent
       if (!readExact((uint8_t*)ly, (size_t)w * 2)) return false;
-      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      if (!wfScreen()) return true;
       SpecLine* s = specSlot(x, y, w, h);
       if (!s) return true;
       // The same background as on the glass: only the line moves, and the marks that moved get their columns
@@ -1537,7 +1745,7 @@ static bool handleServerMessage() {
         return true;
       }
       if (len && !readExact(g_ovRle, len)) return false;
-      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      if (!wfScreen()) return true;
       ovSet((int16_t)x, (int16_t)y, w, h, len);
       return true;
     }
@@ -1547,7 +1755,9 @@ static bool handleServerMessage() {
       // instead of waiting for a whole new picture from the server; that comes when the fingers lift.
       uint8_t b[12];
       if (!readExact(b, sizeof(b))) return false;
+      xSemaphoreTake(g_wcMux, portMAX_DELAY);
       WfCodes* c = wcSlot(rdU16(b), rdU16(b + 2), 0, 0);
+      xSemaphoreGive(g_wcMux);
       if (!c || !c->buf || !c->w) return true;
       const int32_t a = (int32_t)rdU32(b + 4), t = (int32_t)rdU32(b + 8);
       if (!c->tidx) c->tidx = (uint16_t*)heap_caps_malloc(WS_W * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -1557,7 +1767,7 @@ static bool handleServerMessage() {
         c->tidx[i] = (s >= 0 && s < (int32_t)c->w) ? (uint16_t)s : 0xFFFF;
       }
       c->tview = true;
-      if (g_scanMode || g_screen != 1 || g_rot90) return true;
+      if (!wfScreen()) return true;
       wcRedraw(*c);
       const uint16_t vx = c->x & WF_X_MASK;
       wfNote(g_rot180 ? WS_W - vx - c->w : vx, g_rot180 ? WS_H - c->y - c->h : c->y, c->w, c->h);
@@ -2355,14 +2565,15 @@ static void barDrawButton(int b, bool pressed) {
       for (int a = 0; a < 3; a++) dv->drawArc(cx, cy + 1, 10 - a, 9 - a, 300, 240 + 360, fg);
       dv->fillRect(cx - 1, cy - 11, 3, 11, fg);
       break;
-    case BAR_APRS: // APRS (13.12, user: "jako logo zrób celownik GPSa, to kółko"): a ring, a dot, four ticks
-      dv->drawCircle(cx, cy, 8, fg);
-      dv->drawCircle(cx, cy, 7, fg);
-      dv->fillCircle(cx, cy, 3, fg);
-      dv->fillRect(cx - 1, cy - 13, 3, 5, fg);
-      dv->fillRect(cx - 1, cy + 9, 3, 5, fg);
-      dv->fillRect(cx - 13, cy - 1, 5, 3, fg);
-      dv->fillRect(cx + 9, cy - 1, 5, 3, fg);
+    case BAR_APRS: // APRS (13.12, user: "jako logo zrób celownik GPSa, to kółko"): a ring, a dot, four ticks -
+      // as tall and wide as the monitor's icon (user: "zmniejsz do wysokości i rozmiaru ikony komputera"): cy-10..cy+10
+      dv->drawCircle(cx, cy, 6, fg);
+      dv->drawCircle(cx, cy, 5, fg);
+      dv->fillCircle(cx, cy, 2, fg);
+      dv->fillRect(cx - 1, cy - 10, 3, 4, fg);
+      dv->fillRect(cx - 1, cy + 7, 3, 4, fg);
+      dv->fillRect(cx - 10, cy - 1, 4, 3, fg);
+      dv->fillRect(cx + 7, cy - 1, 4, 3, fg);
       break;
     case BAR_CAM: // the camera: a camcorder
       dv->fillRoundRect(cx - 12, cy - 7, 17, 14, 3, fg);
@@ -2391,16 +2602,73 @@ static void barDrawButton(int b, bool pressed) {
 
 static int screenIcon(uint8_t s) { return s < BAR_LEFT_ICONS ? s : s == 6 ? BAR_APRS : BAR_CAM; }
 
+// The APRS screen's last picture (13.12, user: it came square by square for ~0.3 s where the weather screen was whole at
+// once - "zastosuj zmianę 2"): kept when it is left, put back at once when it is shown again; the server's picture then
+// changes only what changed meanwhile (its unchanged squares come again identical). PSRAM, WS_H rows of LCD_W.
+static uint16_t* g_aprsSnap = nullptr;
+static int       g_aprsSnapPhys = -1;   // g_mirrorPhys it was taken at (turned since: not used)
+// Put back: what is still on the way from the screen before (its tiles, its film) is dropped until the new screen's
+// whole picture comes (the server flags its datagrams DG_FLAG_REPAINT), at most 0.5 s.
+static volatile bool     g_skipOld = false;
+static volatile uint32_t g_skipFrom = 0;
+
+// The last screen switches timed (13.12, user: "z ekranu aprs na inne ekrany coś trochę zacina"), /api/state "sw".
+struct SwStat { uint8_t from, to; uint32_t saveUs, restoreUs, setUs, at, firstMs, drops0; };
+static SwStat g_sw[8];
+static volatile uint32_t g_swN = 0;
+
 // The screen on show changes: the server is told (it draws the picture for it) and the icons follow.
 static void screenSet(uint8_t s) {
   uint8_t old = g_screen;
+  const size_t snapBytes = (size_t)WS_H * LCD_W * 2;
+  const uint32_t swT0 = micros(), swMs0 = millis();   // the new screen's first datagram is timed from here
+  uint32_t saveUs = 0, restoreUs = 0;
+  // The screen before's waterfall messages still on the way are not drawn from now until the server's mark (g_wfWait).
+  g_wfWaitFrom = millis();
+  g_wfWait = g_screenMarks;
+  const bool keepAprs = old == 6 && s != 6 && s_fbs[0];
   g_screen = s;
+  g_wfWait = g_screenMarks;   // again: a mark for the screen before, landing just before the switch, cleared it
   // The scanner's waterfalls are no longer there: the next picture paints over them everywhere.
   wfForget();
+  if (s == 6 && old != 6 && g_aprsSnap && g_aprsSnapPhys == g_mirrorPhys && !g_scanMode) {
+    xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    const uint8_t sh = s_fbShown, as = s_fbAsked;
+    const uint32_t t = micros();
+    memcpy(s_fbs[sh] + (uint32_t)g_mirrorPhys * LCD_W, g_aprsSnap, snapBytes);
+    if (as != sh) memcpy(s_fbs[as] + (uint32_t)g_mirrorPhys * LCD_W, g_aprsSnap, snapBytes);
+    restoreUs = micros() - t;
+    fbUntracked();   // the other buffers do not have it: brought up whole before they are shown
+    xSemaphoreGive(g_fbLock);
+    g_skipFrom = millis();
+    g_skipOld = true;
+  }
   linkSendOpt(OPT_SCREEN, s);
   barDrawButton(screenIcon(old), false);
   barDrawButton(screenIcon(s), false);
   barDrawButton(5, false);
+  // The APRS screen's picture is kept only now, after the server was told (13.12, user: "z ekranu aprs na inne ekrany coś
+  // trochę zacina"; measured: the copy takes 40-44 ms of PSRAM and held the whole switch that long - the bar and the
+  // server's new picture came 42 ms later than from any other screen). The server draws the new screen meanwhile (20-130
+  // ms), and none of it can reach the buffer on show before this is done: this is drawTask, which draws the datagrams; the
+  // film decoders and the net task's waterfalls wait for g_fbLock (and the latter for the server's mark too).
+  if (keepAprs) {
+    if (!g_aprsSnap) g_aprsSnap = (uint16_t*)heap_caps_malloc(snapBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (g_aprsSnap) {
+      xSemaphoreTake(g_fbLock, portMAX_DELAY);
+      const uint32_t t = micros();
+      memcpy(g_aprsSnap, s_fbs[s_fbShown] + (uint32_t)g_mirrorPhys * LCD_W, snapBytes);
+      saveUs = micros() - t;
+      g_aprsSnapPhys = g_mirrorPhys;
+      xSemaphoreGive(g_fbLock);
+    }
+  }
+  SwStat w = { old, s, saveUs, restoreUs, micros() - swT0, swMs0, 0, 0 };
+#if !WS_NO_UDP
+  w.drops0 = g_rxDrops;
+#endif
+  g_sw[g_swN % 8] = w;
+  g_swN = g_swN + 1;
 }
 
 #define BAR_STAT_GAP 24
@@ -2844,6 +3112,15 @@ static bool decodeRect(uint8_t mode, const uint8_t* src, uint16_t len, uint16_t 
 #if !WS_NO_UDP
 // drawTask only. Draws the rectangles of one datagram; true when it closes a frame. A
 // rectangle over tiles a newer datagram already drew is not drawn over them (see the CYD).
+// A DATA or FILM datagram's picture was drawn for another screen than the one on show (13.12, user: "zawias to połowa
+// ekranu w skanerze a połowa w aprs. po przejściu z jednego ekranu na ekran aprs"): the server marks each with its
+// screen (DG_FLAG_SCREEN) and what is still on the way from the screen just left is dropped - the new screen's whole
+// picture follows it. Measured cause: the scanner's picture went out flagged as the APRS screen's whole picture and was
+// painted over the APRS screen's kept picture (screenSet). Unmarked (an older server): drawn as before.
+static inline bool dgOtherScreen(uint8_t flags) {
+  return (flags & DG_FLAG_SCREEN) && ((flags >> DG_SCREEN_SHIFT) & 7) != g_screen;
+}
+
 static bool drawDatagram(const uint8_t* d, uint16_t n, uint32_t seq) {
   uint8_t  rects = d[8];
   uint16_t p = DG_HDR_BYTES;
@@ -2868,6 +3145,8 @@ static bool drawDatagram(const uint8_t* d, uint16_t n, uint32_t seq) {
     // Checked again under the lock: a film decoder on the other core may have drawn newer
     // tiles here while this rectangle was being decoded.
     xSemaphoreTake(g_fbLock, portMAX_DELAY);
+    // The screen changed while this datagram was being drawn (screenSet puts the APRS picture back under this lock).
+    if (dgOtherScreen(d[1])) { xSemaphoreGive(g_fbLock); break; }
     fresh = 0;
     for (uint8_t i = 0; i < tw; i++)
       if ((int32_t)(seq - tileSeq[t0 + i]) > 0 && !wfTile(tx + i, ty)) fresh |= 1u << i;
@@ -3022,6 +3301,8 @@ static void filmHoldTick(uint32_t now) {
 // rate for everything (27.11). The decoders then just show the newest frame they get to.
 static bool filmCollect(const uint8_t* rx, int n, uint32_t seq) {
   if (!g_filmReady || n <= FILM_HDR_BYTES) return true;
+  if (dgOtherScreen(rx[1])) return true;                         // the screen before's film, on the way still (13.12)
+  if (g_skipOld && millis() - g_skipFrom < 500) return true;   // the screen before's film, on the way still
   uint16_t frame = rdU16(rx + 8);
   uint8_t  band = rx[10], frag = rx[11], frags = rx[12];
   uint8_t  tx = rx[13], ty = rx[14], tw = rx[15], th = rx[16];
@@ -3065,7 +3346,7 @@ static bool filmCollect(const uint8_t* rx, int n, uint32_t seq) {
       if (b[s].state == 0) { f = &b[s]; break; }
     if (!f) { g_filmBusy = g_filmBusy + 1; return true; }
     f->frame = frame; f->frags = frags; f->got = 0; f->mask = 0; f->scanLen = scanLen;
-    f->tx = tx; f->ty = ty; f->tw = tw; f->th = th; f->seq = seq; f->half = half;
+    f->tx = tx; f->ty = ty; f->tw = tw; f->th = th; f->seq = seq; f->half = half; f->flags = rx[1];
     f->state = 1;
   }
   if (f->frags != frags || f->scanLen != scanLen || f->half != half) { g_filmErr = g_filmErr + 1; return true; }
@@ -3096,10 +3377,12 @@ static inline void filmMark(uint8_t bk, uint16_t t, uint32_t seq) {
   g_twrit[t] = 1;
 }
 
-static void filmBlitRow(uint8_t bk, uint8_t tx, uint8_t ty, uint8_t tw, uint32_t seq, const uint16_t* src, uint16_t w) {
+static void filmBlitRow(uint8_t bk, uint8_t tx, uint8_t ty, uint8_t tw, uint32_t seq, const uint16_t* src, uint16_t w,
+                        uint8_t flags) {
   uint16_t t0 = ty * TILES_X + tx;
   uint16_t x0 = tx * TILE_W, y0 = ty * TILE_H;
   xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  if (dgOtherScreen(flags)) { xSemaphoreGive(g_fbLock); return; }   // the screen changed meanwhile (13.12)
   uint64_t fresh = 0;
   for (uint8_t i = 0; i < tw; i++)
     if ((int32_t)(seq - tileSeq[t0 + i]) > 0) fresh |= 1ull << i;
@@ -3118,11 +3401,13 @@ static void filmBlitRow(uint8_t bk, uint8_t tx, uint8_t ty, uint8_t tw, uint32_t
 
 // A decoded block of a half-size scan (16 rows of sw px) onto two tile rows, each pixel doubled
 // both ways, only where nothing newer has been drawn (the rule of filmBlitRow).
-static void filmBlitRowX2(uint8_t bk, uint8_t tx, uint8_t ty, uint8_t tw, uint32_t seq, const uint16_t* src, uint16_t sw) {
+static void filmBlitRowX2(uint8_t bk, uint8_t tx, uint8_t ty, uint8_t tw, uint32_t seq, const uint16_t* src, uint16_t sw,
+                          uint8_t flags) {
   static uint16_t line[LCD_W];   // filled and used under g_fbLock only
   uint16_t t0 = ty * TILES_X + tx;
   uint16_t x0 = tx * TILE_W, y0 = ty * TILE_H;
   xSemaphoreTake(g_fbLock, portMAX_DELAY);
+  if (dgOtherScreen(flags)) { xSemaphoreGive(g_fbLock); return; }   // the screen changed meanwhile (13.12)
   uint64_t fresh = 0;
   for (uint8_t i = 0; i < tw; i++)
     if ((int32_t)(seq - tileSeq[t0 + i]) > 0) fresh |= 1ull << i;
@@ -3170,9 +3455,9 @@ static bool filmDecode(FilmBuf& f, uint8_t* blk, uint8_t bk) {
       if (f.half) {
         // 16 rows of the half-size scan = two tile rows on the screen.
         for (int j = 0; j < 2 && 2 * k + j < f.th; j++)
-          filmBlitRowX2(bk, f.tx, f.ty + 2 * k + j, f.tw, f.seq, (const uint16_t*)blk + (size_t)j * 8 * w, w);
+          filmBlitRowX2(bk, f.tx, f.ty + 2 * k + j, f.tw, f.seq, (const uint16_t*)blk + (size_t)j * 8 * w, w, f.flags);
       } else {
-        filmBlitRow(bk, f.tx, f.ty + k, f.tw, f.seq, (const uint16_t*)blk, w);
+        filmBlitRow(bk, f.tx, f.ty + k, f.tw, f.seq, (const uint16_t*)blk, w, f.flags);
       }
     }
   } else {
@@ -3309,6 +3594,11 @@ static void handleUi(const UiEvt& e) {
         // The scanner screen (2.12): the server swaps the cards for the 2 m waterfall over the whole
         // screen, and back. The old waterfall rectangles are forgotten here so the new layout's
         // tiles are not kept out of them for the next 3 s.
+        wfForget();
+        sendView(VIEW_RESET, 0, 0, 0);
+      } else {
+        // The panel's other screens (13.12, user: "lupa niech działa na wszystkich ekranach panelu"): the server
+        // magnifies its own picture twice, a finger moves the view; its own waterfalls are not drawn here meanwhile.
         wfForget();
         sendView(VIEW_RESET, 0, 0, 0);
       }
@@ -3516,6 +3806,23 @@ static void drawTask(void*) {
 #if !WS_NO_UDP
     if (job.kind == JOB_DGRAM) {
       const uint8_t* d = dgRing + (size_t)job.slot * DG_MAX_BYTES;
+      if (dgOtherScreen(d[1])) {
+        // Drawn for the screen just left (13.12): its whole picture with the repaint flag too - it no longer ends
+        // g_skipOld below, only the new screen's does.
+        g_rxOtherScreen = g_rxOtherScreen + 1;
+        xQueueSend(dgFreeQ, &job.slot, 0);
+        continue;
+      }
+      if (g_skipOld) {
+        // The APRS screen's kept picture is on show: the screen before's tiles still on the way are dropped until the
+        // new screen's whole picture starts (13.12).
+        if ((d[1] & DG_FLAG_REPAINT) || millis() - g_skipFrom >= 500) g_skipOld = false;
+        else { xQueueSend(dgFreeQ, &job.slot, 0); continue; }
+      }
+      if (g_swN) {   // the new screen's first datagram drawn (/api/state "sw")
+        SwStat& w = g_sw[(g_swN - 1) % 8];
+        if (!w.firstMs) w.firstMs = millis() - w.at + 1;
+      }
       if (job.x == g_udpSession) {
         if (g_tileSeqReset) {
           g_tileSeqReset = false;
@@ -3667,11 +3974,11 @@ static String settingsStateJson() {
   //        fragments refused (decoders behind), blocks not drawn (newer there), errors,
   //        free stack of the two decoder tasks in bytes]
   snprintf(udp, sizeof(udp),
-    ",\"udp\":%s,\"udpReady\":%s,\"rxDgrams\":%lu,\"rxDrops\":%lu,\"rxStale\":%lu,\"maxRxGapMs\":%lu,"
+    ",\"udp\":%s,\"udpReady\":%s,\"rxDgrams\":%lu,\"rxDrops\":%lu,\"rxStale\":%lu,\"rxOtherScreen\":%lu,\"wfWaitMaxMs\":%lu,\"maxRxGapMs\":%lu,"
     "\"filmReady\":%s,\"film\":[%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%u,%u,%lu,%d,%d,%lu,%lu,%lu,%lu]",
     g_udpSession != 0 ? "true" : "false", g_udpReady ? "true" : "false",
     (unsigned long)g_rxDgrams, (unsigned long)g_rxDrops, (unsigned long)g_rxStale,
-    (unsigned long)g_rxMaxGapMs,
+    (unsigned long)g_rxOtherScreen, (unsigned long)g_wfWaitMaxMs, (unsigned long)g_rxMaxGapMs,
     g_filmReady ? "true" : "false",
     (unsigned long)g_filmDone[0], (unsigned long)g_filmDone[1],
     (unsigned long)g_filmUs[0], (unsigned long)g_filmUs[1],
@@ -3700,10 +4007,17 @@ static String settingsStateJson() {
   }
   snprintf(lcd + lp, sizeof(lcd) - lp, "]");
   // Page flipping: buffers in use, the one on show, switches made / frames dropped, tiles caught up.
-  char fbs[140];
-  snprintf(fbs, sizeof(fbs), ",\"fbs\":%u,\"fbShown\":%u,\"flips\":%lu,\"flipDrops\":%lu,\"flipTiles\":%lu",
+  char fbs[260];
+  // The panel's own waterfall rows (13.12): rows, the longest gap since the last read (ms), gaps over 90 ms, rows drawn
+  // by page flip, the longest and the summed time a row took here (us). The maxima start again with every read.
+  snprintf(fbs, sizeof(fbs), ",\"fbs\":%u,\"fbShown\":%u,\"flips\":%lu,\"flipDrops\":%lu,\"flipTiles\":%lu"
+           ",\"wf\":[%lu,%lu,%lu,%lu,%lu,%lu]",
            (unsigned)(g_tver[0] ? s_nfbs : 1), (unsigned)s_fbShown, (unsigned long)g_flips,
-           (unsigned long)g_flipDrops, (unsigned long)g_flipTiles);
+           (unsigned long)g_flipDrops, (unsigned long)g_flipTiles,
+           (unsigned long)g_wfRows, (unsigned long)g_wfGapMax, (unsigned long)g_wfGapsLate, (unsigned long)g_wfFlipRows,
+           (unsigned long)g_wfDrawMax, (unsigned long)g_wfDrawSum);
+  g_wfGapMax = 0;
+  g_wfDrawMax = 0;
   // Why the panel last started, and the self-healing of a link without the server (30.11.2026).
   const char* why;
   switch (esp_reset_reason()) {
@@ -3720,16 +4034,32 @@ static String settingsStateJson() {
   }
   if (g_prevSelfRestartMs) why = "sam: brak serwera";
   uint32_t nss = g_noServerSince;
-  char heal[420];
+  // The last screen switches (13.12): [from, to, APRS picture kept us, put back us, the whole switch us, the new screen's
+  // first datagram drawn ms after it (0 none yet), datagrams dropped (slots full) until the next switch].
+  static char swj[520];   // static, like buf below: only the web server's task builds this
+  int sn = snprintf(swj, sizeof(swj), ",\"sw\":[");
+  const uint32_t swN = g_swN, sw0 = swN > 8 ? swN - 8 : 0;
+  for (uint32_t i = sw0; i < swN && sn < (int)sizeof(swj) - 64; i++) {
+    const SwStat& w = g_sw[i % 8];
+    uint32_t drops = 0;
+#if !WS_NO_UDP
+    drops = (i + 1 < swN ? g_sw[(i + 1) % 8].drops0 : g_rxDrops) - w.drops0;
+#endif
+    sn += snprintf(swj + sn, sizeof(swj) - sn, "%s[%u,%u,%lu,%lu,%lu,%lu,%lu]", i == sw0 ? "" : ",", (unsigned)w.from,
+                   (unsigned)w.to, (unsigned long)w.saveUs, (unsigned long)w.restoreUs, (unsigned long)w.setUs,
+                   (unsigned long)w.firstMs, (unsigned long)drops);
+  }
+  if (sn < (int)sizeof(swj) - 2) snprintf(swj + sn, sizeof(swj) - sn, "]");
+  static char heal[980];
   snprintf(heal, sizeof(heal),
            ",\"resetReason\":\"%s\",\"wifiRejoins\":%lu,\"noServerMs\":%lu,\"prevNoServerMs\":%lu,\"prevRejoins\":%lu"
-           ",\"brownStreak\":%lu,\"brownStage\":\"%s\",\"brownWaitS\":%lu,\"gentle\":%s,\"bootStage\":\"%s\",\"txPowerDbm\":%.1f",
+           ",\"brownStreak\":%lu,\"brownStage\":\"%s\",\"brownWaitS\":%lu,\"gentle\":%s,\"bootStage\":\"%s\",\"txPowerDbm\":%.1f%s",
            why, (unsigned long)g_wifiRejoins, (unsigned long)(nss ? millis() - nss : 0),
            (unsigned long)g_prevSelfRestartMs, (unsigned long)g_prevRejoins,
            (unsigned long)g_brownStreak, g_brownStreak ? bootStageText(g_brownStage) : "",
            (unsigned long)g_brownWaitS, g_gentle ? "true" : "false", bootStageText(s_rtcStage),
-           (int)WiFi.getTxPower() / 4.0);
-  static char buf[2600];   // off the stack: only the web server's task (loop) builds this
+           (int)WiFi.getTxPower() / 4.0, swj);
+  static char buf[3200];   // off the stack: only the web server's task (loop) builds this
   snprintf(buf, sizeof(buf),
     "{\"connected\":%s,\"contrast\":%d,\"gamma\":%d,\"sharpen\":%u,\"dither\":%s,\"scale\":%u,"
     "\"srcRes\":%u,\"backlight\":%s,\"stats\":%s,\"scanPop\":%s,\"twoFinger\":%u,\"mouse\":%s,"
@@ -4476,6 +4806,7 @@ void setup() {
   g_iconSpr.createSprite(28, 28);
   // Before any task draws: every drawing into the frame buffers is under it.
   g_fbLock = xSemaphoreCreateMutex();
+  g_wcMux = xSemaphoreCreateMutex();
   Serial.printf("[lcd] bufory ekranu: %u\n", (unsigned)s_nfbs);
   bootStage(BOOT_LCD);
   if (g_gentle) delay(500);      // after a power dip: the panel's start, then a pause, then the backlight
@@ -4566,6 +4897,15 @@ void setup() {
       } else {
         xTaskCreatePinnedToCore(filmPresentTask, "filmshow", 4096, nullptr, 6, nullptr, 1);
         Serial.println("[film] 3 bufory ekranu: klatki filmu podmieniane w calosci");
+        // The APRS screen's waterfalls at an even pace (13.12): beside the net task, above it.
+        g_wfqCodes = (uint8_t*)heap_caps_malloc(WFQ_N * WS_W, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        g_wfqRgb = (uint16_t*)heap_caps_malloc(WS_W * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        g_wfqRow = (uint8_t*)heap_caps_malloc(WS_W, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (g_wfqCodes && g_wfqRgb && g_wfqRow && g_wcMux && g_vsyncSem &&
+            xTaskCreatePinnedToCore(wfPresentTask, "wfshow", 3072, nullptr, 5, nullptr, 0) == pdPASS) {
+          g_wfqOn = true;
+          Serial.println("[wodospad] APRS: rowne tempo, podmiana bufora");
+        }
       }
     }
     if (filmOk && filmQ[0] && filmQ[1]) {

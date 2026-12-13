@@ -14,6 +14,7 @@ struct FilmBuf {
   uint8_t          tx, ty, tw, th;
   uint32_t         seq;      // the band's earliest fragment: newer than everything sent before it
   uint8_t          half;     // DG_FLAG_FILM_HALF: a half-size scan, doubled when drawn
+  uint8_t          flags;    // its datagrams' flags: the screen it was drawn for (DG_FLAG_SCREEN, 13.12)
 };
 
 // back: the film back buffer the band is decoded into (FILM_DIRECT: straight onto the screen),

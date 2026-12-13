@@ -150,8 +150,15 @@ internal static class Proto
     public const byte DgAck  = 0xD2;
     public const byte DgFlagRepaint  = 0x01;
     public const byte DgFlagFrameEnd = 0x02;
+    /// <summary>On a frame's last datagram (13.12): the frame stopped at the byte budget, more of the picture follows.
+    /// Not sent now and not read by the firmware (the off-screen composing it was for was taken back).</summary>
+    public const byte DgFlagMore     = 0x08;
     /// <summary>FILM: the band's scan is half the size (tw*8 x th*8 px); the panel doubles it.</summary>
     public const byte DgFlagFilmHalf = 0x04;
+    /// <summary>DATA and FILM (13.12): the picture is for screen (flags &gt;&gt; DgScreenShift) &amp; 7 - the panel drops what was
+    /// drawn for a screen it no longer shows (user: "zawias to połowa ekranu w skanerze a połowa w aprs").</summary>
+    public const byte DgFlagScreen   = 0x80;
+    public const int  DgScreenShift  = 4;
     public const int DgHeaderBytes = 9;
     public const int DgRectHeaderBytes = 6;
     public const int DgMaxBytes = 1400;

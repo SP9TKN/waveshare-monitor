@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -20,6 +21,8 @@ namespace CydMonitor;
 /// </summary>
 internal static class PanelWeb
 {
+    /// <summary>The bubbles on the picture now (DeviceSession, every frame): the page's own APRS waterfall leaves them uncovered.</summary>
+    internal static volatile Rectangle[] Bubbles = Array.Empty<Rectangle>();
     private static readonly object Lock = new();
     private static DeviceSession? _session;
     private static ushort[]? _px;                          // the last picture taken (RGB565, bytes swapped, as sent)
@@ -81,6 +84,12 @@ internal static class PanelWeb
             case "/api/panel/mysz" when method == "POST":
                 Send(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(Mouse(form)));
                 return;
+            case "/api/panel/wodospad":
+                Send(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(WaterfallJson(Query(target, "od"), Query(target, "pal") is not null)));
+                return;
+            case "/api/panel/gest" when method == "POST":
+                Send(ns, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(Gesture(form)));
+                return;
             default:
                 Send(ns, 404, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes("nie ma"));
                 return;
@@ -119,7 +128,8 @@ internal static class PanelWeb
             if (!int.TryParse(p[0], out a)) a = int.MinValue;
             if (p.Length < 2 || !int.TryParse(p[1], out b)) b = int.MinValue;
         }
-        var (scan, bright) = OnScanner();
+        var (parts, bright) = PanelParts();
+        bool scan = parts != 0;
         ushort[]? copy = null;
         int ver, rows = 0;
         lock (Lock)
@@ -127,7 +137,8 @@ internal static class PanelWeb
             long end = now + 1200;
             for (;;)
             {
-                rows = scan ? ScannerScreen.WebRows : 0;
+                // The APRS screen's waterfall: the page draws it itself (/api/panel/wodospad), its rows make no new picture.
+                rows = parts == 1 ? ScannerScreen.WebRows : 0;
                 bool rowsDue = scan && rows != b && Environment.TickCount64 - Interlocked.Read(ref _servedAt) >= RowsEveryMs;
                 if (_px is not null && (_ver != a || rowsDue)) break;
                 long left = end - Environment.TickCount64;
@@ -143,20 +154,71 @@ internal static class PanelWeb
         byte[] jpeg;
         lock (JpegLock)
         {
-            if (_jpegTag != tag || _jpeg is null) { _jpeg = Jpeg(copy, scan, bright); _jpegTag = tag; }
+            if (_jpegTag != tag || _jpeg is null) { _jpeg = Jpeg(copy, parts, bright); _jpegTag = tag; }
             jpeg = _jpeg;
         }
         Send(ns, 200, "image/jpeg", jpeg, $"X-Wersja: {tag}\r\n");
     }
 
-    private static (bool Scanner, int Bright) OnScanner()
+    /// <summary>
+    /// The APRS screen's audio waterfall for the page (13.12, user: "widmo audio nadal przycina" - in this view): the rows
+    /// after od (its row count), oldest first, as palette codes (base64), up to the waterfall's height; the page queues
+    /// them and moves them in at the server's pace (tempo, rows a second), a fraction of a row every browser frame -
+    /// instead of a JPEG of the whole screen 8 times a second. Waits up to 0.4 s for a row. k 0: no waterfall the panel
+    /// draws itself (another screen or tab, no audio): the picture has it. pal: the palette (256 x RGB) as well; jas:
+    /// the panel's brightness (%); dymki: the bubbles over it (the picture shows them).
+    /// </summary>
+    private static string WaterfallJson(string? od, bool pal)
+    {
+        Interlocked.Exchange(ref _askedAt, Environment.TickCount64);
+        DeviceSession? s;
+        lock (Lock) s = _session;
+        int k = s is not null && s.WebState.Screen == PanelScreens.Aprs ? AprsScreen.PanelWf : 0;
+        long n = AprsAudio.RowCount;
+        if (k == 0) return $"{{\"k\":0,\"n\":{n}}}";
+        long from = long.TryParse(od, NumberStyles.Integer, CultureInfo.InvariantCulture, out long v) && v >= 0 && v <= n ? v : 0;
+        long end = Environment.TickCount64 + 400;
+        while (from == n && Environment.TickCount64 < end)
+        {
+            Thread.Sleep(15);
+            n = AprsAudio.RowCount;
+        }
+        var r = AprsScreen.PanelWfRect(k);
+        bool big = k == 2;
+        long first = Math.Max(from + 1, n - r.Height + 1);
+        var rows = new MemoryStream();
+        long got = first - 1;
+        for (long i = first; i <= n; i++)
+            if (AprsAudio.Row(big, i) is { } row) { rows.Write(row); got = i; }
+        var dymki = new List<int[]>();
+        foreach (var d in Bubbles)
+            if (d.IntersectsWith(r)) dymki.Add(new[] { d.X, d.Y, d.Width, d.Height });
+        string? palB64 = null;
+        if (pal)
+        {
+            var p = new byte[768];
+            for (int c = 0; c < 256; c++) { int rgb = AprsAudio.Rgb(c); p[3 * c] = (byte)(rgb >> 16); p[3 * c + 1] = (byte)(rgb >> 8); p[3 * c + 2] = (byte)rgb; }
+            palB64 = Convert.ToBase64String(p);
+        }
+        return JsonSerializer.Serialize(new
+        {
+            k, x = r.X, y = r.Y, w = r.Width, h = r.Height, od = first - 1, n = got,
+            tempo = (double)AprsAudio.Rate / AprsAudio.Hop, jas = s!.WebBright,
+            rows = Convert.ToBase64String(rows.ToArray()), pal = palB64, dymki,
+        });
+    }
+
+    /// <summary>Waterfalls the panel draws itself on the screen shown: 1 the scanner's, 2 the APRS screen's (13.12), 0 none.</summary>
+    private static (int Parts, int Bright) PanelParts()
     {
         DeviceSession? s;
         lock (Lock) s = _session;
-        return s is null ? (false, 100) : (s.WebState.Screen == PanelScreens.Scanner, s.WebBright);
+        if (s is null) return (0, 100);
+        int screen = s.WebState.Screen;
+        return (screen == PanelScreens.Scanner ? 1 : screen == PanelScreens.Aprs && AprsScreen.PanelWf > 0 ? 2 : 0, s.WebBright);
     }
 
-    private static byte[] Jpeg(ushort[] px, bool scan, int bright)
+    private static byte[] Jpeg(ushort[] px, int parts, int bright)
     {
         int w = Proto.W, h = Math.Min(Proto.H, px.Length / Proto.W);
         var rgb = new int[w * h];
@@ -167,7 +229,7 @@ internal static class PanelWeb
             int r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
             rgb[i] = (((r5 << 3) | (r5 >> 2)) << 16) | (((g6 << 2) | (g6 >> 4)) << 8) | ((b5 << 3) | (b5 >> 2));
         }
-        if (scan) AddPanelParts(px, rgb, w, h, bright);
+        if (parts != 0) AddPanelParts(px, rgb, w, h, bright, parts);
         using var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb);
         var d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
         try
@@ -199,14 +261,14 @@ internal static class PanelWeb
     /// The scanner screen's waterfalls and spectrum lines (ScannerScreen.DrawPanelParts) into the picture, where the
     /// server's picture is black - the panel's bubbles drawn over its waterfall (in the server's picture) stay on top.
     /// </summary>
-    private static void AddPanelParts(ushort[] px, int[] rgb, int w, int h, int bright)
+    private static void AddPanelParts(ushort[] px, int[] rgb, int w, int h, int bright, int kind)
     {
         using var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         Rectangle[] rects;
         using (var g = Graphics.FromImage(bmp))
         {
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            rects = ScannerScreen.DrawPanelParts(g);
+            rects = kind == 2 ? AprsScreen.DrawPanelParts(g) : ScannerScreen.DrawPanelParts(g);
         }
         if (rects.Length == 0) return;
         // The panel draws them in their exact colours times the picture's brightness (DeviceSession.ProcessScreen, SendSpecLines).
@@ -311,6 +373,32 @@ internal static class PanelWeb
         return s.WebMouse(kind, x, y, d) ? "{\"ok\":true}" : "{\"ok\":false,\"blad\":\"mysz działa na ekranie monitora\"}";
     }
 
+    /// <summary>
+    /// Two fingers on the page (13.12, user: "na mirrorze na www też mają działać gesty dwoma palcami"): f = b (they came),
+    /// u (moved), e (parted); x, y = the point between them, d = their distance (the glass's pixels, 800 x 480). Straight to
+    /// the server as the panel's own MSG_VIEW: zoom on the mirror, the APRS map, the scanner's lupa.
+    /// </summary>
+    private static string Gesture(Dictionary<string, string> form)
+    {
+        Interlocked.Exchange(ref _askedAt, Environment.TickCount64);
+        DeviceSession? s;
+        lock (Lock) s = _session;
+        if (s is null) return "{\"ok\":false,\"blad\":\"panel niepołączony z serwerem\"}";
+        byte phase;
+        switch (form.GetValueOrDefault("f"))
+        {
+            case "b": phase = Proto.ViewBegin; break;
+            case "u": phase = Proto.ViewUpdate; break;
+            case "e": phase = Proto.ViewEnd; break;
+            default: return "{\"ok\":false,\"blad\":\"nieznany gest\"}";
+        }
+        int Num(string k, int max) => int.TryParse(form.GetValueOrDefault(k), out int v) ? Math.Clamp(v, 0, max) : 0;
+        int x = Num("x", LcdW - 1), y = Num("y", LcdH - 1), d = Num("d", 2000);
+        // The page shows the picture upright, as this server draws it: its pixels are the picture's (the bar off).
+        s.WebGesture(phase, x, Math.Clamp(y - BarH, 0, LcdH - BarH - 1), d);
+        return "{\"ok\":true}";
+    }
+
     // The panel's glass: the picture's 800 x 448 under the firmware's 32-pixel bar.
     private const int LcdW = 800, LcdH = 480, BarH = 32;
 
@@ -358,6 +446,8 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
 #bar{position:absolute;left:0;top:0;width:100%;height:6.6667%;display:block}
 #img{position:absolute;left:0;top:6.6667%;width:100%;height:93.3333%;-webkit-user-drag:none;pointer-events:none}
 #img.cale{top:0;height:100%}
+/* The APRS screen's audio waterfall, drawn by this page over the picture (13.12): pixel for pixel, smooth. */
+#wf{position:absolute;display:none;pointer-events:none;image-rendering:pixelated;filter:brightness(var(--j,1))}
 #zaslona{position:absolute;left:0;right:0;top:6.6667%;bottom:0;display:none;align-items:center;justify-content:center;
   text-align:center;background:rgba(0,0,0,.66);color:#eee;font-size:clamp(14px,2.2vw,22px);padding:24px;box-sizing:border-box;pointer-events:none}
 #stopka{color:#777;text-align:center;max-width:900px;line-height:1.5}
@@ -376,7 +466,7 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
   #jas,#stopka{display:none}
 }
 </style></head><body><div id=wrap>
-<div id=panel><canvas id=bar width=800 height=32></canvas><img id=img alt="" draggable=false><div id=zaslona></div></div>
+<div id=panel><canvas id=bar width=800 height=32></canvas><img id=img alt="" draggable=false><canvas id=wf></canvas><div id=zaslona></div></div>
 <div id=jas>Jasność podglądu (tylko ta strona) <input type=range id=jasnosc min=50 max=300 step=5 value=100> <span id=jasv title="dwuklik: 100%">100%</span></div>
 <div id=stopka>Kliknięcie = dotknięcie panelu · przytrzymanie = przytrzymanie palca · przeciągnięcie = przesunięcie palcem · kółko myszy = przewinięcie. Na ekranie monitora mysz komputera jest myszą 710q (ruch, klik, prawy klik, kółko). <span id=blad></span></div>
 </div><script>
@@ -463,9 +553,9 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     }
     else if (b === 10) {
       // APRS (13.12): the GPS crosshair, as the firmware draws it
-      g.lineWidth = 2; g.beginPath(); g.arc(cx, cy, 7.5, 0, 7); g.stroke();
-      kolo(cx, cy, 3);
-      g.fillRect(cx - 1, cy - 13, 3, 5); g.fillRect(cx - 1, cy + 9, 3, 5); g.fillRect(cx - 13, cy - 1, 5, 3); g.fillRect(cx + 9, cy - 1, 5, 3);
+      g.lineWidth = 2; g.beginPath(); g.arc(cx, cy, 5.5, 0, 7); g.stroke();   // as tall as the monitor's icon (13.12)
+      kolo(cx, cy, 2);
+      g.fillRect(cx - 1, cy - 10, 3, 4); g.fillRect(cx - 1, cy + 7, 3, 4); g.fillRect(cx - 10, cy - 1, 4, 3); g.fillRect(cx + 7, cy - 1, 4, 3);
     }
     else if (b === 9) {
       g.beginPath(); g.roundRect(cx - 12, cy - 7, 17, 14, 3); g.fill();
@@ -481,9 +571,95 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     g.restore();
   }
 
+  // ---- the APRS screen's audio waterfall, drawn here (13.12, user: "widmo audio nadal przycina" - in this view): the
+  // panel draws it itself, and the picture here came as a JPEG of the whole screen at most 8 times a second. Now its
+  // rows come as the panel gets them (a few a request), wait in a small queue and move in at the server's pace - a
+  // fraction of a row every browser frame, the queue kept about 6 deep (a little faster or slower to stay there).
+  const WF = document.getElementById('wf'), wg = WF.getContext('2d');
+  const ring = document.createElement('canvas'), rg = ring.getContext('2d');
+  let wfK = 0, wfX = 0, wfY = 0, wfW = 0, wfH = 0, wfN = 0, wfPal = null, wfJas = -1, wfLut = null, wfTempo = 19.5;
+  let wfQ = [], wfPos = 0.999, wfLast = 0, wfDymki = [], wfStart = true;
+  const b64 = t => { const s = atob(t || ''), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
+  function wfLutBuild() {
+    const k = Math.max(10, Math.min(100, wfJas)) / 100;
+    wfLut = new Uint32Array(256);
+    for (let c = 0; c < 256; c++)
+      wfLut[c] = (255 << 24 | Math.round(wfPal[3 * c + 2] * k) << 16 | Math.round(wfPal[3 * c + 1] * k) << 8 | Math.round(wfPal[3 * c] * k)) >>> 0;
+  }
+  function wfWpisz(row) {   // the ring one row down, the row on top
+    rg.drawImage(ring, 0, 0, wfW, wfH, 0, 1, wfW, wfH);
+    const id = rg.createImageData(wfW, 1), d = new Uint32Array(id.data.buffer);
+    for (let i = 0; i < wfW; i++) d[i] = wfLut[row[i]];
+    rg.putImageData(id, 0, 0);
+  }
+  function wfUkryj() { if (wfK) { wfK = 0; WF.style.display = 'none'; wfQ = []; } }
+  function wfUstaw(j) {
+    if (!j.k || st.skaner || st.ekran !== 6 || !st.polaczony) { wfUkryj(); if (j.n != null) wfN = j.n; return; }
+    if (j.pal) wfPal = b64(j.pal);
+    if (!wfPal) return;
+    if (j.jas !== wfJas) { wfJas = j.jas; wfLutBuild(); }
+    const nowy = j.k !== wfK || j.w !== wfW || j.h !== wfH || j.x !== wfX || j.y !== wfY;
+    if (nowy) {
+      wfK = j.k; wfX = j.x; wfY = j.y; wfW = j.w; wfH = j.h;
+      ring.width = wfW; ring.height = wfH + 1;
+      rg.fillStyle = '#000'; rg.fillRect(0, 0, wfW, wfH + 1);
+      WF.style.left = wfX / 8 + '%'; WF.style.top = (wfY + 32) / 4.8 + '%';
+      WF.style.width = wfW / 8 + '%'; WF.style.height = wfH / 4.8 + '%';
+      WF.style.display = 'block';
+      wfQ = []; wfPos = 0.999; wfStart = true;
+    }
+    wfDymki = j.dymki || [];
+    if (j.tempo) wfTempo = j.tempo;
+    const rows = b64(j.rows), cnt = Math.floor(rows.length / wfW);
+    // A new waterfall or rows missed (behind more than it shows): straight in, as the panel shows it now.
+    const prosto = nowy || j.od !== wfN;
+    if (prosto) { for (const q of wfQ) wfWpisz(q); wfQ = []; }
+    for (let i = 0; i < cnt; i++) {
+      const row = rows.subarray(i * wfW, (i + 1) * wfW);
+      if (prosto) wfWpisz(row); else wfQ.push(row);
+    }
+    while (wfQ.length > 60) wfWpisz(wfQ.shift());
+    wfN = j.n;
+  }
+  async function wfPobierz() {
+    for (;;) {
+      let j = null;
+      try {
+        const r = await fetch('/api/panel/wodospad?od=' + wfN + (wfPal ? '' : '&pal=1'), { cache: 'no-store' });
+        j = await r.json();
+      } catch { }
+      if (j) wfUstaw(j); else { wfUkryj(); await czekaj(1000); }
+      await czekaj(wfK ? 120 : 600);
+    }
+  }
+  function wfKlatka(t) {
+    requestAnimationFrame(wfKlatka);
+    if (!wfK) { wfLast = t; return; }
+    const dt = wfLast ? Math.min(0.1, (t - wfLast) / 1000) : 0;
+    wfLast = t;
+    const n = wfQ.length;
+    if (wfStart && n >= 4) wfStart = false;   // a few in hand before it starts moving
+    const tempo = wfStart || !n ? 0 : wfTempo * Math.max(0.6, Math.min(2.5, 1 + (n - 6) * 0.04));
+    wfPos += dt * tempo;
+    while (wfPos >= 1 && wfQ.length) { wfWpisz(wfQ.shift()); wfPos -= 1; }
+    if (!wfQ.length) { wfPos = Math.min(wfPos, 0.999); if (n) wfStart = false; }
+    // The canvas pixel for pixel of the screen it is shown on.
+    const dpr = window.devicePixelRatio || 1, cw = Math.max(1, Math.round(WF.clientWidth * dpr)), ch = Math.max(1, Math.round(WF.clientHeight * dpr));
+    if (WF.width !== cw || WF.height !== ch) { WF.width = cw; WF.height = ch; }
+    const sx = cw / wfW, sy = ch / wfH;
+    wg.imageSmoothingEnabled = false;
+    // Row 0 of the ring is the newest, coming in: wfPos 0 hidden above, 1 wholly in.
+    wg.drawImage(ring, 0, 0, wfW, wfH + 1, 0, (wfPos - 1) * sy, cw, (wfH + 1) * sy);
+    // The bubbles over it: the picture's (it has them), not the waterfall.
+    for (const [x, y, w, h] of wfDymki) wg.clearRect((x - wfX) * sx, (y - wfY) * sy, w * sx, h * sy);
+  }
+  requestAnimationFrame(wfKlatka);
+  wfPobierz();
+  window.wfStan = () => ({ k: wfK, kolejka: wfQ.length, poz: wfPos, start: wfStart });   // for checking it from outside
+
   // ---- the finger: one request at a time, in order; a newer move replaces one not sent yet
   const kolejka = []; let wysyla = false;
-  const DOTYK = '/api/panel/dotyk', MYSZ = '/api/panel/mysz';
+  const DOTYK = '/api/panel/dotyk', MYSZ = '/api/panel/mysz', GEST = '/api/panel/gest';
   function wyslij(p, ruch, url = DOTYK) {
     const ost = kolejka[kolejka.length - 1];
     if (ost && ost.url === url && p.typ === 'kolko' && ost.p.typ === 'kolko') { ost.p.d += p.d; ost.p.x = p.x; ost.p.y = p.y; }
@@ -510,6 +686,13 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
             Math.max(0, Math.min(479, Math.round((e.clientY - r.top) * 480 / r.height)))];
   };
   let palec = null, trzymaj = 0, kolkoDo = 0;
+  // Two fingers (13.12): gest = { a, b } while both are down; gestReszta = the one left after the other lifted.
+  let gest = null;
+  const gestReszta = new Set();
+  const gestP = f => {
+    const a = gest.a, b = gest.b;
+    return { f, x: Math.round((a.x + b.x) / 2), y: Math.round((a.y + b.y) / 2), d: Math.round(Math.hypot(a.x - b.x, a.y - b.y)) };
+  };
   // ---- the computer's mouse on the monitor screen (12.12): 710q's own cursor - moves, buttons, wheel. One cursor:
   // the page hides its own over the picture (#panel.mysz) and the picture draws 710q's. A finger (phone) stays the panel's.
   const PRZYCISK = { 0: 'lewy', 2: 'prawy' };
@@ -553,6 +736,22 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
       e.preventDefault(); czekaPelny = e.pointerId; return;
     }
     if (czekaPelny !== null) return;   // a second finger while the first one waits to lift
+    if (gest || gestReszta.has(e.pointerId)) return;   // a third finger
+    if (e.pointerType === 'touch' && palec && e.pointerId !== palec.id) {
+      // A second finger (13.12): two fingers zoom - the mirror, the APRS map, the lupa - straight to the server, as the
+      // panel's own two fingers do; the panel's finger lifts, and the server takes that lift for nothing.
+      if (palec.y >= 32 && st.polaczony && !st.wyl && !st.skaner) {
+        e.preventDefault();
+        P.setPointerCapture(e.pointerId);
+        clearInterval(trzymaj);
+        const [x, y] = xy(e), p0 = palec;
+        gest = { a: { id: p0.id, x: p0.x, y: p0.y }, b: { id: e.pointerId, x, y } };
+        palec = null;
+        wyslij(gestP('b'), false, GEST);
+        wyslij({ x: p0.x, y: p0.y, ms: 20 });
+      }
+      return;
+    }
     if (!palec) {
       const [mx, my] = xy(e);
       if (myszTu(e, my)) {
@@ -575,6 +774,13 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
     if (y < 32 && !(st.skaner)) { wcisniety = ikonaPod(x); rysujPasek(); }
   });
   P.addEventListener('pointermove', e => {
+    if (gest && (e.pointerId === gest.a.id || e.pointerId === gest.b.id)) {
+      const [x, y] = xy(e), f = e.pointerId === gest.a.id ? gest.a : gest.b;
+      if (f.x === x && f.y === y) return;
+      f.x = x; f.y = y;
+      wyslij(gestP('u'), true, GEST);
+      return;
+    }
     if (!palec && e.pointerType === 'mouse') {
       const [mx, my] = xy(e);
       if (myszTu(e, my)) {
@@ -595,6 +801,14 @@ html,body{margin:0;height:100%;background:#0b0c0e;color:#ccc;font:13px system-ui
       if (e.type === 'pointerup') naPelny();
       return;
     }
+    if (gest && (e.pointerId === gest.a.id || e.pointerId === gest.b.id)) {
+      // One of the two lifted: the gesture ends; the other finger does nothing more till it lifts too.
+      wyslij(gestP('e'), false, GEST);
+      gestReszta.add(e.pointerId === gest.a.id ? gest.b.id : gest.a.id);
+      gest = null;
+      return;
+    }
+    if (gestReszta.delete(e.pointerId)) return;
     if (!palec && e.pointerType === 'mouse') {
       const b = e.type === 'pointerup' ? [e.button] : Object.keys(myszDol);
       for (const k of b) if (myszDol[k]) {
